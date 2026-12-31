@@ -1,0 +1,79 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.alloc.specs.Vec use Retains
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_end, at_front
+from RattleOwnership.References use RefValue
+from native.List use get_elem?
+from std.List use map
+from std.Path use subst, sym, ◌∙◌
+
+abbrev pub In : {A : Type 0} → List A → A → Type 0
+In list a = (i : ℕ) × (get_elem? list i ≡ Some a)
+
+pub in-map : {A B : Type 0} (f : A → B) (list : List A) (b : B) → In (map f list) b → (a : A) × (f a ≡ b)
+in-map f [] b (i, at) = absurd grind
+in-map f (x ∷ list) b (zero, at) = (x, grind)
+in-map f (x ∷ list) b (suc i, at) = in-map f list b (i, at)
+
+pub to-front : {A : Type 0} (front back : List A) (a : A) → In front a → In (front ++ back) a
+to-front front back a (i, at) = (i, at_front front back i (at_bound front i at) ∙ at)
+
+pub to-back : {A : Type 0} (front back : List A) (a : A) → In back a → In (front ++ back) a
+to-back front back a (j, at) = (length front + j, at_back front back (length front + j) j refl ∙ at)
+
+pub in-either : {A : Type 0} (front back : List A) (a : A) → In (front ++ back) a → In front a ⊎ In back a
+in-either [] back a at = inr at
+in-either (x ∷ front) back a (zero, at) = inl (zero, at)
+in-either (x ∷ front) back a (suc i, at) = elim (in-either front back a (i, at)) [
+  | inl (j, there) ↦ inl (suc j, there)
+  | inr there ↦ inr there
+]
+
+pub in-end : {A : Type 0} (list : List A) (last : A) → In (list ++ [ last ]) last
+in-end list last = (length list, at_end list last)
+
+pub in-snoc : {A : Type 0} (list : List A) (last a : A) → In (list ++ [ last ]) a → In list a ⊎ (a ≡ last)
+in-snoc list last a at = elim (in-either list [ last ] a at) [
+  | inl old ↦ inl old
+  | inr (zero, is) ↦ inr grind
+  | inr (suc i, is) ↦ absurd grind
+]
+
+pub in-tail : {A : Type 0} (first : A) (list : List A) (a : A) → In list a → In (first ∷ list) a
+in-tail first list a (i, at) = (suc i, at)
+
+pub in-cons : {A : Type 0} (first : A) (list : List A) (a : A) → In (first ∷ list) a → (a ≡ first) ⊎ In list a
+in-cons first list a (zero, at) = inl grind
+in-cons first list a (suc i, at) = inr (i, at)
+
+-- What `Vec::retain` leaves, if the closure keeps its state and each answer tells whether an element stays or goes.
+mod _ {𝓁} {State A : Type 0} (gives : State → RefValue A → Bool → State → Type 𝓁) (state : State) (Stays Goes : A → Type 0) where
+  pub retained
+    : (old kept : List A)
+      → Retains gives state old kept
+      → ((next : State) (a : A) (is_kept : Bool)
+          → gives state (record { now = a }) is_kept next
+          → (next ≡ state) × (is_kept ≡ true → Stays a) × (is_kept ≡ false → Goes a))
+      → ((a : A) → In kept a → In old a × Stays a) × ((a : A) → In old a → In kept a ⊎ Goes a)
+  retained [] kept none tells = ((λ a (i, at). absurd grind), λ a (i, at). absurd grind)
+  retained (x ∷ rest) kept (true, next, later, gave, more, is) tells =
+    let (same-state, stays, goes) = tells next x true gave in
+    let (from, all) = retained rest later (subst (λ s. Retains gives s rest later) same-state more) tells in
+    subst (λ l. ((a : A) → In l a → In (x ∷ rest) a × Stays a) × ((a : A) → In (x ∷ rest) a → In l a ⊎ Goes a)) (sym is)
+      ( (λ a at. elim (in-cons x later a at) [
+            | inl same ↦ ((0, grind), subst Stays (sym same) (stays refl))
+            | inr there ↦ (in-tail x rest a (from a there).0, (from a there).1)
+          ])
+      , λ a at. elim (in-cons x rest a at) [
+            | inl same ↦ inl (0, grind)
+            | inr there ↦ elim (all a there) [ | inl still ↦ inl (in-tail x later a still) | inr gone ↦ inr gone ]
+          ])
+  retained (x ∷ rest) kept (false, next, later, gave, more, is) tells =
+    let (same-state, stays, goes) = tells next x false gave in
+    let (from, all) = retained rest later (subst (λ s. Retains gives s rest later) same-state more) tells in
+    subst (λ l. ((a : A) → In l a → In (x ∷ rest) a × Stays a) × ((a : A) → In (x ∷ rest) a → In l a ⊎ Goes a)) (sym is)
+      ( (λ a at. (in-tail x rest a (from a at).0, (from a at).1))
+      , λ a at. elim (in-cons x rest a at) [
+            | inl same ↦ inr (subst Goes (sym same) (goes refl))
+            | inr there ↦ all a there
+          ])

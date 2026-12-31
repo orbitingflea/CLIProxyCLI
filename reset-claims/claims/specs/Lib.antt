@@ -1,0 +1,73 @@
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], drop, false, length, take, true, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.claims.types use Begun, Blocked, Claim, Failed, Heard, News, Redeemable, Sent, Target, Used
+from native.List use get_elem?, set
+
+abbrev pub Text : Type 0
+Text = List ℕ
+
+abbrev pub At : List Claim → ℕ → Claim → Type 0
+At claims i claim = get_elem? claims i ≡ Some claim
+
+abbrev pub Holds : List Claim → Claim → Type 0
+Holds claims claim = (i : ℕ) × At claims i claim
+
+abbrev pub Without : {A : Type 0} → List A → ℕ → List A
+Without list i = take i list ++ drop (suc i) list
+
+abbrev pub InList : List Text → Text → Type 0
+InList texts text = (i : ℕ) × (get_elem? texts i ≡ Some text)
+
+abbrev pub StartsWith : Text → Text → Type 0
+StartsWith prefix text = take (length prefix) text ≡ prefix
+
+abbrev pub SameLogin : Target → Text → Type 0
+SameLogin target owner = InList target.same_owners owner
+
+abbrev pub HasPrefix : Option Text → Text → Type 0
+HasPrefix None _ = ⊥
+HasPrefix (Some prefix) owner = StartsWith prefix owner
+
+abbrev pub Blocks : Target → Text → Type 0
+Blocks target owner =
+  (owner ≡ target.owner)
+    ⊎ SameLogin target owner
+    ⊎ InList target.block_owners owner
+    ⊎ HasPrefix target.block_prefix owner
+
+-- Each exact owner key has at most one request on record.
+abbrev pub Alone : List Claim → Type 0
+Alone claims = (i j : ℕ) (a b : Claim) → At claims i a → At claims j b → a.owner ≡ b.owner → i ≡ j
+
+-- A request is sent only when no recorded claim blocks its target, and only after it is itself on record.
+-- An earlier used claim is redeemable only when it belongs to the same login and no open blocking claim exists.
+abbrev pub Began : List Claim → List Claim → Target → Text → Begun → Type 0
+Began old new target request Sent =
+  ((claim : Claim) × (new ≡ old ++ [ claim ]) × (claim.owner ≡ target.owner) × (claim.request ≡ request) × (claim.used ≡ false))
+    × ((claim : Claim) → Holds old claim → Blocks target claim.owner → ⊥)
+Began old new target request (Blocked claim) =
+  (new ≡ old) × Holds old claim × Blocks target claim.owner
+Began old new target request (Redeemable claim) =
+  (new ≡ old)
+    × Holds old claim
+    × (claim.used ≡ true)
+    × SameLogin target claim.owner
+    × ((other : Claim) → Holds old other → Blocks target other.owner → other.used ≡ false → ⊥)
+
+-- Only two things take a request off the record: a clear failure, or the caller hearing that it used a reset.
+-- Outside assumption on the provider: a request with a clear reply is finished and cannot use a reset later.
+-- Outside assumption on delivery: `Heard` is told when the caller was still connected after the whole result was handed over.
+-- A result that is lost after that, between the caller and the person, is not on record.
+abbrev pub Closes : News → Bool → Type 0
+Closes Used used = ⊥
+Closes Failed used = used ≡ false
+Closes Heard used = used ≡ true
+
+abbrev pub Told : List Claim → List Claim → Text → News → Option Bool → Type 0
+Told old new request news None = (new ≡ old) × ((claim : Claim) → Holds old claim → claim.request ≡ request → ⊥)
+Told old new request news (Some used) =
+  (i : ℕ) × (claim : Claim) × At old i claim × (claim.request ≡ request)
+    × ((Closes news claim.used × (new ≡ Without old i))
+        ⊎ ((Closes news claim.used → ⊥) × (new ≡ set old i (record claim { used = used }))))
+    × (used ≡ true → (claim.used ≡ true) ⊎ (news ≡ Used))
+    × (used ≡ false → (claim.used ≡ false) × (news ≡ Used → ⊥))

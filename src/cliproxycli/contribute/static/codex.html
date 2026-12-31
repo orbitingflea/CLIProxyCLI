@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Add a Codex account</title><link rel="stylesheet" href="/add-account/form.css">
+<script src="/add-account/codex.js" defer></script>
+<main data-nonce="{{nonce}}">
+<h1>Add a Codex account</h1>
+<div class="actions">
+<button id="browser-start" type="button">Get login link</button>
+<button id="start" type="button">Get device code</button>
+</div>
+<section id="browser-login" hidden>
+<p>1. <a id="browser-authorize" target="_blank" rel="noopener noreferrer">Log in with OpenAI</a></p>
+<p>2. After signing in, your browser will show an error page. Copy the full address from the address bar and paste it below.</p>
+<form id="browser-submit"><label for="callback">Callback URL</label>
+<input id="callback" name="callback" type="password" autocomplete="off" spellcheck="false" required maxlength="4600">
+<button type="submit">Add</button></form>
+</section>
+<section id="login" hidden>
+<p>1. <a id="authorize" target="_blank" rel="noopener noreferrer">Open OpenAI device login</a></p>
+<p>2. Enter this one-time code:</p>
+<div class="code-row"><code id="code" class="device-code"></code><button id="copy" type="button">Copy code</button></div>
+</section>
+<p id="message" role="status" aria-live="polite"></p>
+<button id="again" type="button" hidden>Start again</button>
+</main></html>

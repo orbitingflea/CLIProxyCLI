@@ -1,0 +1,71 @@
+from RattleGenerated.Prelude use Bool, [], false, inl, inr, refl, true, ℕ, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.keeper.specs use
+    Bad, Blocks, Moment, check-notes, fact-notes, limit-note, limits-of, said, source-of, state-notes, usage-note
+from Rattle.keeper.types use
+    Account, Answer, Error, Health, Healthy, Look, NEVER, NeedsLogin, Nothing, Quota, RateLimited, Source, Unknown, Windows
+from Rattle.lists.specs use In, in-cons, in-either, in-map, to-front
+from std.List use map
+from Rattle.notes.types use Fact, Found, Note
+
+checked : (check : Note) (note : Note) (began : ℕ) → Moment check ≡ began → In [ check ] note → Moment note ≡ began
+checked check note began same at = elim (in-cons check [] note at) [ | inl is ↦ grind | inr (i, none) ↦ absurd grind ]
+
+state-dated : (how : Health) (persistent : Bool) (source : Source) (note : Note) → In (state-notes how persistent source) note → Moment note ≡ source.seen
+state-dated Unknown persistent source note (i, at) = absurd grind
+state-dated Healthy persistent source note at = checked _ note source.seen refl at
+state-dated RateLimited persistent source note at = checked _ note source.seen refl at
+state-dated NeedsLogin persistent source note at = checked _ note source.seen refl at
+state-dated Error true source note at = checked _ note source.seen refl at
+state-dated Error false source note at = checked _ note source.seen refl at
+
+check-dated : (look : Look) (how : Health) (began : ℕ) (note : Note) → In (check-notes look how began) note → Moment note ≡ began
+check-dated Windows Healthy began note at = checked _ note began refl at
+check-dated (Quota family) Healthy began note at = checked _ note began refl at
+check-dated Account Healthy began note at = checked _ note began refl at
+check-dated Nothing Healthy began note (i, at) = absurd grind
+check-dated look Unknown began note (i, at) = absurd grind
+check-dated look RateLimited began note (i, at) = absurd grind
+check-dated look NeedsLogin began note (i, at) = absurd grind
+check-dated look Error began note (i, at) = absurd grind
+
+-- All that an answer says is dated alike.
+pub dated : (look : Look) (answer : Answer) (seen : ℕ) (note : Note) → In (said look answer seen) note → Moment note ≡ seen
+dated look answer seen note at =
+  let source = source-of answer seen in
+  let states = state-notes answer.health answer.persistent source in
+  let limits = map (limit-note source) (limits-of answer.health answer.limits) in
+  let usage = map (usage-note source) answer.usage in
+  elim (in-either (fact-notes answer seen) (check-notes look answer.health seen) note at) [
+    | inr check ↦ check-dated look answer.health seen note check
+    | inl fact ↦ elim (in-either (states ++ limits) usage note fact) [
+        | inr used ↦ let (one, is) = in-map (usage-note source) answer.usage note used in grind
+        | inl other ↦ elim (in-either states limits note other) [
+            | inr limit ↦ let (one, is) = in-map (limit-note source) (limits-of answer.health answer.limits) note limit in grind
+            | inl state ↦ state-dated answer.health answer.persistent source note state
+          ]
+      ]
+  ]
+
+state-refused : (how : Health) (persistent : Bool) (source : Source) → Bad how
+    → (fact : Fact) × In (state-notes how persistent source) (Found fact) × Blocks fact × (fact.until ≡ NEVER)
+state-refused NeedsLogin persistent source bad = (_, (0, refl), inl refl, refl)
+state-refused Error true source bad = (_, (0, refl), inr (inl refl), refl)
+state-refused Error false source bad = (_, (0, refl), inr (inr (refl, refl)), refl)
+state-refused Unknown persistent source bad = absurd grind
+state-refused Healthy persistent source bad = absurd grind
+state-refused RateLimited persistent source bad = absurd grind
+
+-- An answer that refuses the account says a fact that shuts it out and has no end.
+pub refused : (look : Look) (answer : Answer) (seen : ℕ) → Bad answer.health
+    → (fact : Fact) × In (said look answer seen) (Found fact) × Blocks fact × (fact.until ≡ NEVER)
+refused look answer seen bad =
+  let source = source-of answer seen in
+  let states = state-notes answer.health answer.persistent source in
+  let limits = map (limit-note source) (limits-of answer.health answer.limits) in
+  let usage = map (usage-note source) answer.usage in
+  let (fact, at, blocks, never) = state-refused answer.health answer.persistent source bad in
+  ( fact
+  , to-front (fact-notes answer seen) (check-notes look answer.health seen) (Found fact)
+      (to-front (states ++ limits) usage (Found fact) (to-front states limits (Found fact) at))
+  , blocks
+  , never)

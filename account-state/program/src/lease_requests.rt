@@ -1,0 +1,272 @@
+//! Names the places of the proven `leases` table and passes each request to it. Times are whole nanoseconds.
+
+use std::collections::HashMap;
+
+use leases::{Answer, Event, Live, Offer, Reason, Session, SwitchAsk, Table, Visit};
+
+#[derive(Default)]
+pub struct LeaseState {
+    table: Option<Table>,
+    places: HashMap<String, usize>,
+    keys: Vec<Option<String>>,
+    spare: Vec<usize>,
+    loading: Vec<Session>,
+}
+
+fn number(text: &str) -> Result<u64, String> {
+    text.parse().map_err(|_| format!("no number {text}"))
+}
+
+fn number_or_none(text: &str) -> Result<Option<u64>, String> {
+    if text.is_empty() { Ok(None) } else { Ok(Some(number(text)?)) }
+}
+
+fn flag(text: &str) -> Result<bool, String> {
+    match text {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        _ => Err(format!("no flag {text}")),
+    }
+}
+
+fn reason(text: &str) -> Result<Reason, String> {
+    match text {
+        "client_revoked" => Ok(Reason::ClientRevoked),
+        "account_removed" => Ok(Reason::AccountRemoved),
+        "account_disabled" => Ok(Reason::AccountDisabled),
+        "scope_changed" => Ok(Reason::ScopeChanged),
+        "needs_login" => Ok(Reason::NeedsLogin),
+        "account_error" => Ok(Reason::AccountError),
+        "rate_limited" => Ok(Reason::RateLimited),
+        "cutoff_reached" => Ok(Reason::CutoffReached),
+        "credential_expiring" => Ok(Reason::CredentialExpiring),
+        _ => Err(format!("no reason {text}")),
+    }
+}
+
+fn reason_or_none(text: &str) -> Result<Option<Reason>, String> {
+    if text.is_empty() { Ok(None) } else { Ok(Some(reason(text)?)) }
+}
+
+fn session(fields: &[&str]) -> Result<Session, String> {
+    let [epoch, seq, expires, leave_by] = fields else {
+        return Err("a session is not readable".to_string());
+    };
+    let live = match number_or_none(expires)? {
+        None => None,
+        Some(expires) => Some(Live {
+            expires,
+            leave_by: number_or_none(leave_by)?,
+        }),
+    };
+    Ok(Session {
+        epoch: number(epoch)?,
+        seq: number(seq)?,
+        live,
+        announced: None,
+    })
+}
+
+fn opt_num(value: Option<u64>) -> String {
+    value.map(|v| v.to_string()).unwrap_or_default()
+}
+
+fn written(answer: Answer) -> String {
+    match answer {
+        Answer::Begun(epoch) => format!("begun\t{epoch}"),
+        Answer::Goes(until) => format!("goes\t{until}"),
+        Answer::Leaves(by) => format!("leaves\t{by}"),
+        Answer::Switched(dl, id, over) => {
+            format!("switched\t{}\t{}\t{}", opt_num(dl), opt_num(id), if over { "1" } else { "0" })
+        }
+        Answer::Ended(id) => format!("ended\t{}", opt_num(id)),
+        Answer::Over => "over\t".to_string(),
+        Answer::Done => "done\t".to_string(),
+        Answer::Refused => "refused\t".to_string(),
+    }
+}
+
+fn record(session: Session) -> String {
+    let (expires, leave_by) = match session.live {
+        None => (String::new(), String::new()),
+        Some(live) => (live.expires.to_string(), opt_num(live.leave_by)),
+    };
+    format!("{}\t{}\t{expires}\t{leave_by}", session.epoch, session.seq)
+}
+
+impl LeaseState {
+    fn load(&mut self, key: &str, session: Session) -> Result<(), String> {
+        if self.places.insert(key.to_string(), self.loading.len()).is_some() {
+            return Err(format!("session {key} is there twice"));
+        }
+        self.keys.push(Some(key.to_string()));
+        self.loading.push(session);
+        Ok(())
+    }
+
+    fn start(&mut self, last: u64) -> Result<(), String> {
+        self.table = leases::start(std::mem::take(&mut self.loading), last);
+        if self.table.is_none() { Err("a lease is newer than the last epoch".to_string()) } else { Ok(()) }
+    }
+}
+
+pub fn reply(state: &mut LeaseState, now: u64, verb: &str, rest: &[&str]) -> Result<String, String> {
+    match (verb, rest) {
+        ("lease_load", [key, fields @ ..]) => {
+            state.load(key, session(fields)?)?;
+            return Ok(String::new());
+        }
+        ("lease_start", [last]) => {
+            state.start(number(last)?)?;
+            return Ok(String::new());
+        }
+        _ => {}
+    }
+    let LeaseState { table: Some(table), places, keys, spare, .. } = state else {
+        return Err("the lease table is not started".to_string());
+    };
+    match (verb, rest) {
+        ("lease_wakes", []) => {
+            let mut parts: Vec<String> = Vec::new();
+            for w in &table.wakes {
+                if let Some(Some(key)) = keys.get(w.index) {
+                    parts.push(key.clone());
+                    parts.push(w.epoch.to_string());
+                    parts.push(w.ver.to_string());
+                }
+            }
+            return Ok(parts.join("\t"));
+        }
+        ("lease_ack_log", [up_to]) => {
+            let answer = leases::step(table, Event::AckLog(number(up_to)?));
+            return Ok(match answer {
+                Answer::Done => "done".to_string(),
+                _ => "refused".to_string(),
+            });
+        }
+        _ => {}
+    }
+    let [key, rest @ ..] = rest else {
+        return Err("a request is not readable".to_string());
+    };
+    let known = places.get(*key).copied();
+    let place = known.unwrap_or(table.sessions.len());
+    let (place, event) = match (verb, rest) {
+        ("lease_begin", [seq]) => {
+            let place = known.or(spare.last().copied()).unwrap_or(place);
+            (place, Event::Begin(place, number(seq)?))
+        }
+        ("lease_grant", [epoch, seq, expires, fits, has_room]) => {
+            let offer = Offer {
+                epoch: number(epoch)?,
+                seq: number(seq)?,
+                expires: number(expires)?,
+                fits: flag(fits)?,
+                has_room: flag(has_room)?,
+            };
+            (place, Event::Grant(place, offer))
+        }
+        ("lease_renew", [epoch, expires]) => {
+            (place, Event::Renew(place, Visit { epoch: number(epoch)?, now }, number(expires)?))
+        }
+        ("lease_serve", [epoch]) => {
+            (place, Event::Serve(place, Visit { epoch: number(epoch)?, now }))
+        }
+        ("lease_switch", [epoch, why, grace]) => {
+            let ask = SwitchAsk {
+                reason: reason(why)?,
+                grace: number(grace)?,
+            };
+            (place, Event::Switch(place, Visit { epoch: number(epoch)?, now }, ask))
+        }
+        ("lease_end", [epoch, why]) => {
+            (place, Event::End(place, number(epoch)?, reason_or_none(why)?))
+        }
+        ("lease_forget", []) => (place, Event::Forget(place)),
+        ("lease_ack_wake", [epoch, ver]) => {
+            let answer = leases::step(table, Event::AckWake(place, number(epoch)?, number(ver)?));
+            return Ok(match answer {
+                Answer::Done => "done".to_string(),
+                _ => "refused".to_string(),
+            });
+        }
+        _ => return Err("a request is not readable".to_string()),
+    };
+    let answer = leases::step(table, event);
+    match (event, answer) {
+        (Event::Begin(..), Answer::Begun(_)) if known.is_none() => {
+            if spare.last().copied() == Some(place) {
+                spare.pop();
+            }
+            places.insert(key.to_string(), place);
+            if place == keys.len() {
+                keys.push(Some(key.to_string()));
+            } else {
+                keys[place] = Some(key.to_string());
+            }
+        }
+        (Event::Forget(_), Answer::Done) => {
+            places.remove(*key);
+            keys[place] = None;
+            spare.push(place);
+        }
+        _ => {}
+    }
+    let session = places.get(*key).map(|&place| record(table.sessions[place])).unwrap_or_default();
+    Ok(format!("{}\t{session}", written(answer)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(state: &mut LeaseState, now: u64, request: &str) -> String {
+        let parts: Vec<&str> = request.split('|').collect();
+        match reply(state, now, parts[0], &parts[1..]) {
+            Ok(text) => text.replace('\t', "|"),
+            Err(fault) => fault,
+        }
+    }
+
+    #[test]
+    fn sessions_keep_their_place_and_forgotten_places_are_used_again() {
+        let mut state = LeaseState::default();
+        assert_eq!(ask(&mut state, 0, "lease_begin|a|1"), "the lease table is not started");
+        assert_eq!(ask(&mut state, 0, "lease_load|a|4|2|100|"), "");
+        assert_eq!(ask(&mut state, 0, "lease_load|b|5|0||"), "");
+        assert_eq!(ask(&mut state, 0, "lease_start|7"), "");
+        assert_eq!(ask(&mut state, 10, "lease_serve|a|4"), "goes|100|4|2|100|");
+        assert_eq!(ask(&mut state, 10, "lease_serve|b|5"), "over||5|0||");
+        assert_eq!(ask(&mut state, 10, "lease_begin|c|1"), "begun|8|0|1||");
+        assert_eq!(state.places.len(), 3);
+        assert_eq!(ask(&mut state, 10, "lease_forget|a"), "refused||4|2|100|");
+        assert_eq!(ask(&mut state, 10, "lease_forget|b"), "done||");
+        assert_eq!(ask(&mut state, 10, "lease_grant|c|8|1|200|1|1"), "goes|200|8|1|200|");
+        assert_eq!(ask(&mut state, 10, "lease_grant|d|8|0|200|1|1"), "refused||");
+        assert_eq!(ask(&mut state, 10, "lease_begin|d|0"), "begun|9|0|0||");
+        assert_eq!(state.places.get("d"), Some(&1));
+        assert_eq!(
+            ask(&mut state, 10, "lease_switch|c|8|account_disabled|40"),
+            "switched|50|1|0|8|1|200|50"
+        );
+        assert_eq!(ask(&mut state, 10, "lease_wakes"), "c|8|1");
+        assert_eq!(ask(&mut state, 10, "lease_ack_wake|c|8|1"), "done");
+        assert_eq!(ask(&mut state, 10, "lease_wakes"), "");
+        assert_eq!(ask(&mut state, 60, "lease_renew|c|8|400"), "over||8|1||");
+        assert_eq!(ask(&mut state, 60, "lease_wakes"), "c|8|2");
+        assert_eq!(ask(&mut state, 60, "lease_forget|c"), "refused||8|1||");
+        assert_eq!(ask(&mut state, 60, "lease_ack_wake|c|8|1"), "refused");
+        assert_eq!(ask(&mut state, 60, "lease_ack_wake|c|8|2"), "done");
+        assert_eq!(ask(&mut state, 60, "lease_end|a|4|client_revoked"), "ended|2|4|2||");
+        assert_eq!(ask(&mut state, 60, "lease_ack_log|2"), "done");
+        assert_eq!(ask(&mut state, 60, "lease_ack_log|2"), "refused");
+    }
+
+    #[test]
+    fn a_damaged_table_is_refused() {
+        let mut state = LeaseState::default();
+        assert_eq!(ask(&mut state, 0, "lease_load|a|4|2|100|"), "");
+        assert_eq!(ask(&mut state, 0, "lease_load|a|5|2|100|"), "session a is there twice");
+        assert_eq!(ask(&mut state, 0, "lease_start|3"), "a lease is newer than the last epoch");
+    }
+}

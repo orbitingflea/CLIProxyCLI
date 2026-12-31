@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Some, false, ℕ, ◌<◌, ◌≡◌
+from Rattle.claims.crate.given use
+    contains_owner-given, find_blocking-given, find_open_blocking-given, find_same_login-given, locate-given
+from Rattle.claims.specs use At, Blocks, SameLogin
+from Rattle.claims.types use Claim
+from native.List use get_elem?
+
+abbrev pub contains_owner {𝓁} : contains_owner-given {𝓁, _}
+contains_owner = record {
+  loop-i = λ now. (i : ℕ) → i < now.i → get_elem? now.args.owners.now i ≡ Some now.args.owner.now → ⊥;
+}
+
+abbrev pub find_open_blocking {𝓁} : find_open_blocking-given {𝓁, _}
+find_open_blocking = record {
+  loop-i = λ now.
+    (i : ℕ) (claim : Claim) → i < now.i → At now.args.claims.now i claim → Blocks now.args.target.now claim.owner → claim.used ≡ false → ⊥;
+}
+
+abbrev pub find_same_login {𝓁} : find_same_login-given {𝓁, _}
+find_same_login = record {
+  loop-i = λ now.
+    (i : ℕ) (claim : Claim) → i < now.i → At now.args.claims.now i claim → SameLogin now.args.target.now claim.owner → ⊥;
+}
+
+abbrev pub find_blocking {𝓁} : find_blocking-given {𝓁, _}
+find_blocking = record {
+  loop-i = λ now.
+    (i : ℕ) (claim : Claim) → i < now.i → At now.args.claims.now i claim → Blocks now.args.target.now claim.owner → ⊥;
+}
+
+abbrev pub locate {𝓁} : locate-given {𝓁, _}
+locate = record {
+  loop-i = λ now. (i : ℕ) (claim : Claim) → i < now.i → At now.args.claims.now i claim → claim.request ≡ now.args.request.now → ⊥;
+}

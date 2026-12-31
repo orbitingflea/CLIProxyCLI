@@ -1,0 +1,460 @@
+//! Proven atomic hot-reload transaction, multi-proxy lifecycle, and post-commit notice ordering core.
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from native.List use get_elem? as item_at };
+
+const MAX_ID: u64 = (1 << 62) - 1;
+
+#[derive(Copy, Clone)]
+pub enum ProxyState {
+    Detached,
+    Stopped,
+    Bound(u64, u64),
+    Serving(u64, u64),
+    Stopping(u64, u64),
+}
+
+#[derive(Copy, Clone)]
+pub enum ProxyPrepare {
+    NoProxyChange,
+    Bind(u64),
+    Stop(u64),
+    Keep(u64),
+}
+
+#[derive(Copy, Clone)]
+pub enum ProxyCommit {
+    NoChange,
+    Activate(u64),
+    ApplyPolicy(u64),
+    Deactivated,
+}
+
+#[derive(Copy, Clone)]
+pub enum ProxyRollback {
+    NoChange,
+    CloseBound(u64),
+    RestoreServing(u64),
+}
+
+#[derive(Copy, Clone)]
+pub struct ProxySlot {
+    pub gen_id: u64,
+    pub state: ProxyState,
+    pub prepared_tx: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct Tx {
+    pub id: u64,
+    pub base_version: u64,
+    pub proposed_version: u64,
+    pub changed: bool,
+}
+
+#[derive(Drop)]
+pub struct Store {
+    pub active_version: u64,
+    pub next_tx_id: u64,
+    pub next_bound_id: u64,
+    pub proxies: Vec<ProxySlot>,
+    pub tx: Option<Tx>,
+    pub committed_seq: u64,
+    pub ready_seq: u64,
+    pub delivered_seq: u64,
+    pub delivering_seq: Option<u64>,
+    ghost proxies_safe: {
+        (idx : ℕ) (slot : types.ProxySlot) → item_at proxies idx ≡ Some slot →
+            specs.SlotSafe slot active_version tx
+    },
+    ghost tx_valid: {
+        (t : types.Tx) → tx ≡ Some t →
+            (t.base_version ≡ active_version)
+                × (t.id ≤ next_tx_id)
+                × (ready_seq ≡ committed_seq)
+                × (committed_seq < 4611686018427387903)
+                × (t.changed ≡ true → t.proposed_version ≡ t.base_version + 1)
+                × (t.changed ≡ false → t.proposed_version ≡ t.base_version)
+    },
+    ghost notices_valid: {
+        (delivered_seq ≤ ready_seq)
+            × (ready_seq ≤ committed_seq)
+            × (committed_seq ≤ 4611686018427387903)
+            × ((s : ℕ) → delivering_seq ≡ Some s →
+                (s ≡ delivered_seq + 1) × (s ≤ ready_seq))
+    },
+}
+
+#[derive(Copy, Clone)]
+pub enum Event {
+    RegisterPool,
+    AddProxy,
+    RemoveProxy(usize, u64),
+    BootProxy(usize, u64),
+    Begin(u64, bool),
+    PrepareProxy(u64, usize, u64, bool),
+    Commit(u64),
+    Abort(u64),
+    PublishNotice(u64),
+    TakeNotice,
+    FinishNotice(u64),
+}
+
+#[derive(Drop)]
+pub enum Answer {
+    Registered(u64),
+    ProxyAdded(usize, u64),
+    Booted(u64),
+    Begun(u64, u64),
+    Prepared(ProxyPrepare),
+    Committed(u64, u64, Vec<ProxyCommit>),
+    Aborted(Vec<ProxyRollback>),
+    Deliver(u64),
+    NoNotice,
+    Done,
+    Refused,
+}
+
+pub fn new_store(initial_version: u64) -> Store
+    ensures version { result.active_version ≡ initial_version }
+    ensures closed { result.tx ≡ None }
+    ensures safe { specs.NeverPremature result }
+    ensures notices_safe { specs.NoticesSafe result }
+    ensures no_transient { specs.NoTransientSlots result }
+    ensures notices_empty {
+        (result.committed_seq ≡ 0)
+            × (result.ready_seq ≡ 0)
+            × (result.delivered_seq ≡ 0)
+            × (result.delivering_seq ≡ None)
+    }
+{
+    Store {
+        active_version: initial_version,
+        next_tx_id: 0,
+        next_bound_id: 0,
+        proxies: Vec::new(),
+        tx: None,
+        committed_seq: 0,
+        ready_seq: 0,
+        delivered_seq: 0,
+        delivering_seq: None,
+    }
+}
+
+pub fn register_pool(store: &Store) -> Answer
+    ensures means { specs.RegisterPoolMeans store.now result store.now }
+{
+    match store.tx {
+        Some(_) => Answer::Refused,
+        None => Answer::Registered(store.active_version),
+    }
+}
+
+pub fn add_proxy(store: &mut Store) -> Answer
+    ensures kept { specs.Steady store.old store.new }
+    ensures safe { specs.NeverPremature store.new }
+    ensures notices_safe { specs.NoticesSafe store.new }
+    ensures means { specs.AddProxyMeans store.old result store.new }
+{
+    if store.tx.is_some() {
+        return Answer::Refused;
+    }
+    let mut reuse: Option<usize> = None;
+    let mut i: usize = 0;
+    for slot in &store.proxies {
+        if matches!(slot.state, ProxyState::Detached) && slot.gen_id < MAX_ID {
+            reuse = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    if let Some(idx) = reuse {
+        if idx < store.proxies.len() && store.proxies[idx].gen_id < MAX_ID {
+            let next_gen = store.proxies[idx].gen_id + 1;
+            store.proxies[idx] = ProxySlot {
+                gen_id: next_gen,
+                state: ProxyState::Stopped,
+                prepared_tx: 0,
+            };
+            return Answer::ProxyAdded(idx, next_gen);
+        }
+    }
+    let idx = store.proxies.len();
+    store.proxies.push(ProxySlot { gen_id: 1, state: ProxyState::Stopped, prepared_tx: 0 });
+    Answer::ProxyAdded(idx, 1)
+}
+
+pub fn remove_proxy(store: &mut Store, idx: usize, gen_id: u64) -> Answer
+    ensures kept { specs.Steady store.old store.new }
+    ensures safe { specs.NeverPremature store.new }
+    ensures notices_safe { specs.NoticesSafe store.new }
+    ensures means { specs.RemoveProxyMeans store.old idx gen_id result store.new }
+{
+    if store.tx.is_some() || idx >= store.proxies.len() {
+        return Answer::Refused;
+    }
+    let slot = store.proxies[idx];
+    if slot.gen_id != gen_id || matches!(slot.state, ProxyState::Detached) {
+        return Answer::Refused;
+    }
+    store.proxies[idx] = ProxySlot {
+        gen_id: slot.gen_id,
+        state: ProxyState::Detached,
+        prepared_tx: 0,
+    };
+    Answer::Done
+}
+
+pub fn boot_proxy(store: &mut Store, idx: usize, gen_id: u64) -> Answer
+    ensures kept { specs.Steady store.old store.new }
+    ensures safe { specs.NeverPremature store.new }
+    ensures notices_safe { specs.NoticesSafe store.new }
+    ensures means { specs.BootProxyMeans store.old idx gen_id result store.new }
+{
+    if store.tx.is_some() || idx >= store.proxies.len() || store.next_bound_id >= MAX_ID {
+        return Answer::Refused;
+    }
+    let slot = store.proxies[idx];
+    if slot.gen_id != gen_id {
+        return Answer::Refused;
+    }
+    match slot.state {
+        ProxyState::Stopped => {
+            let bound = store.next_bound_id + 1;
+            store.next_bound_id = bound;
+            store.proxies[idx] = ProxySlot {
+                state: ProxyState::Serving(store.active_version, bound),
+                ..slot
+            };
+            Answer::Booted(bound)
+        }
+        _ => Answer::Refused,
+    }
+}
+
+pub fn begin(store: &mut Store, base_version: u64, changed: bool) -> Answer
+    ensures kept { specs.Steady store.old store.new }
+    ensures safe { specs.NeverPremature store.new }
+    ensures notices_safe { specs.NoticesSafe store.new }
+    ensures means { specs.BeginMeans store.old base_version changed result store.new }
+{
+    if store.tx.is_some() || base_version != store.active_version || store.ready_seq != store.committed_seq {
+        return Answer::Refused;
+    }
+    if store.next_tx_id >= MAX_ID || store.active_version >= MAX_ID || store.committed_seq >= MAX_ID {
+        return Answer::Refused;
+    }
+    let tid = store.next_tx_id + 1;
+    let proposed = if changed { base_version + 1 } else { base_version };
+    store.next_tx_id = tid;
+    store.tx = Some(Tx {
+        id: tid,
+        base_version,
+        proposed_version: proposed,
+        changed,
+    });
+    Answer::Begun(tid, proposed)
+}
+
+pub fn prepare_proxy(store: &mut Store, tx_id: u64, idx: usize, gen_id: u64, want_proxy: bool) -> Answer
+    ensures kept { specs.Steady store.old store.new }
+    ensures safe { specs.NeverPremature store.new }
+    ensures notices_safe { specs.NoticesSafe store.new }
+    ensures means { specs.PrepareProxyMeans store.old tx_id idx gen_id want_proxy result store.new }
+{
+    let t = match store.tx {
+        Some(t) if t.id == tx_id => t,
+        _ => return Answer::Refused,
+    };
+    if idx >= store.proxies.len() {
+        return Answer::Refused;
+    }
+    let slot = store.proxies[idx];
+    if slot.gen_id != gen_id || slot.prepared_tx == tx_id {
+        return Answer::Refused;
+    }
+    match slot.state {
+        ProxyState::Stopped => {
+            if !want_proxy {
+                store.proxies[idx] = ProxySlot {
+                    gen_id: slot.gen_id,
+                    state: ProxyState::Stopped,
+                    prepared_tx: tx_id,
+                };
+                Answer::Prepared(ProxyPrepare::NoProxyChange)
+            } else {
+                if store.next_bound_id >= MAX_ID {
+                    return Answer::Refused;
+                }
+                let bound = store.next_bound_id + 1;
+                store.next_bound_id = bound;
+                store.proxies[idx] = ProxySlot {
+                    gen_id: slot.gen_id,
+                    state: ProxyState::Bound(t.proposed_version, bound),
+                    prepared_tx: tx_id,
+                };
+                Answer::Prepared(ProxyPrepare::Bind(bound))
+            }
+        }
+        ProxyState::Serving(v, b) => {
+            if want_proxy {
+                store.proxies[idx] = ProxySlot {
+                    gen_id: slot.gen_id,
+                    state: ProxyState::Serving(v, b),
+                    prepared_tx: tx_id,
+                };
+                return Answer::Prepared(ProxyPrepare::Keep(b));
+            }
+            store.proxies[idx] = ProxySlot {
+                gen_id: slot.gen_id,
+                state: ProxyState::Stopping(v, b),
+                prepared_tx: tx_id,
+            };
+            return Answer::Prepared(ProxyPrepare::Stop(b));
+        }
+        _ => Answer::Refused,
+    }
+}
+
+pub fn commit(store: &mut Store, tx_id: u64) -> Answer
+    ensures kept { specs.Steady store.old store.new }
+    ensures safe { specs.NeverPremature store.new }
+    ensures notices_safe { specs.NoticesSafe store.new }
+    ensures means { specs.CommitMeans store.old tx_id result store.new }
+{
+    let t = match store.tx {
+        Some(t) if t.id == tx_id => t,
+        _ => return Answer::Refused,
+    };
+    if t.base_version != store.active_version {
+        return Answer::Refused;
+    }
+    let new_ver = t.proposed_version;
+    let new_seq = store.committed_seq + 1;
+    let mut next_proxies: Vec<ProxySlot> = Vec::new();
+    let mut actions: Vec<ProxyCommit> = Vec::new();
+    for slot in &store.proxies {
+        let s = *slot;
+        if !matches!(s.state, ProxyState::Detached) && s.prepared_tx != tx_id {
+            return Answer::Refused;
+        }
+        let (next_state, act) = match s.state {
+            ProxyState::Detached => (ProxyState::Detached, ProxyCommit::NoChange),
+            ProxyState::Bound(_, b) => (ProxyState::Serving(new_ver, b), ProxyCommit::Activate(b)),
+            ProxyState::Stopping(_, _) => (ProxyState::Stopped, ProxyCommit::Deactivated),
+            ProxyState::Serving(_, b) => {
+                let a = if t.changed { ProxyCommit::ApplyPolicy(b) } else { ProxyCommit::NoChange };
+                (ProxyState::Serving(new_ver, b), a)
+            }
+            ProxyState::Stopped => (ProxyState::Stopped, ProxyCommit::NoChange),
+        };
+        next_proxies.push(ProxySlot { gen_id: s.gen_id, state: next_state, prepared_tx: s.prepared_tx });
+        actions.push(act);
+    }
+    store.active_version = new_ver;
+    store.committed_seq = new_seq;
+    store.proxies = next_proxies;
+    store.tx = None;
+    Answer::Committed(new_ver, new_seq, actions)
+}
+
+pub fn abort(store: &mut Store, tx_id: u64) -> Answer
+    ensures kept { specs.Steady store.old store.new }
+    ensures safe { specs.NeverPremature store.new }
+    ensures notices_safe { specs.NoticesSafe store.new }
+    ensures means { specs.AbortMeans store.old tx_id result store.new }
+{
+    match store.tx {
+        Some(t) if t.id == tx_id => {}
+        _ => return Answer::Refused,
+    };
+    let mut next_proxies: Vec<ProxySlot> = Vec::new();
+    let mut rollbacks: Vec<ProxyRollback> = Vec::new();
+    for slot in &store.proxies {
+        let s = *slot;
+        let (next_state, rb) = match s.state {
+            ProxyState::Detached => (ProxyState::Detached, ProxyRollback::NoChange),
+            ProxyState::Bound(_, b) => (ProxyState::Stopped, ProxyRollback::CloseBound(b)),
+            ProxyState::Stopping(v, b) => (ProxyState::Serving(v, b), ProxyRollback::RestoreServing(b)),
+            ProxyState::Serving(v, b) => (ProxyState::Serving(v, b), ProxyRollback::NoChange),
+            ProxyState::Stopped => (ProxyState::Stopped, ProxyRollback::NoChange),
+        };
+        next_proxies.push(ProxySlot { gen_id: s.gen_id, state: next_state, prepared_tx: s.prepared_tx });
+        rollbacks.push(rb);
+    }
+    store.proxies = next_proxies;
+    store.tx = None;
+    Answer::Aborted(rollbacks)
+}
+
+pub fn publish_notice(store: &mut Store, seq: u64) -> Answer
+    ensures kept { specs.Steady store.old store.new }
+    ensures safe { specs.NeverPremature store.new }
+    ensures notices_safe { specs.NoticesSafe store.new }
+    ensures means { specs.PublishNoticeMeans store.old seq result store.new }
+{
+    if store.tx.is_some() || store.ready_seq >= store.committed_seq {
+        return Answer::Refused;
+    }
+    let next_ready = store.ready_seq + 1;
+    if seq != next_ready {
+        return Answer::Refused;
+    }
+    store.ready_seq = next_ready;
+    Answer::Done
+}
+
+pub fn take_notice(store: &mut Store) -> Answer
+    ensures kept { specs.Steady store.old store.new }
+    ensures safe { specs.NeverPremature store.new }
+    ensures notices_safe { specs.NoticesSafe store.new }
+    ensures means { specs.TakeNoticeMeans store.old result store.new }
+{
+    if store.delivering_seq.is_some() || store.delivered_seq >= store.ready_seq {
+        return Answer::NoNotice;
+    }
+    let seq = store.delivered_seq + 1;
+    store.delivering_seq = Some(seq);
+    Answer::Deliver(seq)
+}
+
+pub fn finish_notice(store: &mut Store, seq: u64) -> Answer
+    ensures kept { specs.Steady store.old store.new }
+    ensures safe { specs.NeverPremature store.new }
+    ensures notices_safe { specs.NoticesSafe store.new }
+    ensures means { specs.FinishNoticeMeans store.old seq result store.new }
+{
+    match store.delivering_seq {
+        Some(active) if active == seq => {
+            store.delivered_seq = seq;
+            store.delivering_seq = None;
+            Answer::Done
+        }
+        _ => Answer::Refused,
+    }
+}
+
+pub fn step(store: &mut Store, event: Event) -> Answer
+    ensures kept { specs.Steady store.old store.new }
+    ensures safe { specs.NeverPremature store.new }
+    ensures notices_safe { specs.NoticesSafe store.new }
+    ensures delivering_kept { specs.DeliveringKept event store.old store.new }
+    ensures means { specs.Means store.old event result store.new }
+{
+    match event {
+        Event::RegisterPool => register_pool(store),
+        Event::AddProxy => add_proxy(store),
+        Event::RemoveProxy(idx, gen_id) => remove_proxy(store, idx, gen_id),
+        Event::BootProxy(idx, gen_id) => boot_proxy(store, idx, gen_id),
+        Event::Begin(base_version, changed) => begin(store, base_version, changed),
+        Event::PrepareProxy(tx_id, idx, gen_id, want_proxy) => {
+            prepare_proxy(store, tx_id, idx, gen_id, want_proxy)
+        }
+        Event::Commit(tx_id) => commit(store, tx_id),
+        Event::Abort(tx_id) => abort(store, tx_id),
+        Event::PublishNotice(seq) => publish_notice(store, seq),
+        Event::TakeNotice => take_notice(store),
+        Event::FinishNotice(seq) => finish_notice(store, seq),
+    }
+}

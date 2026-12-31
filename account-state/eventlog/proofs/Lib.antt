@@ -1,0 +1,485 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Steps
+pub mod Story
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, length, min, refl, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_end, at_front
+from Rattle.eventlog.crate.needs use
+    commit_flush-invariant_of-q-goal,
+    concat_entries-loop-e-preserved-goal, concat_entries-returns-goal,
+    contains_u64-returns-clause-none-goal,
+    count_be_entries-loop-i-preserved-goal, count_be_entries-returns-goal,
+    entry_ids-loop-i-preserved-goal, entry_ids-returns-goal,
+    fail_flush-invariant_of-q-goal,
+    mark_pending-loop-e-preserved-goal, mark_pending-returns-goal,
+    mark_ready-invariant_of-q-goal,
+    push-invariant_of-q-goal,
+    split_ready-loop-e-preserved-goal, split_ready-returns-goal,
+    take_ready-invariant_of-q-goal, take_ready-returns-goal,
+    trim_entries-loop-e-preserved-goal, trim_entries-returns-goal
+from Rattle.eventlog.crate.proofs.Steps use
+    all-ready-nil, all-ready-snoc, at-kept, at-pushed, count-be-append, length-append, map-append,
+    nil-of-len0, ordered-before-lt, ordered-concat-marked, ordered-concat-sub, ordered-in-lt-bound,
+    ordered-snoc, ordered-snoc-all-lt, ordered-suffix, take-all, take-snoc
+from Rattle.eventlog.specs use
+    AllReady, MarkedEntry, MarkedList, SplitReady, StrictlyOrdered, TookReady, Trimmed,
+    count_be, entry_ids_spec, is_be, ready_b
+from Rattle.eventlog.types use BestEffort, Confirmed, Entry, Kind
+from Rattle.lists.specs use In, in-end, in-snoc, to-front
+from native.List use get_elem?, take
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, at_bound, at_end)
+
+be-entry-eq : (e : Entry) → is_be e ≡ true → e ≡ record { id = e.id; kind = BestEffort; }
+be-entry-eq (record { id = i; kind = BestEffort; }) _ = refl
+be-entry-eq (record { id = i; kind = Confirmed lid r; }) h = absurd (grind only h)
+
+pub contains_u64-returns-clause-none {𝓁} : contains_u64-returns-clause-none-goal {𝓁}
+contains_u64-returns-clause-none known _ (j, at) =
+  known.loop-i.invariant j (grind (at_bound known.args.ids.now j at)) at
+
+pub count_be_entries-loop-i-preserved {𝓁} : count_be_entries-loop-i-preserved-goal {𝓁}
+count_be_entries-loop-i-preserved known =
+  let xs = known.args.xs.now in
+  let i = known.loop-i.i in
+  let x = known.element-xs.value in
+  let (i_le, c_eq, c_le) = known.loop-i.invariant in
+  let step_take : take (suc i) xs ≡ take i xs ++ [ x ] = take-snoc xs i x known.element-xs.is in
+  let step_cb : count_be (take (suc i) xs) ≡ count_be (take i xs) + count_be [ x ] =
+    ap count_be step_take ∙ count-be-append (take i xs) [ x ] in
+  elim known.if-is_best_effort.branch [
+    | inl way ↦
+      let is_t : is_be x ≡ true = grind (known.is_best_effort.ensures.value, way.if-is_best_effort.is) in
+      (grind, grind (c_eq, step_cb, is_t, way.count.is, way.count-is), grind (c_le, way.count.is, way.count-is))
+    | inr way ↦
+      let is_f : is_be x ≡ false = grind (known.is_best_effort.ensures.value, way.if-is_best_effort.is) in
+      (grind, grind (c_eq, step_cb, is_f, way.count-is), grind (c_le, way.count-is))
+  ]
+
+pub count_be_entries-returns {𝓁} : count_be_entries-returns-goal {𝓁}
+count_be_entries-returns known =
+  let xs = known.args.xs.now in
+  let (_, c_eq, _) = known.loop-i.invariant in
+  let at_end_i : known.loop-i.i ≡ length xs = grind (known.loop-i.is-between, known.loop-i-test.is, known.len.ensures.value) in
+  grind (c_eq, at_end_i, take-all xs)
+
+pub entry_ids-loop-i-preserved {𝓁} : entry_ids-loop-i-preserved-goal {𝓁}
+entry_ids-loop-i-preserved known =
+  let xs = known.args.xs.now in
+  let i = known.loop-i.i in
+  let x = known.element-xs.value in
+  let (_, out_eq) = known.loop-i.invariant in
+  let step_take : take (suc i) xs ≡ take i xs ++ [ x ] = take-snoc xs i x known.element-xs.is in
+  let step_map : entry_ids_spec (take (suc i) xs) ≡ entry_ids_spec (take i xs) ++ [ x.id ] =
+    ap entry_ids_spec step_take ∙ map-append (λ e. e.id) (take i xs) [ x ] in
+  (grind, grind (out_eq, known.push.ensures.value, step_map))
+
+pub entry_ids-returns {𝓁} : entry_ids-returns-goal {𝓁}
+entry_ids-returns known =
+  let xs = known.args.xs.now in
+  let (_, out_eq) = known.loop-i.invariant in
+  let at_end_i : known.loop-i.i ≡ length xs = grind (known.loop-i.is-between, known.loop-i-test.is, known.len.ensures.value) in
+  grind (out_eq, at_end_i, take-all xs)
+
+pub concat_entries-loop-e-preserved {𝓁} : concat_entries-loop-e-preserved-goal {𝓁}
+concat_entries-loop-e-preserved known =
+  let x = known.in-Some.field-0 in
+  let rest = known.borrow-next.new in
+  let eq_iter : known.loop-e.e-iterator ≡ x ∷ rest = grind in
+  grind (known.push.ensures.value, append_assoc known.loop-e.front [ x ] rest, eq_iter, known.loop-e.invariant)
+
+pub concat_entries-returns {𝓁} : concat_entries-returns-goal {𝓁}
+concat_entries-returns known =
+  let empty_iter : known.loop-e.e-iterator ≡ [] = grind in
+  grind (append-nil known.loop-e.front, empty_iter, known.loop-e.invariant)
+
+pub split_ready-loop-e-preserved {𝓁} : split_ready-loop-e-preserved-goal {𝓁}
+split_ready-loop-e-preserved known =
+  let (before, eq_pend, eq_br, ar_b, nb_empty, b_head) = known.loop-e.invariant in
+  let x = known.in-Some.field-0 in
+  let rest_iter = known.borrow-next.new in
+  let eq_iter : known.loop-e.e-iterator ≡ x ∷ rest_iter = grind in
+  let whole : (before ++ [ x ]) ++ rest_iter ≡ known.args.pending =
+    append_assoc before [ x ] rest_iter ∙ subst (λ l. before ++ l ≡ known.args.pending) eq_iter eq_pend in
+  elim known.after-if-not-blocked.branch [
+    | inl way ↦
+      let rest_nil : known.loop-e.rest ≡ [] = nb_empty way.if-not-blocked.is in
+      let b_eq : known.loop-e.batch ≡ before = grind (eq_br, rest_nil, append-nil known.loop-e.batch) in
+      let rx : ready_b x ≡ true = grind (way.is_ready.ensures.value, way.if-is_ready.is) in
+      let batch_new : known.after-if-not-blocked.batch ≡ known.loop-e.batch ++ [ x ] =
+        way.batch-is ∙ way.push.ensures.value in
+      let rest_new : known.after-if-not-blocked.rest ≡ [] = way.rest-is ∙ rest_nil in
+      (before ++ [ x ], whole,
+        grind (batch_new, rest_new, b_eq, append-nil (known.loop-e.batch ++ [ x ])),
+        subst AllReady (sym batch_new) (all-ready-snoc known.loop-e.batch x ar_b rx),
+        (λ _. rest_new),
+        (λ blk. absurd (grind (blk, way.blocked-is, way.if-not-blocked.is))))
+    | inr way ↦
+      let rest_new : known.after-if-not-blocked.rest ≡ known.loop-e.rest ++ [ x ] =
+        way.rest-is ∙ way.push-else-not-blocked.ensures.value in
+      let head_proof : (h : Entry) × (get_elem? known.after-if-not-blocked.rest 0 ≡ Some h) × (ready_b h ≡ false) =
+        elim way.not-then-not-blocked.branch [
+          | inl already ↦
+            let (h, at_h, not_r) = b_head already.if-not-blocked.is in
+            (h, subst (λ l. get_elem? l 0 ≡ Some h) (sym rest_new) (at-kept known.loop-e.rest 0 x at_h), not_r)
+          | inr first_unready ↦
+            let rest_nil : known.loop-e.rest ≡ [] = nb_empty first_unready.if-not-blocked.is in
+            let rest_one : known.after-if-not-blocked.rest ≡ [ x ] = grind (rest_new, rest_nil) in
+            let not_r : ready_b x ≡ false = grind (first_unready.is_ready.ensures.value, first_unready.if-is_ready.is) in
+            (x, subst (λ l. get_elem? l 0 ≡ Some x) (sym rest_one) refl, not_r)
+        ] in
+      (before ++ [ x ], whole,
+        grind (way.batch-is, rest_new, append_assoc known.loop-e.batch known.loop-e.rest [ x ], eq_br),
+        subst AllReady (sym way.batch-is) ar_b,
+        (λ nb. absurd (grind (nb, way.blocked-is))),
+        (λ _. head_proof))
+  ]
+
+split-head : (rest : List Entry) (blk : Bool)
+    → (blk ≡ false → rest ≡ [])
+    → (blk ≡ true → (h : Entry) × (get_elem? rest 0 ≡ Some h) × (ready_b h ≡ false))
+    → (h : Entry) → get_elem? rest 0 ≡ Some h → ready_b h ≡ false
+split-head rest false nb_empty _ h at0 = absurd (grind (nb_empty refl, at0))
+split-head rest true _ b_head h at0 =
+  let (h0, at_h0, not_r) = b_head refl in
+  grind (at0, at_h0, not_r)
+
+pub split_ready-returns {𝓁} : split_ready-returns-goal {𝓁}
+split_ready-returns known =
+  let (before, eq_pend, eq_br, ar_b, nb_empty, b_head) = known.loop-e.invariant in
+  let empty_iter : known.loop-e.e-iterator ≡ [] = grind in
+  let b_is_p : before ≡ known.args.pending = grind (append-nil before, empty_iter, eq_pend) in
+  (grind (eq_br, b_is_p), ar_b, split-head known.loop-e.rest known.loop-e.blocked nb_empty b_head)
+
+pub trim_entries-loop-e-preserved {𝓁} : trim_entries-loop-e-preserved-goal {𝓁}
+trim_entries-loop-e-preserved known =
+  let (before, eq_xs, le_td, eq_min, eq_sum, nil_k, ord_k, k_in_b, conf_in_k, all_b, ev_in_b, disj, head_k) = known.loop-e.invariant in
+  let xs = known.args.xs in
+  let x = known.in-Some.field-0 in
+  let rest_iter = known.borrow-next.new in
+  let eq_iter : known.loop-e.e-iterator ≡ x ∷ rest_iter = grind in
+  let eq_split : before ++ (x ∷ rest_iter) ≡ xs = subst (λ l. before ++ l ≡ xs) eq_iter eq_xs in
+  let whole : (before ++ [ x ]) ++ rest_iter ≡ xs = append_assoc before [ x ] rest_iter ∙ eq_split in
+  let cb_next : count_be (before ++ [ x ]) ≡ count_be before + count_be [ x ] = count-be-append before [ x ] in
+  let not_nil : before ++ [ x ] ≡ [] → ⊥ = λ eq.
+    let l0 : length (before ++ [ x ]) ≡ 0 = ap length eq in
+    let la : length (before ++ [ x ]) ≡ length before + 1 = length-append before [ x ] in
+    omega (l0, la) in
+  let x_in_xs : In xs x =
+    (length before, subst (λ l. get_elem? l (length before) ≡ Some x) eq_split (at_back before (x ∷ rest_iter) (length before) 0 omega ∙ refl)) in
+  elim known.after-if-is_best_effort.branch [
+    | inl drop ↦
+      let be_t : is_be x ≡ true = grind (known.is_best_effort.ensures.value, drop.if-is_best_effort.is) in
+      let kept_eq : known.after-if-is_best_effort.kept ≡ known.loop-e.kept = drop.kept-is in
+      let ev_eq : known.after-if-is_best_effort.evicted ≡ known.loop-e.evicted ++ [ x.id ] =
+        drop.evicted-is ∙ drop.push.ensures.value in
+      let dr_eq : known.after-if-is_best_effort.dropped ≡ known.loop-e.dropped + 1 =
+        drop.dropped-is ∙ drop.dropped.is in
+      ( before ++ [ x ]
+      , whole
+      , grind (dr_eq, drop.if-dropped-to_drop.is)
+      , grind (dr_eq, eq_min, cb_next, be_t, drop.if-dropped-to_drop.is)
+      , grind (kept_eq, dr_eq, eq_sum, cb_next, be_t)
+      , (λ eq. absurd (not_nil eq))
+      , (λ bound sxs. subst (λ l. StrictlyOrdered l bound) (sym kept_eq) (ord_k bound sxs))
+      , (λ e in_k. to-front before [ x ] e (k_in_b e (subst (λ l. In l e) kept_eq in_k)))
+      , (λ e in_bx nf.
+          elim (in-snoc before x e in_bx) [
+            | inl in_b ↦ subst (λ l. In l e) (sym kept_eq) (conf_in_k e in_b nf)
+            | inr same ↦ absurd (grind (same, be_t, nf))
+          ])
+      , (λ e in_bx.
+          elim (in-snoc before x e in_bx) [
+            | inl in_b ↦ elim (all_b e in_b) [
+                | inl in_k ↦ inl (subst (λ l. In l e) (sym kept_eq) in_k)
+                | inr (bt, in_ev) ↦ inr (bt, subst (λ l. In l e.id) (sym ev_eq) (to-front known.loop-e.evicted [ x.id ] e.id in_ev))
+              ]
+            | inr same ↦ inr (grind (same, be_t), subst (λ l. In l e.id) (sym ev_eq) (grind (same, in-end known.loop-e.evicted x.id)))
+          ])
+      , (λ id in_ev.
+          elim (in-snoc known.loop-e.evicted x.id id (subst (λ l. In l id) ev_eq in_ev)) [
+            | inl old_ev ↦ to-front before [ x ] (record { id = id; kind = BestEffort; }) (ev_in_b id old_ev)
+            | inr same_id ↦
+              let x_be : x ≡ record { id = id; kind = BestEffort; } =
+                be-entry-eq x be_t ∙ ap (λ v. record { id = v; kind = BestEffort; }) (sym same_id) in
+              subst (λ e. In (before ++ [ x ]) e) x_be (in-end before x)
+          ])
+      , (λ bound sxs id in_ev a in_k.
+          let a_k : In known.loop-e.kept a = subst (λ l. In l a) kept_eq in_k in
+          elim (in-snoc known.loop-e.evicted x.id id (subst (λ l. In l id) ev_eq in_ev)) [
+            | inl old_ev ↦ disj bound sxs id old_ev a a_k
+            | inr same_id ↦
+              let lt : a.id < x.id = ordered-before-lt before rest_iter xs x bound eq_split sxs a (k_in_b a a_k) in
+              grind (lt, same_id)
+          ])
+      , (λ h at0 nf.
+          elim (at-pushed before 0 x at0) [
+            | inl (_, same_h) ↦ absurd (grind (same_h, be_t, nf))
+            | inr (_, at_b) ↦ subst (λ l. get_elem? l 0 ≡ Some h) (sym kept_eq) (head_k h at_b nf)
+          ])
+      )
+    | inr keep ↦
+      let kept_eq : known.after-if-is_best_effort.kept ≡ known.loop-e.kept ++ [ x ] =
+        keep.kept-is ∙ keep.push-else-is_best_effort.ensures.value in
+      let ev_eq : known.after-if-is_best_effort.evicted ≡ known.loop-e.evicted = keep.evicted-is in
+      let dr_eq : known.after-if-is_best_effort.dropped ≡ known.loop-e.dropped = keep.dropped-is in
+      let cb_kept : count_be (known.loop-e.kept ++ [ x ]) ≡ count_be known.loop-e.kept + count_be [ x ] =
+        count-be-append known.loop-e.kept [ x ] in
+      let min_ok : known.after-if-is_best_effort.dropped ≡ min (count_be (before ++ [ x ])) known.to_drop.result =
+        elim keep.not-then-is_best_effort.branch [
+          | inl not_be ↦
+            let be_f : is_be x ≡ false = grind (known.is_best_effort.ensures.value, not_be.if-is_best_effort.is) in
+            grind (dr_eq, eq_min, cb_next, be_f)
+          | inr capped ↦
+            let be_t : is_be x ≡ true = grind (known.is_best_effort.ensures.value, capped.if-is_best_effort.is) in
+            grind (dr_eq, eq_min, cb_next, be_t, le_td, capped.if-dropped-to_drop.is)
+        ] in
+      ( before ++ [ x ]
+      , whole
+      , grind (dr_eq, le_td)
+      , min_ok
+      , grind (kept_eq, dr_eq, eq_sum, cb_next, cb_kept)
+      , (λ eq. absurd (not_nil eq))
+      , (λ bound sxs.
+          subst (λ l. StrictlyOrdered l bound) (sym kept_eq)
+            (ordered-snoc-all-lt known.loop-e.kept x bound (ord_k bound sxs)
+              (ordered-in-lt-bound xs bound x sxs x_in_xs)
+              (λ a in_k. ordered-before-lt before rest_iter xs x bound eq_split sxs a (k_in_b a in_k))))
+      , (λ e in_k.
+          elim (in-snoc known.loop-e.kept x e (subst (λ l. In l e) kept_eq in_k)) [
+            | inl old_k ↦ to-front before [ x ] e (k_in_b e old_k)
+            | inr same ↦ subst (λ v. In (before ++ [ x ]) v) (sym same) (in-end before x)
+          ])
+      , (λ e in_bx nf.
+          elim (in-snoc before x e in_bx) [
+            | inl in_b ↦ subst (λ l. In l e) (sym kept_eq) (to-front known.loop-e.kept [ x ] e (conf_in_k e in_b nf))
+            | inr same ↦ subst (λ l. In l e) (sym kept_eq) (subst (λ v. In (known.loop-e.kept ++ [ x ]) v) (sym same) (in-end known.loop-e.kept x))
+          ])
+      , (λ e in_bx.
+          elim (in-snoc before x e in_bx) [
+            | inl in_b ↦ elim (all_b e in_b) [
+                | inl in_k ↦ inl (subst (λ l. In l e) (sym kept_eq) (to-front known.loop-e.kept [ x ] e in_k))
+                | inr (bt, in_ev) ↦ inr (bt, subst (λ l. In l e.id) (sym ev_eq) in_ev)
+              ]
+            | inr same ↦ inl (subst (λ l. In l e) (sym kept_eq) (subst (λ v. In (known.loop-e.kept ++ [ x ]) v) (sym same) (in-end known.loop-e.kept x)))
+          ])
+      , (λ id in_ev.
+          to-front before [ x ] (record { id = id; kind = BestEffort; }) (ev_in_b id (subst (λ l. In l id) ev_eq in_ev)))
+      , (λ bound sxs id in_ev a in_k.
+          let ev_old : In known.loop-e.evicted id = subst (λ l. In l id) ev_eq in_ev in
+          elim (in-snoc known.loop-e.kept x a (subst (λ l. In l a) kept_eq in_k)) [
+            | inl old_k ↦ disj bound sxs id ev_old a old_k
+            | inr same_a ↦
+              let lt : id < x.id = ordered-before-lt before rest_iter xs x bound eq_split sxs (record { id = id; kind = BestEffort; }) (ev_in_b id ev_old) in
+              grind (lt, same_a)
+          ])
+      , (λ h at0 nf.
+          elim (at-pushed before 0 x at0) [
+            | inl (len0, same_h) ↦
+              let b_nil : before ≡ [] = nil-of-len0 before (sym len0) in
+              let k_nil : known.loop-e.kept ≡ [] = nil_k b_nil in
+              let k_one : known.after-if-is_best_effort.kept ≡ [ x ] = grind (kept_eq, k_nil) in
+              subst (λ l. get_elem? l 0 ≡ Some h) (sym k_one) (grind same_h)
+            | inr (_, at_b) ↦
+              subst (λ l. get_elem? l 0 ≡ Some h) (sym kept_eq) (at-kept known.loop-e.kept 0 x (head_k h at_b nf))
+          ])
+      )
+  ]
+
+pub trim_entries-returns {𝓁} : trim_entries-returns-goal {𝓁}
+trim_entries-returns known =
+  let (before, eq_xs, le_td, eq_min, eq_sum, nil_k, ord_k, k_in_b, conf_in_k, all_b, ev_in_b, disj, head_k) = known.loop-e.invariant in
+  let xs = known.args.xs in
+  let empty_iter : known.loop-e.e-iterator ≡ [] = grind in
+  let b_is_xs : before ≡ xs = grind (append-nil before, empty_iter, eq_xs) in
+  let total_eq : known.count_be_entries-total.result ≡ count_be xs =
+    grind (known.count_be_entries-total.ensures.value, known.deref.ensures.value) in
+  let cb_le : count_be known.loop-e.kept ≤ known.args.max_pending =
+    grind (b_is_xs, total_eq, known.if-total-max_pending.is, known.to_drop.is, eq_min, eq_sum) in
+  ( cb_le
+  , ord_k
+  , λ e in_k. subst (λ l. In l e) b_is_xs (k_in_b e in_k)
+  , λ e in_x nf. conf_in_k e (subst (λ l. In l e) (sym b_is_xs) in_x) nf
+  , λ e in_x. all_b e (subst (λ l. In l e) (sym b_is_xs) in_x)
+  , λ id in_ev. subst (λ l. In l (record { id = id; kind = BestEffort; })) b_is_xs (ev_in_b id in_ev)
+  , disj
+  , λ h at0 nf. head_k h (subst (λ l. get_elem? l 0 ≡ Some h) (sym b_is_xs) at0) nf
+  )
+
+pub mark_pending-loop-e-preserved {𝓁} : mark_pending-loop-e-preserved-goal {𝓁}
+mark_pending-loop-e-preserved known =
+  let (before, eq_pend, (len_eq, map_at)) = known.loop-e.invariant in
+  let x = known.in-Some.field-0 in
+  let y = known.after-match-kind.next in
+  let rest_iter = known.borrow-next.new in
+  let eq_iter : known.loop-e.e-iterator ≡ x ∷ rest_iter = grind in
+  let whole : (before ++ [ x ]) ++ rest_iter ≡ known.args.pending =
+    append_assoc before [ x ] rest_iter ∙ subst (λ l. before ++ l ≡ known.args.pending) eq_iter eq_pend in
+  let out_eq : known.borrow-push.new ≡ known.loop-e.out ++ [ y ] = known.push.ensures.value in
+  let me : MarkedEntry known.args.ids.now x y =
+    elim known.after-match-kind.branch [
+      | inl way ↦ elim way.if-contains_u64.branch [
+          | inl hit ↦
+            let in_ids = way.contains_u64.ensures.found hit.if-contains_u64.is in
+            ( grind (way.next-is, hit.next-is)
+            , λ be. absurd (grind (be, way.in-Confirmed.is))
+            , λ lid ct. absurd (grind (ct, way.in-Confirmed.is, way.if-kind-eq0.is))
+            , λ lid cf _. grind (way.next-is, hit.next-is, cf, way.in-Confirmed.is)
+            , λ lid cf not_in. absurd (not_in (grind (cf, way.in-Confirmed.is, in_ids)))
+            )
+          | inr miss ↦
+            let not_in = way.contains_u64.ensures.none miss.if-contains_u64.is in
+            ( grind (way.next-is, miss.next-is)
+            , λ be. absurd (grind (be, way.in-Confirmed.is))
+            , λ lid ct. absurd (grind (ct, way.in-Confirmed.is, way.if-kind-eq0.is))
+            , λ lid cf in_ids. absurd (not_in (grind (cf, way.in-Confirmed.is, in_ids)))
+            , λ lid cf _. grind (way.next-is, miss.next-is, cf)
+            )
+        ]
+      | inr way ↦
+        let same : y ≡ x = way.next-is in
+        elim way.not-in-Confirmed.branch [
+          | inl be ↦
+            ( grind same
+            , λ _. grind (same, be.in-BestEffort.is)
+            , λ lid ct. absurd (grind (ct, be.in-BestEffort.is))
+            , λ lid cf _. absurd (grind (cf, be.in-BestEffort.is))
+            , λ lid cf _. absurd (grind (cf, be.in-BestEffort.is))
+            )
+          | inr ct ↦
+            ( grind same
+            , λ be. absurd (grind (be, ct.in-Confirmed.is))
+            , λ lid c1. grind (same, c1)
+            , λ lid cf _. absurd (grind (cf, ct.in-Confirmed.is, ct.if-kind-eq0.is))
+            , λ lid cf _. absurd (grind (cf, ct.in-Confirmed.is, ct.if-kind-eq0.is))
+            )
+        ]
+    ] in
+  let new_len : length known.borrow-push.new ≡ length (before ++ [ x ]) =
+    ap length out_eq ∙ length-append known.loop-e.out [ y ] ∙ ap (λ n. n + 1) len_eq ∙ sym (length-append before [ x ]) in
+  ( before ++ [ x ]
+  , whole
+  , ( new_len
+    , λ i e at_bx. elim (at-pushed before i x at_bx) [
+        | inl (ieq, same_e) ↦
+          (y, subst (λ l. get_elem? l i ≡ Some y) (sym out_eq)
+            (subst (λ k. get_elem? (known.loop-e.out ++ [ y ]) k ≡ Some y) (sym (ieq ∙ sym len_eq)) (at_end known.loop-e.out y)),
+            subst (λ v. MarkedEntry known.args.ids.now v y) (sym same_e) me)
+        | inr (_, at_b) ↦
+          let (e', at_o, me') = map_at i e at_b in
+          (e', subst (λ l. get_elem? l i ≡ Some e') (sym out_eq) (at-kept known.loop-e.out i y at_o), me')
+      ]
+    )
+  )
+
+pub mark_pending-returns {𝓁} : mark_pending-returns-goal {𝓁}
+mark_pending-returns known =
+  let (before, eq_pend, ml) = known.loop-e.invariant in
+  let empty_iter : known.loop-e.e-iterator ≡ [] = grind in
+  let b_is_p : before ≡ known.args.pending = grind (append-nil before, empty_iter, eq_pend) in
+  subst (λ l. MarkedList known.args.ids.now l known.loop-e.out) b_is_p ml
+
+pub push-invariant_of-q {𝓁} : push-invariant_of-q-goal {𝓁}
+push-invariant_of-q known =
+  let old = known.args.q.old in
+  let inv = known.ranges.q-invariant in
+  let entry : Entry = record { id = old.next_id; kind = known.args.kind; } in
+  let cat_eq : old.in_flight ++ known.borrow-push.new ≡ (old.in_flight ++ old.pending) ++ [ entry ] =
+    ap (λ l. old.in_flight ++ l) known.push.ensures.value ∙ sym (append_assoc old.in_flight old.pending [ entry ]) in
+  record {
+    ordered = subst (λ l. StrictlyOrdered l (old.next_id + 1)) (sym cat_eq)
+      (ordered-snoc (old.in_flight ++ old.pending) entry old.next_id (old.next_id + 1) inv.ordered omega omega);
+    ready_in_flight = inv.ready_in_flight;
+    next_pos = grind inv.next_pos;
+  }
+
+pub mark_ready-invariant_of-q {𝓁} : mark_ready-invariant_of-q-goal {𝓁}
+mark_ready-invariant_of-q known =
+  let old = known.args.q.old in
+  let inv = known.ranges.q-invariant in
+  let swapped : known.borrow-swap-2.new ≡ old.pending = grind known.swap.ensures in
+  let ml : MarkedList known.args.ids.now old.pending known.mark_pending-pending.result =
+    subst (λ l. MarkedList known.args.ids.now l known.mark_pending-pending.result) swapped known.mark_pending-pending.ensures.value in
+  record {
+    ordered = ordered-concat-marked known.args.ids.now old.in_flight old.pending known.mark_pending-pending.result old.next_id inv.ordered ml;
+    ready_in_flight = inv.ready_in_flight;
+    next_pos = inv.next_pos;
+  }
+
+pub take_ready-invariant_of-q {𝓁} : take_ready-invariant_of-q-goal {𝓁}
+take_ready-invariant_of-q known =
+  let old = known.args.q.old in
+  let inv = known.ranges.q-invariant in
+  let inf_nil : old.in_flight ≡ [] = nil-of-len0 old.in_flight (grind (known.is_empty.ensures.value, known.if-not-is_empty.is)) in
+  let ord_pend : StrictlyOrdered old.pending old.next_id =
+    subst (λ l. StrictlyOrdered (l ++ old.pending) old.next_id) inf_nil inv.ordered in
+  let batch = known.split_ready-batch.result.0 in
+  let rest = known.split_ready-batch.result.1 in
+  let kept = known.trim_entries-kept.result.0 in
+  let swapped : known.borrow-swap-2.new ≡ old.pending = grind known.swap.ensures in
+  let (eq_br, ar_b, _) : SplitReady old.pending batch rest =
+    subst (λ l. SplitReady l batch rest) swapped known.split_ready-batch.ensures.value in
+  let ord_br : StrictlyOrdered (batch ++ rest) old.next_id =
+    subst (λ l. StrictlyOrdered l old.next_id) (sym eq_br) ord_pend in
+  let tr = known.trim_entries-kept.ensures.value in
+  let ord_rest : StrictlyOrdered rest old.next_id =
+    ordered-suffix batch rest old.next_id ord_br in
+  record {
+    ordered = ordered-concat-sub batch rest kept old.next_id ord_br (tr.1 old.next_id ord_rest) tr.2;
+    ready_in_flight = ar_b;
+    next_pos = inv.next_pos;
+  }
+
+pub take_ready-returns {𝓁} : take_ready-returns-goal {𝓁}
+take_ready-returns known =
+  let old = known.args.q.old in
+  let inf_nil : old.in_flight ≡ [] = nil-of-len0 old.in_flight (grind (known.is_empty.ensures.value, known.if-not-is_empty.is)) in
+  let batch = known.split_ready-batch.result.0 in
+  let rest = known.split_ready-batch.result.1 in
+  let kept = known.trim_entries-kept.result.0 in
+  let ev = known.trim_entries-kept.result.1 in
+  let swapped : known.borrow-swap-2.new ≡ old.pending = grind known.swap.ensures in
+  let sr : SplitReady old.pending batch rest =
+    subst (λ l. SplitReady l batch rest) swapped known.split_ready-batch.ensures.value in
+  let bids_eq : known.entry_ids-batch_ids.result ≡ entry_ids_spec batch =
+    grind (known.entry_ids-batch_ids.ensures.value, known.deref.ensures.value) in
+  inr (inf_nil, grind, grind,
+    (rest, ev,
+      subst (λ b. SplitReady old.pending b rest) (grind known.end-q) sr,
+      subst (λ k. Trimmed rest old.max_pending k ev) (grind known.end-q) known.trim_entries-kept.ensures.value,
+      grind (bids_eq, known.end-q)))
+
+pub commit_flush-invariant_of-q {𝓁} : commit_flush-invariant_of-q-goal {𝓁}
+commit_flush-invariant_of-q known =
+  let old = known.args.q.old in
+  let inv = known.ranges.q-invariant in
+  let new_inf_nil : known.borrow-swap.new ≡ [] = known.swap.ensures.value ∙ known.new-in_flight.ensures.value in
+  let ord_p : StrictlyOrdered old.pending old.next_id = ordered-suffix old.in_flight old.pending old.next_id inv.ordered in
+  record {
+    ordered = subst (λ l. StrictlyOrdered (l ++ old.pending) old.next_id) (sym new_inf_nil) ord_p;
+    ready_in_flight = subst AllReady (sym new_inf_nil) all-ready-nil;
+    next_pos = inv.next_pos;
+  }
+
+pub fail_flush-invariant_of-q {𝓁} : fail_flush-invariant_of-q-goal {𝓁}
+fail_flush-invariant_of-q known =
+  let old = known.args.q.old in
+  let inv = known.ranges.q-invariant in
+  let new_inf_nil : known.borrow-swap.new ≡ [] = known.swap.ensures.value ∙ known.new-in_flight.ensures.value in
+  let comb_eq : known.concat_entries-combined.result ≡ old.in_flight ++ old.pending =
+    known.concat_entries-combined.ensures.value ∙ grind (known.swap.ensures, known.swap-2.ensures) in
+  let ord_comb : StrictlyOrdered known.concat_entries-combined.result old.next_id =
+    subst (λ l. StrictlyOrdered l old.next_id) (sym comb_eq) inv.ordered in
+  let ord_kept : StrictlyOrdered known.trim_entries-kept.result.0 old.next_id =
+    known.trim_entries-kept.ensures.value.1 old.next_id ord_comb in
+  record {
+    ordered = subst (λ l. StrictlyOrdered (l ++ known.trim_entries-kept.result.0) old.next_id) (sym new_inf_nil) ord_kept;
+    ready_in_flight = subst AllReady (sym new_inf_nil) all-ready-nil;
+    next_pos = inv.next_pos;
+  }

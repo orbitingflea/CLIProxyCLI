@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "keeper",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//lists",
+        "//notes",
+        "//tickets",
+        "@rattle//library/std",
+    ],
+)

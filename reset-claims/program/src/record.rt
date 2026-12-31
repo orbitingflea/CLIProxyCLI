@@ -1,0 +1,60 @@
+//! One claim as one line of text. Tabs separate the request, the owner, and whether the request is known to have used one.
+
+use claims::Claim;
+
+pub fn known(used: bool) -> &'static str {
+    if used { "used" } else { "open" }
+}
+
+pub fn write(claim: &Claim) -> String {
+    format!("{}\t{}\t{}", claim.request, claim.owner, known(claim.used))
+}
+
+pub fn read(line: &str) -> Result<Claim, String> {
+    let parts: Vec<&str> = line.split('\t').collect();
+    match parts.as_slice() {
+        [request, owner, known] => Ok(Claim {
+            owner: owner.to_string(),
+            request: request.to_string(),
+            used: match *known {
+                "used" => true,
+                "open" => false,
+                _ => return Err("a claim is not readable".to_string()),
+            },
+        }),
+        _ => Err("a claim is not readable".to_string()),
+    }
+}
+
+pub fn write_all(claims: &[Claim]) -> String {
+    claims.iter().map(|claim| write(claim) + "\n").collect()
+}
+
+pub fn read_all(text: &str) -> Result<Vec<Claim>, String> {
+    if !text.is_empty() && !text.ends_with('\n') {
+        return Err("the last claim is cut off".to_string());
+    }
+    text.lines().map(read).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(owner: &str, used: bool) -> Claim {
+        Claim { owner: owner.to_string(), request: "r".to_string(), used }
+    }
+
+    #[test]
+    fn claims_survive_the_file() {
+        let claims = vec![claim("a", false), claim("b", true)];
+        assert!(read_all(&write_all(&claims)).ok() == Some(claims));
+    }
+
+    #[test]
+    fn damaged_text_is_refused() {
+        for text in ["r\to\topen", "r\topen\n", "r\to\t\topen\n", "r\to\tmaybe\n", "\n"] {
+            assert!(read_all(text).is_err());
+        }
+    }
+}

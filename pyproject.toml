@@ -1,0 +1,72 @@
+[build-system]
+requires = ["setuptools>=77.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cliproxycli"
+version = "0.1.0"
+description = "Same-CLI transparent credential proxy and account-pool scheduler for official coding CLIs."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.12"
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "aiohappyeyeballs>=2.4",
+    "cryptography>=41.0",
+    "h11>=0.16",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+]
+
+[project.urls]
+Homepage = "https://github.com/orbitingflea/CLIProxyCLI"
+Repository = "https://github.com/orbitingflea/CLIProxyCLI"
+Issues = "https://github.com/orbitingflea/CLIProxyCLI/issues"
+
+[project.optional-dependencies]
+dev = ["black", "pyrefly", "pytest", "ruff"]
+
+[project.scripts]
+cliproxyclid = "cliproxycli.daemon.cli:main"
+cliproxycli-forwarder = "cliproxycli.hook.forwarder:main"
+cliproxycli-hook = "cliproxycli.hook.cli:main"
+cliproxycli-contribute = "cliproxycli.contribute.cli:main"
+
+[tool.setuptools.package-data]
+"cliproxycli.contribute" = ["static/*"]
+
+[tool.ruff.lint]
+select = [
+    "A",
+    "B",
+    "BLE",
+    "E",
+    "F",
+    "I",
+    "N",
+    "PLC",
+    "PLR09",
+    "PLW",
+    "RUF",
+    "SIM",
+    "SLF",
+    "UP",
+    "W",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["BLE001", "SLF001"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.pyrefly]
+project-includes = ["src", "tests"]
+search-path = ["src", "tests"]
+python-version = "3.12"

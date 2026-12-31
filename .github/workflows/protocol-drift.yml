@@ -1,0 +1,53 @@
+name: Protocol drift
+
+on:
+  schedule:
+    - cron: "37 3 * * *" # Clear of midnight UTC, when dates inside requests change.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # Stops when any command of a pipe fails.
+
+jobs:
+  latest-clis:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+
+      - name: Install the latest official CLIs
+        id: clis
+        run: |
+          npm install -g @anthropic-ai/claude-code@latest @openai/codex@latest
+          curl -fsSL https://antigravity.google/cli/install.sh | bash
+          claude --version
+          codex --version
+          agy --version
+          bun --version
+
+      - name: Check the Claude reset-credit protocol
+        run: pytest -q tests/test_claude_reset_credits_fuzz.py
+
+      - name: Compare each CLI with itself
+        if: ${{ !cancelled() && steps.clis.outcome == 'success' }}
+        run: python tests/e2e/wire_fuzz.py --suite aa --out-dir "$RUNNER_TEMP/wire-fuzz/aa"
+
+      - name: Compare each CLI with and without CLIProxyCLI
+        if: ${{ !cancelled() && steps.clis.outcome == 'success' }}
+        run: python tests/e2e/wire_fuzz.py --suite full --cases 40 --out-dir "$RUNNER_TEMP/wire-fuzz/full"
+
+      - name: Keep the failed cases
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wire-fuzz
+          path: ${{ runner.temp }}/wire-fuzz
+          if-no-files-found: ignore

@@ -1,0 +1,262 @@
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, true, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleOwnership.References use RefValue
+from Rattle.keeper.types use
+    Account as Account-look, Answer, Ask, Error, FiveHour as Five, Health, Healthy, Known, Limit, Limited, LimitedOrRefused, Look, NEVER,
+    NeedsLogin, Quota as Quota-look, RateLimited, Refused, SevenDay as Seven, Source, Standing, Unknown, Usage,
+    When, Window, Windows as Windows-look
+from Rattle.lists.specs use In
+from std.List use map
+from Rattle.notes.specs use Current, Overrules
+from Rattle.notes.types use
+    Account, Answer as Answer-topic, Checked, Disabled, Fact, FiveHour, Found, Limit as Limit-topic, Login, Note, Quota, SevenDay,
+    SignIn, Time, Topic, Upstream, Windows
+from Rattle.tickets.specs use Heard
+from Rattle.tickets.types use Memory, Ticket
+use Rattle.tickets.specs as tickets
+
+-- The provider does not let the account in, or it does not work.
+abbrev pub Blocks : Fact → Type 0
+Blocks fact = (fact.topic ≡ Login) ⊎ (fact.topic ≡ Disabled) ⊎ ((fact.topic ≡ Answer-topic) × (fact.well ≡ false))
+
+abbrev pub Bad : Health → Type 0
+Bad health = (health ≡ NeedsLogin) ⊎ (health ≡ Error)
+
+abbrev pub Moment : Note → ℕ
+Moment (Found fact) = fact.seen
+Moment (Checked check) = check.began
+
+abbrev pub state : Topic → Bool → List ℕ → Source → Fact
+state topic well detail source = record {
+  topic = topic;
+  scope = [];
+  seen = source.seen;
+  until = NEVER;
+  read = source.read;
+  well = well;
+  value = [];
+  detail = detail;
+}
+
+-- What an answer says about its health. The provider's words are kept with a problem.
+abbrev pub state-notes : Health → Bool → Source → List Note
+state-notes Unknown persistent source = []
+state-notes Healthy persistent source = [ Found (state Answer-topic true [] source) ]
+state-notes RateLimited persistent source = [ Found (state Answer-topic true [] source) ]
+state-notes NeedsLogin persistent source = [ Found (state Login false source.detail source) ]
+state-notes Error true source = [ Found (state Disabled false source.detail source) ]
+state-notes Error false source = [ Found (state Answer-topic false source.detail source) ]
+
+-- A rate limit that is not described is a limit of the whole account without an end.
+abbrev pub limits-of : Health → List Limit → List Limit
+limits-of RateLimited [] = [ record { family = []; until = None; } ]
+limits-of _ limits = limits
+
+abbrev pub end-of : Option Time → ℕ
+end-of None = NEVER
+end-of (Some time) = time.at
+
+abbrev pub words-of : Option Time → List ℕ
+words-of None = []
+words-of (Some time) = time.text
+
+abbrev pub limit-note : Source → Limit → Note
+limit-note source limit = Found (record {
+  topic = Limit-topic;
+  scope = limit.family;
+  seen = source.seen;
+  until = end-of limit.until;
+  read = source.read;
+  well = false;
+  value = words-of limit.until;
+  detail = source.detail;
+})
+
+abbrev pub topic-of : Window → Topic
+topic-of Five = FiveHour
+topic-of Seven = SevenDay
+
+abbrev pub usage-note : Source → Usage → Note
+usage-note source usage = Found (record {
+  topic = topic-of usage.window;
+  scope = usage.family;
+  seen = source.seen;
+  until = NEVER;
+  read = source.read;
+  well = true;
+  value = usage.value;
+  detail = [];
+})
+
+-- Only a healthy answer clears anything, and only what its question looked at.
+abbrev pub check-notes : Look → Health → ℕ → List Note
+check-notes Windows-look Healthy began = [ Checked (record { reach = Windows; scope = []; began = began; }) ]
+check-notes (Quota-look family) Healthy began = [ Checked (record { reach = Quota; scope = family; began = began; }) ]
+check-notes Account-look Healthy began = [ Checked (record { reach = Account; scope = []; began = began; }) ]
+check-notes _ _ began = []
+
+abbrev pub source-of : Answer → ℕ → Source
+source-of answer seen = record { seen = seen; read = answer.read; detail = answer.detail; }
+
+abbrev pub fact-notes : Answer → ℕ → List Note
+fact-notes answer seen =
+  (state-notes answer.health answer.persistent (source-of answer seen)
+    ++ map (limit-note (source-of answer seen)) (limits-of answer.health answer.limits))
+    ++ map (usage-note (source-of answer seen)) answer.usage
+
+-- All that an answer says, and nothing else.
+abbrev pub said : Look → Answer → ℕ → List Note
+said look answer seen = fact-notes answer seen ++ check-notes look answer.health seen
+
+abbrev pub Apart : List Note → Type 0
+Apart notes = (note by : Note) → In notes note → In notes by → Overrules by note → by ≡ note
+
+abbrev pub Holds : Memory → List Note → Type 0
+Holds memory notes = tickets.Sound memory × Apart notes
+
+abbrev pub Sound : Known → Type 0
+Sound known = Holds known.memory known.notes
+
+-- All that is known is when it began.
+abbrev pub Blank : Known → Type 0
+Blank known =
+  (known.notes ≡ [ Checked (record { reach = Account; scope = []; began = known.memory.start; }) ])
+    × (known.memory.floor ≡ 0)
+    × (known.memory.heard ≡ [])
+
+abbrev pub read-at : Option Time → Option ℕ
+read-at None = None
+read-at (Some time) = Some time.at
+
+-- An answer to a question from before the login says nothing. Any other answer adds what it says, dated no later than its
+-- question. Duty of the caller: it takes a ticket for news that nobody asked for when the news arrives.
+abbrev pub Learnt : When → Ticket → Look → Answer → Known → Known → Type 0
+Learnt when ticket look answer before after =
+  Sound after
+    × (ticket.number < before.memory.start → after ≡ before)
+    × (before.memory.start ≤ ticket.number → (seen : ℕ)
+      × Heard before.memory ticket (read-at answer.read) when.oldest seen after.memory
+      × Current when.now (before.notes ++ said look answer seen) after.notes)
+
+abbrev pub Told : When → Ticket → Note → Known → Known → Type 0
+Told when ticket note before after =
+  Sound after
+    × (after.memory ≡ before.memory)
+    × (ticket.number < before.memory.start → after ≡ before)
+    × (before.memory.start ≤ ticket.number → Current when.now (before.notes ++ [ note ]) after.notes)
+
+abbrev pub Ages : Topic → Type 0
+Ages topic = (topic ≡ Answer-topic) ⊎ (topic ≡ FiveHour) ⊎ (topic ≡ SevenDay)
+
+-- A fact counts until it ends. Health and usage also stop counting when their reading is too old.
+abbrev pub Counts : When → Fact → Type 0
+Counts when fact =
+  (when.now < fact.until) × (Ages fact.topic → (read : Time) → fact.read ≡ Some read → when.oldest ≤ read.at)
+
+abbrev pub Shows : When → List Note → Fact → Type 0
+Shows when notes fact = In notes (Found fact) × Counts when fact
+
+abbrev pub Shut-out : When → List Note → Type 0
+Shut-out when notes = (fact : Fact) × Shows when notes fact × Blocks fact
+
+-- Nothing that counts shuts the account out or limits all of it.
+abbrev pub Fine : When → List Note → Type 0
+Fine when notes = (fact : Fact) → Shows when notes fact → Blocks fact ⊎ ((fact.topic ≡ Limit-topic) × (fact.scope ≡ [])) → ⊥
+
+abbrev pub whole : List ℕ → ℕ → ℕ → ℕ
+whole [] one other = one
+whole (_ ∷ _) one other = other
+
+abbrev pub rank-of : Ask → Topic → Bool → List ℕ → ℕ
+rank-of Standing Login well scope = 5
+rank-of Standing Disabled well scope = 4
+rank-of Standing Answer-topic true scope = 1
+rank-of Standing Answer-topic false scope = 3
+rank-of Standing Limit-topic well scope = whole scope 2 0
+rank-of Standing FiveHour well scope = 0
+rank-of Standing SevenDay well scope = 0
+rank-of Standing Upstream well scope = 0
+rank-of Limited Limit-topic well scope = whole scope 1 0
+rank-of Limited _ well scope = 0
+rank-of Refused Upstream well scope = 1
+rank-of Refused _ well scope = 0
+rank-of LimitedOrRefused Limit-topic well scope = whole scope 1 0
+rank-of LimitedOrRefused Upstream well scope = 1
+rank-of LimitedOrRefused _ well scope = 0
+
+abbrev pub rank : Ask → Fact → ℕ
+rank ask fact = rank-of ask fact.topic fact.well fact.scope
+
+abbrev pub Below : Ask → Fact → Fact → Type 0
+Below ask fact top = (rank ask fact < rank ask top) ⊎ ((rank ask fact ≡ rank ask top) × (fact.until ≤ top.until))
+
+abbrev pub Silent : Ask → When → List Note → Type 0
+Silent ask when notes = (fact : Fact) → Shows when notes fact → rank ask fact ≡ 0
+
+abbrev pub First : Ask → When → List Note → Fact → Type 0
+First ask when notes top =
+  Shows when notes top × (0 < rank ask top) × ((fact : Fact) → Shows when notes fact → Below ask fact top)
+
+abbrev pub Leads : When → List Note → Fact → Fact → Type 0
+Leads when notes by fact =
+  Shows when notes by × (by.topic ≡ fact.topic) × (by.scope ≡ fact.scope) × (fact.until < by.until)
+
+abbrev pub Alone : When → List Note → Fact → Type 0
+Alone when notes fact = (by : Fact) → Leads when notes by fact → ⊥
+
+abbrev pub Stands : When → List Note → Fact → Type 0
+Stands when notes fact = Shows when notes fact × Alone when notes fact
+
+-- A fact that counts rests on a reading from `time`. A request that was turned away is not a reading.
+abbrev pub Read : When → List Note → Time → Type 0
+Read when notes time = (fact : Fact) × Shows when notes fact × (fact.topic ≡ Upstream → ⊥) × (fact.read ≡ Some time)
+
+abbrev pub Latest : When → List Note → Option (RefValue Time) → Type 0
+Latest when before latest =
+  (latest ≡ None → (time : Time) → Read when before time → ⊥)
+    × ((top : RefValue Time) → latest ≡ Some top → Read when before top.now × ((time : Time) → Read when before time → time.at ≤ top.now.at))
+
+-- The state of a search that has seen only the notes in `before`.
+abbrev pub Best : Ask → When → List Note → Option (RefValue Fact) → Type 0
+Best ask when before best =
+  (best ≡ None → Silent ask when before) × ((top : RefValue Fact) → best ≡ Some top → First ask when before top.now)
+
+abbrev pub Gathered : When → List Note → List Note → List (RefValue Fact) → Type 0
+Gathered when notes before found =
+  ((fact : RefValue Fact) → In found fact → Shows when before fact.now × Alone when notes fact.now)
+    × ((fact : Fact) → Shows when before fact → Alone when notes fact → (shown : RefValue Fact) × In found shown × (shown.now ≡ fact))
+
+-- A verified login counts if the reading is healthy or nothing shuts the account out after it.
+abbrev pub Verified : When → Answer → Known → Type 0
+Verified when answer read = (answer.health ≡ Healthy) ⊎ (Shut-out when read.notes → ⊥)
+
+abbrev pub Refreshed : When → Ticket → Answer → Known → Known → Type 0
+Refreshed when ticket answer before after =
+  (read : Known) × Learnt when ticket Windows-look answer before read
+    × (((Verified when answer read → ⊥) × (after ≡ read))
+      ⊎ (Verified when answer read
+        × Told when ticket (Checked (record { reach = SignIn; scope = []; began = ticket.number; })) read after))
+
+-- What it says that the provider turned away the question with this number.
+abbrev pub turned-away : ℕ → Time → Fact
+turned-away number until = record {
+  topic = Upstream;
+  scope = [];
+  seen = number;
+  until = until.at;
+  read = None;
+  well = false;
+  value = until.text;
+  detail = [];
+}
+
+abbrev pub health-of : Topic → Bool → Health
+health-of Login well = NeedsLogin
+health-of Disabled well = Error
+health-of Limit-topic well = RateLimited
+health-of _ true = Healthy
+health-of _ false = Error
+
+-- An account stands as its gravest fact says, and is unknown only if no fact says how it stands.
+abbrev pub Judged : When → List Note → Health → Option (RefValue Fact) → Type 0
+Judged when notes health None = (health ≡ Unknown) × Silent Standing when notes
+Judged when notes health (Some top) = (health ≡ health-of top.now.topic top.now.well) × First Standing when notes top.now

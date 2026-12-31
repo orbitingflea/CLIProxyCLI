@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use List, ⊤, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.lists.specs use In
+from Rattle.notes.types use Account, Check, Checked, Disabled, Fact, FiveHour, Found, Limit, Login, Note, Quota, Reach, SevenDay, SignIn, Upstream, Windows
+
+-- What a check really looks at. It clears nothing else.
+abbrev pub Looks : Reach → Check → Fact → Type 0
+Looks Account check fact = ⊤
+Looks Windows check fact = (fact.topic ≡ FiveHour) ⊎ (fact.topic ≡ SevenDay)
+Looks Quota check fact = (fact.topic ≡ Limit) × (fact.scope ≡ check.scope)
+Looks SignIn check fact = (fact.topic ≡ Login) ⊎ (fact.topic ≡ Disabled) ⊎ (fact.topic ≡ Upstream)
+
+abbrev pub Covers : Check → Fact → Type 0
+Covers check fact = Looks check.reach check fact
+
+-- A check overrules only what was seen before it began. A fact overrules one on the same topic that is no newer and does
+-- not last longer.
+abbrev pub Overrules : Note → Note → Type 0
+Overrules (Found new) (Found old) =
+  (new.topic ≡ old.topic) × (new.scope ≡ old.scope) × (old.seen ≤ new.seen) × (old.until ≤ new.until)
+Overrules (Checked check) (Found fact) = (fact.seen < check.began) × Covers check fact
+Overrules (Checked new) (Checked old) = (new.reach ≡ old.reach) × (new.scope ≡ old.scope) × (old.began ≤ new.began)
+Overrules (Found fact) (Checked check) = ⊥
+
+-- A fact ends. A check does not, since it speaks only of the past.
+abbrev pub Lasts : ℕ → Note → Type 0
+Lasts now (Found fact) = now < fact.until
+Lasts now (Checked check) = ⊤
+
+-- Only things that were told and still last are held, everything told that still lasts is held or overruled by something
+-- held, and nothing held overrules something else that is held.
+abbrev pub Current : ℕ → List Note → List Note → Type 0
+Current now told held =
+  ((note : Note) → In held note → In told note × Lasts now note)
+    × ((note : Note) → In told note → Lasts now note → (by : Note) × In held by × Overrules by note)
+    × ((note by : Note) → In held note → In held by → Overrules by note → by ≡ note)
+
+-- Assumed where the order of telling must not matter: two notes that could replace each other are the same note.
+abbrev pub Numbered : List Note → Type 0
+Numbered told = (a b : Note) → In told a → In told b → Overrules a b → Overrules b a → a ≡ b

@@ -1,0 +1,179 @@
+from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleOwnership.References use RefValue
+from Rattle.keeper.specs use Alone, Below, Best, Counts, Gathered, Latest, Leads, Read, Shows, rank
+from Rattle.keeper.types use Ask, When
+from Rattle.lists.specs use In, in-end, in-snoc, to-front
+from Rattle.notes.types use Fact, Found, Note, Time, Upstream
+from std.Path use subst, sym, ◌∙◌
+
+pub shown-before
+  : (when : When) (before : List Note) (note : Note) (fact : Fact)
+    → Shows when (before ++ [ note ]) fact
+    → Shows when before fact ⊎ ((note ≡ Found fact) × Counts when fact)
+shown-before when before note fact (at, counts) = elim (in-snoc before note (Found fact) at) [
+  | inl old ↦ inl (old, counts)
+  | inr is ↦ inr (sym is, counts)
+]
+
+pub to-all : (when : When) (before rest : List Note) (fact : Fact) → Shows when before fact → Shows when (before ++ rest) fact
+to-all when before rest fact (at, counts) = (to-front before rest (Found fact) at, counts)
+
+pub shown-last
+  : (when : When) (before : List Note) (note : Note) (fact : Fact)
+    → note ≡ Found fact
+    → Counts when fact
+    → Shows when (before ++ [ note ]) fact
+shown-last when before note fact is counts = (subst (In (before ++ [ note ])) is (in-end before note), counts)
+
+below-both : (ask : Ask) (a b c : Fact) → Below ask a b → Below ask b c → Below ask a c
+below-both ask a b c ab bc = grind
+
+pub passed
+  : (ask : Ask) (when : When) (before : List Note) (note : Note) (best : Option (RefValue Fact))
+    → Best ask when before best
+    → ((fact : Fact) → note ≡ Found fact → Counts when fact
+      → (rank ask fact ≡ 0) ⊎ ((top : RefValue Fact) × (best ≡ Some top) × Below ask fact top.now))
+    → Best ask when (before ++ [ note ]) best
+passed ask when before note best (none, some) skip =
+  (λ is fact shows. elim (shown-before when before note fact shows) [
+      | inl old ↦ none is fact old
+      | inr (same, counts) ↦ elim (skip fact same counts) [
+          | inl nothing ↦ nothing
+          | inr (top, there, below) ↦ absurd (grind (is, there))
+        ]
+    ]
+    , λ top is. let (shows, above, all) = some top is in
+      (to-all when before [ note ] top.now shows, above, λ fact shown. elim (shown-before when before note fact shown) [
+          | inl old ↦ all fact old
+          | inr (same, counts) ↦ elim (skip fact same counts) [
+              | inl nothing ↦ inl (grind (nothing, above))
+              | inr (other, there, below) ↦
+                let one : other ≡ top = grind (sym there ∙ is) in
+                subst (λ r. Below ask fact r.now) one below
+            ]
+        ]))
+
+either : {A : Type 0} (best : Option A) → (best ≡ None) ⊎ ((top : A) × (best ≡ Some top))
+either None = inl grind
+either (Some top) = inr (top, grind)
+
+pub taken
+  : (ask : Ask) (when : When) (before : List Note) (note : Note) (best : Option (RefValue Fact)) (new : RefValue Fact)
+    → Best ask when before best
+    → note ≡ Found new.now
+    → Counts when new.now
+    → 0 < rank ask new.now
+    → ((top : RefValue Fact) → best ≡ Some top → Below ask top.now new.now)
+    → Best ask when (before ++ [ note ]) (Some new)
+taken ask when before note best new (none, some) is counts ranked over =
+  let old-below : (fact : Fact) → Shows when before fact → Below ask fact new.now =
+    λ fact shows. elim (either best) [
+      | inl nothing ↦ inl (grind (none nothing fact shows, ranked))
+      | inr (top, there) ↦ below-both ask fact top.now new.now ((some top there).2 fact shows) (over top there)
+    ] in
+  (λ no-one. absurd grind
+    , λ top same.
+      let one : new ≡ top = grind in
+      subst (λ r. Shows when (before ++ [ note ]) r.now × (0 < rank ask r.now)
+        × ((fact : Fact) → Shows when (before ++ [ note ]) fact → Below ask fact r.now)) one
+        (shown-last when before note new.now is counts, ranked, λ fact shown. elim (shown-before when before note fact shown) [
+            | inl old ↦ old-below fact old
+            | inr (again, _) ↦ grind (sym is ∙ again)
+          ]))
+
+pub left-out
+  : (when : When) (notes before : List Note) (note : Note) (found : List (RefValue Fact))
+    → Gathered when notes before found
+    → ((fact : Fact) → note ≡ Found fact → Counts when fact → (by : Fact) × Leads when notes by fact)
+    → Gathered when notes (before ++ [ note ]) found
+left-out when notes before note found (only, all) led =
+  (λ fact at. let (shows, alone) = only fact at in (to-all when before [ note ] fact.now shows, alone)
+    , λ fact shown alone. elim (shown-before when before note fact shown) [
+        | inl old ↦ all fact old alone
+        | inr (is, counts) ↦ let (by, leads) = led fact is counts in absurd (alone by leads)
+      ])
+
+pub put-in
+  : (when : When) (notes before : List Note) (note : Note) (found : List (RefValue Fact)) (new : RefValue Fact)
+    → Gathered when notes before found
+    → note ≡ Found new.now
+    → Counts when new.now
+    → Alone when notes new.now
+    → Gathered when notes (before ++ [ note ]) (found ++ [ new ])
+put-in when notes before note found new (only, all) is counts alone =
+  (λ fact at. elim (in-snoc found new fact at) [
+      | inl old ↦ let (shows, by-itself) = only fact old in (to-all when before [ note ] fact.now shows, by-itself)
+      | inr same ↦ subst (λ r. Shows when (before ++ [ note ]) r.now × Alone when notes r.now) (sym same)
+          (shown-last when before note new.now is counts, alone)
+    ]
+    , λ fact shown by-itself. elim (shown-before when before note fact shown) [
+        | inl old ↦ let (shown-old, at, same) = all fact old by-itself in (shown-old, to-front found [ new ] shown-old at, same)
+        | inr (again, _) ↦ (new, in-end found new, grind (sym is ∙ again))
+      ])
+
+pub not-led
+  : (when : When) (before : List Note) (note : Note) (fact : Fact)
+    → Alone when before fact
+    → ((by : Fact) → note ≡ Found by → Counts when by
+      → (by.topic ≡ fact.topic) × (by.scope ≡ fact.scope) × (fact.until < by.until) → ⊥)
+    → Alone when (before ++ [ note ]) fact
+not-led when before note fact alone other by (shown, topic, scope, longer) = elim (shown-before when before note by shown) [
+  | inl old ↦ alone by (old, topic, scope, longer)
+  | inr (is, counts) ↦ other by is counts (topic, scope, longer)
+]
+
+abbrev pub Rests : When → Note → Time → Type 0
+Rests when note time =
+  (fact : Fact) × (note ≡ Found fact) × Counts when fact × (fact.topic ≡ Upstream → ⊥) × (fact.read ≡ Some time)
+
+read-before
+  : (when : When) (before : List Note) (note : Note) (time : Time)
+    → Read when (before ++ [ note ]) time
+    → Read when before time ⊎ Rests when note time
+read-before when before note time (fact, shown, other, from) = elim (shown-before when before note fact shown) [
+  | inl old ↦ inl (fact, old, other, from)
+  | inr (is, counts) ↦ inr (fact, is, counts, other, from)
+]
+
+pub no-later
+  : (when : When) (before : List Note) (note : Note) (latest : Option (RefValue Time))
+    → Latest when before latest
+    → ((time : Time) → Rests when note time → (top : RefValue Time) × (latest ≡ Some top) × (time.at ≤ top.now.at))
+    → Latest when (before ++ [ note ]) latest
+no-later when before note latest (none, some) passes =
+  (λ is time read. elim (read-before when before note time read) [
+      | inl old ↦ none is time old
+      | inr new ↦ let (top, there, _) = passes time new in absurd (grind (is, there))
+    ]
+    , λ top is. let ((fact, shown, other, from), all) = some top is in
+      ((fact, to-all when before [ note ] fact shown, other, from), λ time read. elim (read-before when before note time read) [
+          | inl old ↦ all time old
+          | inr new ↦
+            let (last, there, below) = passes time new in
+            let one : last ≡ top = grind (sym there ∙ is) in
+            subst (λ r. time.at ≤ r.now.at) one below
+        ]))
+
+pub later
+  : (when : When) (before : List Note) (note : Note) (latest : Option (RefValue Time)) (new : RefValue Time)
+    → Latest when before latest
+    → Rests when note new.now
+    → ((top : RefValue Time) → latest ≡ Some top → top.now.at < new.now.at)
+    → Latest when (before ++ [ note ]) (Some new)
+later when before note latest new (none, some) (fact, is, counts, other, from) over =
+  let old-below : (time : Time) → Read when before time → time.at ≤ new.now.at =
+    λ time read. elim (either latest) [
+      | inl nothing ↦ absurd (none nothing time read)
+      | inr (top, there) ↦ grind ((some top there).1 time read, over top there)
+    ] in
+  (λ no-one. absurd grind
+    , λ top same.
+      let one : new ≡ top = grind in
+      subst (λ r. Read when (before ++ [ note ]) r.now × ((time : Time) → Read when (before ++ [ note ]) time → time.at ≤ r.now.at)) one
+        ((fact, shown-last when before note fact is counts, other, from), λ time read. elim (read-before when before note time read) [
+            | inl old ↦ old-below time old
+            | inr (again, is', _, _, from') ↦
+              let twin : fact ≡ again = grind (sym is ∙ is') in
+              let equal : new.now ≡ time = grind (from, from', twin) in
+              grind (equal)
+          ]))

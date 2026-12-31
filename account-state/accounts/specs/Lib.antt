@@ -1,0 +1,145 @@
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, max, min, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.accounts.types use Account, Accounts, Answered, Issued, LoggedIn, Login, News, Poll, Tried, TurnedAway
+from Rattle.keeper.specs use Blank, Judged, Learnt, Refreshed, Told as Noted, turned-away
+from Rattle.keeper.types use Answer, Known, NeedsLogin, Nothing, When
+from Rattle.lists.specs use In
+from Rattle.notes.types use Fact, Found
+from Rattle.tickets.types use Counter, Ticket
+from Rattle.waits.specs use Told, wait
+from Rattle.waits.types use Tries
+from RattleOwnership.References use RefValue
+
+-- Proven rules: the contracts of `src/lib.rt` and the theorems of `proofs/Story.antt`.
+--
+-- The proofs do not check the duties of our own code or the outside assumptions.
+
+abbrev pub Named : List ℕ → Account → Type 0
+Named name account = account.name ≡ name
+
+abbrev pub Alone : List Account → Type 0
+Alone held = (one other : Account) → In held one → In held other → one.name ≡ other.name → one ≡ other
+
+-- The accounts with another name are the same before and after.
+abbrev pub Others : List ℕ → List Account → List Account → Type 0
+Others name before after =
+  ((other : Account) → (Named name other → ⊥) → In before other → In after other)
+    × ((other : Account) → (Named name other → ⊥) → In after other → In before other)
+
+abbrev pub Parted : List ℕ → List Account → Option Account → List Account → Type 0
+Parted name held found others =
+  Others name held others
+    × ((other : Account) → In others other → Named name other → ⊥)
+    × (found ≡ None → (account : Account) → In held account → Named name account → ⊥)
+    × ((account : Account) → found ≡ Some account → In held account × Named name account)
+
+abbrev pub Given : Counter → Ticket → Counter → Type 0
+Given before ticket after = (before.last < ticket.number) × (after.last ≡ ticket.number) × (ticket.asked ≤ ticket.number)
+
+abbrev pub Used-up : Counter → Type 0
+Used-up counter = counter.last ≡ 2 ^ 64 - 1
+
+-- A ticket is refused only if the numbers are used up. No account changes.
+abbrev pub Numbers : ℕ → Accounts → Accounts → Option Ticket → Type 0
+Numbers now before after (Some ticket) =
+  (after.held ≡ before.held) × Given before.counter ticket after.counter × (ticket.asked ≡ now)
+Numbers now before after None = (after ≡ before) × Used-up before.counter
+
+abbrev pub Unknown : List ℕ → List Account → Type 0
+Unknown name held = (account : Account) → In held account → Named name account → ⊥
+
+abbrev pub Fresh : Ticket → Tries → Type 0
+Fresh ticket tries = (tries.latest ≡ ticket.number) × (tries.heard ≡ 0) × (tries.fails ≡ 0)
+
+-- A new login starts from nothing: only `answer` says anything about it.
+abbrev pub Opened : List ℕ → When → Ticket → Answer → Account → Type 0
+Opened name when ticket answer account =
+  Named name account
+    × ((first : Known) × (first.memory.start ≡ ticket.number) × Blank first
+      × Learnt when ticket Nothing answer first account.known)
+    × Fresh ticket account.polls
+    × Fresh ticket account.logins
+    × (account.token ≡ ticket.number)
+    × (account.token_since ≡ ticket.number)
+
+-- News changes only the part of the account that it is about, and in the way that this part promises.
+abbrev pub Hears : When → Ticket → News → Account → Account → Type 0
+Hears when ticket (Answered look answer) before after =
+  Learnt when ticket look answer before.known after.known × (after.polls ≡ before.polls) × (after.logins ≡ before.logins)
+    × (after.token ≡ before.token) × (after.token_since ≡ before.token_since)
+Hears when ticket (LoggedIn answer) before after =
+  Refreshed when ticket answer before.known after.known × (after.polls ≡ before.polls) × (after.logins ≡ before.logins)
+    × (after.token ≡ before.token) × (after.token_since ≡ before.token_since)
+Hears when ticket (TurnedAway until) before after =
+  Noted when ticket (Found (turned-away ticket.number until)) before.known after.known
+    × (after.polls ≡ before.polls)
+    × (after.logins ≡ before.logins)
+    × (after.token ≡ before.token)
+    × (after.token_since ≡ before.token_since)
+Hears when ticket (Issued same) before after =
+  (after.token ≡ max before.token ticket.number)
+    × (after.known ≡ before.known) × (after.polls ≡ before.polls) × (after.logins ≡ before.logins)
+    × (before.token < ticket.number → same ≡ false → after.token_since ≡ ticket.number)
+    × (before.token < ticket.number → same ≡ true → before.known.memory.start < before.token → after.token_since ≡ before.token_since)
+    × (before.token < ticket.number → same ≡ true → before.token ≤ before.known.memory.start → after.token_since ≡ ticket.number)
+    × (ticket.number ≤ before.token → after.token_since ≡ before.token_since)
+Hears when ticket (Tried Poll worked) before after =
+  Told before.polls ticket worked when.now after.polls × (after.known ≡ before.known) × (after.logins ≡ before.logins)
+    × (after.token ≡ before.token) × (after.token_since ≡ before.token_since)
+Hears when ticket (Tried Login worked) before after =
+  Told before.logins ticket worked when.now after.logins × (after.known ≡ before.known) × (after.polls ≡ before.polls)
+    × (after.token ≡ before.token) × (after.token_since ≡ before.token_since)
+
+abbrev pub Opens : List ℕ → When → Answer → Accounts → Accounts → Bool → Type 0
+Opens name when answer before after true =
+  Others name before.held after.held
+    × ((ticket : Ticket) × Given before.counter ticket after.counter × (ticket.asked ≡ when.now)
+      × (account : Account) × In after.held account × Opened name when ticket answer account)
+Opens name when answer before after false = (after ≡ before) × Used-up before.counter
+
+abbrev pub Closes : List ℕ → Accounts → Accounts → Bool → Type 0
+Closes name before after closed =
+  (after.counter ≡ before.counter)
+    × Others name before.held after.held
+    × Unknown name after.held
+    × (closed ≡ false → Unknown name before.held)
+
+-- The answer goes to the account that is named, with the ticket of its own question. It is refused only if there is no such
+-- account or if the ticket cannot have been given out.
+abbrev pub Tells : List ℕ → When → ℕ → ℕ → News → Accounts → Accounts → Bool → Type 0
+Tells name when number asked news before after true =
+  (after.counter ≡ before.counter)
+    × Others name before.held after.held
+    × ((ticket : Ticket) × (ticket.number ≡ number) × (ticket.asked ≡ asked) × (number ≤ before.counter.last)
+      × (old new : Account) × In before.held old × Named name old × In after.held new × Named name new
+      × Hears when ticket news old new)
+Tells name when number asked news before after false =
+  (after.counter ≡ before.counter)
+    × ((account : Account) → In before.held account → In after.held account)
+    × ((account : Account) → In after.held account → In before.held account)
+    × ((before.counter.last < number) ⊎ (number < asked) ⊎ Unknown name before.held)
+
+-- A token is taken only if no newer question has brought one since the account was opened.
+abbrev pub Offers : List ℕ → When → ℕ → ℕ → Bool → Accounts → Accounts → Bool → Type 0
+Offers name when number asked same before after true =
+  Tells name when number asked (Issued same) before after true
+    × ((account : Account) → In before.held account → Named name account → account.token ≤ number)
+Offers name when number asked same before after false =
+  (told : Bool) × Tells name when number asked (Issued same) before after told
+    × (told ≡ true → (account : Account) × In before.held account × Named name account × (number < account.token))
+
+-- A token may be delivered only if its token generation is still the account's active token generation and login is not needed.
+abbrev pub HoldsTokenGen : List ℕ → When → ℕ → Accounts → Bool → Type 0
+HoldsTokenGen name when gen accounts true =
+  (account : Account) × In accounts.held account × Named name account
+    × (account.known.memory.start < account.token_since)
+    × (account.token_since ≡ gen)
+    × ((top : Option (RefValue Fact)) → Judged when account.known.notes NeedsLogin top → ⊥)
+HoldsTokenGen name when gen accounts false =
+  Unknown name accounts.held
+    ⊎ ((account : Account) × In accounts.held account × Named name account
+        × ((account.token_since ≤ account.known.memory.start)
+            ⊎ (account.token_since ≡ gen → ⊥)
+            ⊎ ((top : Option (RefValue Fact)) × Judged when account.known.notes NeedsLogin top)))
+
+abbrev pub due : Tries → ℕ → ℕ → ℕ → ℕ
+due tries idle first most = min (tries.heard + wait tries.fails idle first most) (2 ^ 64 - 1)

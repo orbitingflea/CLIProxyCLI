@@ -1,0 +1,197 @@
+//! Whether a reset request may be sent, and what is known about the one that was.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// One request to use a reset credit. `used` says that the request is known to have used one.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Claim {
+    pub owner: String,
+    pub request: String,
+    pub used: bool,
+}
+
+/// Which login is asking to send a reset request, and which recorded owners block or redeem it.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Target {
+    pub owner: String,
+    pub same_owners: Vec<String>,
+    pub block_owners: Vec<String>,
+    pub block_prefix: Option<String>,
+}
+
+/// What an ask leads to. `Blocked` stops a new send without redemption; `Redeemable` gives an earlier used request of the same login.
+#[derive(Drop)]
+pub enum Begun {
+    Sent,
+    Blocked(Claim),
+    Redeemable(Claim),
+}
+
+/// What became known about a request. `Used` and `Failed` are clear replies to it. `Heard` says that the caller got the result.
+#[derive(Copy, Clone)]
+pub enum News {
+    Used,
+    Failed,
+    Heard,
+}
+
+fn contains_owner(owners: &[String], owner: &String) -> bool
+    ensures found { result ≡ true → specs.InList owners.now owner.now }
+    ensures missing { result ≡ false → specs.InList owners.now owner.now → ⊥ }
+{
+    for i in 0..owners.len() {
+        if owners[i] == *owner {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_prefix(prefix: &Option<String>, owner: &String) -> bool
+    ensures found { result ≡ true → specs.HasPrefix prefix.now owner.now }
+    ensures missing { result ≡ false → specs.HasPrefix prefix.now owner.now → ⊥ }
+{
+    match prefix {
+        Some(text) => owner.as_str().starts_with(text.as_str()),
+        None => false,
+    }
+}
+
+fn same_login(target: &Target, owner: &String) -> bool
+    ensures found { result ≡ true → specs.SameLogin target.now owner.now }
+    ensures missing { result ≡ false → specs.SameLogin target.now owner.now → ⊥ }
+{
+    contains_owner(&target.same_owners, owner)
+}
+
+fn blocks(target: &Target, owner: &String) -> bool
+    ensures found { result ≡ true → specs.Blocks target.now owner.now }
+    ensures missing { result ≡ false → specs.Blocks target.now owner.now → ⊥ }
+{
+    if *owner == target.owner {
+        return true;
+    }
+    if same_login(target, owner) {
+        return true;
+    }
+    if contains_owner(&target.block_owners, owner) {
+        return true;
+    }
+    has_prefix(&target.block_prefix, owner)
+}
+
+fn find_open_blocking(claims: &[Claim], target: &Target) -> Option<usize>
+    ensures found {
+        (i : ℕ) → result ≡ Some i →
+            (claim : types.Claim) × specs.At claims.now i claim × specs.Blocks target.now claim.owner × (claim.used ≡ false)
+    }
+    ensures missing {
+        result ≡ None →
+            (i : ℕ) (claim : types.Claim) → specs.At claims.now i claim → specs.Blocks target.now claim.owner → claim.used ≡ false → ⊥
+    }
+{
+    for i in 0..claims.len() {
+        if !claims[i].used && blocks(target, &claims[i].owner) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn find_same_login(claims: &[Claim], target: &Target) -> Option<usize>
+    ensures found {
+        (i : ℕ) → result ≡ Some i →
+            (claim : types.Claim) × specs.At claims.now i claim × specs.SameLogin target.now claim.owner
+    }
+    ensures missing {
+        result ≡ None →
+            (i : ℕ) (claim : types.Claim) → specs.At claims.now i claim → specs.SameLogin target.now claim.owner → ⊥
+    }
+{
+    for i in 0..claims.len() {
+        if same_login(target, &claims[i].owner) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn find_blocking(claims: &[Claim], target: &Target) -> Option<usize>
+    ensures found {
+        (i : ℕ) → result ≡ Some i →
+            (claim : types.Claim) × specs.At claims.now i claim × specs.Blocks target.now claim.owner
+    }
+    ensures missing {
+        result ≡ None →
+            (i : ℕ) (claim : types.Claim) → specs.At claims.now i claim → specs.Blocks target.now claim.owner → ⊥
+    }
+{
+    for i in 0..claims.len() {
+        if blocks(target, &claims[i].owner) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn locate(claims: &[Claim], request: &String) -> Option<usize>
+    ensures found {
+        (i : ℕ) → result ≡ Some i →
+            (claim : types.Claim) × (specs.At claims.now i claim) × (claim.request ≡ request.now)
+    }
+    ensures missing {
+        result ≡ None → (i : ℕ) (claim : types.Claim) → specs.At claims.now i claim → claim.request ≡ request.now → ⊥
+    }
+{
+    for i in 0..claims.len() {
+        if claims[i].request == *request {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Records a new request, which the caller then sends once. While any blocking request is on record, nothing may be sent.
+pub fn begin(claims: &mut Vec<Claim>, target: Target, request: String) -> Begun
+    ensures { specs.Began claims.old claims.new target request result }
+{
+    if let Some(i) = find_open_blocking(claims, &target) {
+        return Begun::Blocked(claims[i].clone());
+    }
+    if let Some(i) = find_same_login(claims, &target) {
+        return Begun::Redeemable(claims[i].clone());
+    }
+    if let Some(i) = find_blocking(claims, &target) {
+        return Begun::Blocked(claims[i].clone());
+    }
+    claims.push(Claim { owner: target.owner, request, used: false });
+    Begun::Sent
+}
+
+fn judge(news: News, used: bool) -> (bool, bool)
+    ensures closes { result.0 ≡ true → specs.Closes news used }
+    ensures stays { result.0 ≡ false → specs.Closes news used → ⊥ }
+    ensures known { result.1 ≡ true → (used ≡ true) ⊎ (news ≡ types.Used) }
+    ensures unknown { result.1 ≡ false → (used ≡ false) × (news ≡ types.Used → ⊥) }
+{
+    match news {
+        News::Used => (false, true),
+        News::Failed => (!used, used),
+        News::Heard => (used, used),
+    }
+}
+
+/// Takes in `news` about a request and says whether it is known to have used a reset. It returns `None` when the request is not on record.
+pub fn tell(claims: &mut Vec<Claim>, request: &String, news: News) -> Option<bool>
+    ensures { specs.Told claims.old claims.new request.now news result }
+{
+    let i = locate(claims, request)?;
+    let (closes, used) = judge(news, claims[i].used);
+    if closes {
+        claims.remove(i);
+    } else {
+        claims[i].used = used;
+    }
+    Some(used)
+}

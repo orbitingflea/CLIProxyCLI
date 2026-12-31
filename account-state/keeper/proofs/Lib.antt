@@ -1,0 +1,211 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Steps
+pub mod Story
+pub mod Views
+
+from Rattle.keeper.crate.needs use
+    facts-loop-limit-preserved-goal, facts-loop-usage-init-goal, facts-loop-usage-preserved-goal, facts-returns-goal, first-loop-note-preserved-goal,
+    first-returns-clause-none-goal, first-returns-clause-some-goal, is_led-loop-note-preserved-goal,
+    is_led-returns-goal, is_led-returns-then-counts-goal, latest_read-loop-note-preserved-goal,
+    latest_read-returns-clause-none-goal, latest_read-returns-clause-some-goal,
+    standing-loop-note-preserved-goal, standing-returns-clause-all-goal, standing-returns-clause-only-goal
+from Rattle.keeper.crate.proofs.Views use later, left-out, no-later, not-led, passed, put-in, shown-last, to-all, taken
+from Rattle.keeper.specs use usage-note, source-of, limit-note, Alone, Below, Best, Counts, First, Gathered, Latest, Leads, Read, Shows, Silent
+from RattleGenerated.Prelude use None, Some, [], inl, inr, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
+from RattleOwnership.References use RefValue
+from Rattle.notes.types use Fact, Time
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from std.List use append-nil, append_assoc, map
+from std.Path use subst, sym, ◌∙◌
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub facts-loop-limit-preserved {𝓁} : facts-loop-limit-preserved-goal {𝓁}
+facts-loop-limit-preserved known =
+  let said = limit-note (source-of known.args.answer known.args.seen) in
+  grind (append_assoc known.loop-limit.notes [ (said known.in-Some.field-0) ] (map said known.borrow-next.new))
+
+pub facts-loop-usage-init {𝓁} : facts-loop-usage-init-goal {𝓁}
+facts-loop-usage-init known = grind (append-nil known.loop-limit.notes)
+
+pub facts-loop-usage-preserved {𝓁} : facts-loop-usage-preserved-goal {𝓁}
+facts-loop-usage-preserved known =
+  let said = usage-note (source-of known.args.answer known.args.seen) in
+  grind (append_assoc known.loop-usage.notes [ (said known.in-Some-next.field-0) ] (map said known.borrow-next-2.new))
+
+pub facts-returns {𝓁} : facts-returns-goal {𝓁}
+facts-returns known = grind (append-nil known.loop-usage.notes)
+
+pub first-loop-note-preserved {𝓁} : first-loop-note-preserved-goal {𝓁}
+first-loop-note-preserved known =
+  let ask = known.args.ask in
+  let when = known.args.when in
+  let best = known.loop-note.best in
+  let rest = known.borrow-next.new in
+  let x = known.in-Some.field-0.now in
+  let ahead : known.loop-note.note-iterator ≡ x ∷ rest = grind in
+  let (before, parts, found) = known.loop-note.invariant in
+  let whole : (before ++ [ x ]) ++ rest ≡ known.args.notes.now = grind (append_assoc before [ x ] rest) in
+  (before ++ [ x ], whole, elim known.after-match-note.branch [
+      | inl way ↦ elim way.after-if-counts.branch [
+          | inl take ↦ subst (Best ask when (before ++ [ x ])) (sym (way.best-is ∙ take.best-is))
+              (taken ask when before x best _ found way.in-Found.is (way.counts.ensures.value.0 take.if-counts.is) grind
+                (take.is_above.ensures.no take.if-not-is_above.is))
+          | inr skip ↦ subst (Best ask when (before ++ [ x ])) (sym (way.best-is ∙ skip.best-is))
+              (passed ask when before x best found (λ fact is counts.
+                let same : way.in-Found.field-0 ≡ fact = grind (sym way.in-Found.is ∙ is) in
+                elim skip.not-then-counts.branch [
+                  | inl old ↦
+                    let counted : Counts when way.in-Found.field-0 = subst (Counts when) (sym same) counts in
+                    absurd (grind (way.counts.ensures.value.1 counted, old.if-counts.is))
+                  | inr (inl low) ↦ inl grind
+                  | inr (inr under) ↦ inr (subst (λ f. (top : RefValue Fact) × (best ≡ Some top) × Below ask f top.now) same (under.is_above.ensures.yes under.if-not-is_above.is))
+                ]))
+        ]
+      | inr way ↦ subst (Best ask when (before ++ [ x ])) (sym way.best-is)
+          (passed ask when before x best found (λ fact is counts. absurd (grind (sym way.in-Checked.is ∙ is))))
+    ])
+
+pub first-returns-clause-none {𝓁} : first-returns-clause-none-goal {𝓁}
+first-returns-clause-none known =
+  let (before, parts, seen) = known.loop-note.invariant in
+  subst (λ l. known.loop-note.best ≡ None → Silent known.args.ask known.args.when l) (grind (append-nil before)) seen.0
+
+pub first-returns-clause-some {𝓁} : first-returns-clause-some-goal {𝓁}
+first-returns-clause-some known top is =
+  let (before, parts, seen) = known.loop-note.invariant in
+  subst (λ l. First known.args.ask known.args.when l top.now) (grind (append-nil before)) (seen.1 top is)
+
+pub is_led-returns-then-counts {𝓁} : is_led-returns-then-counts-goal {𝓁}
+is_led-returns-then-counts known =
+  let rest = known.borrow-next.new in
+  let x = known.in-Some.field-0.now in
+  let by = known.in-Found.field-0 in
+  let ahead : known.loop-note.note-iterator ≡ x ∷ rest = grind in
+  let (before, parts, alone) = known.loop-note.invariant in
+  let whole : (before ++ [ x ]) ++ rest ≡ known.args.notes.now = grind (append_assoc before [ x ] rest) in
+  let shown = shown-last known.args.when before x by known.in-Found.is (known.counts.ensures.value.0 known.if-counts.is) in
+  (λ _. (by, (subst (λ l. Shows known.args.when l by) whole (to-all known.args.when (before ++ [ x ]) rest by shown), grind,
+      grind (text_eq-eq by.scope known.args.fact.now.scope), known.if-until-until.is))
+    , λ _. grind)
+
+pub is_led-loop-note-preserved {𝓁} : is_led-loop-note-preserved-goal {𝓁}
+is_led-loop-note-preserved known =
+  let when = known.args.when in
+  let fact = known.args.fact.now in
+  let rest = known.borrow-next.new in
+  let x = known.in-Some.field-0.now in
+  let ahead : known.loop-note.note-iterator ≡ x ∷ rest = grind in
+  let (before, parts, alone) = known.loop-note.invariant in
+  let whole : (before ++ [ x ]) ++ rest ≡ known.args.notes.now = grind (append_assoc before [ x ] rest) in
+  (before ++ [ x ], whole, not-led when before x fact alone (λ by is counts (topic, scope, longer).
+    elim known.after-match-note.branch [
+      | inl way ↦
+        let same : way.in-Found.field-0 ≡ by = grind (sym way.in-Found.is ∙ is) in
+        elim way.not-then-eq.branch [
+          | inl a ↦ absurd grind
+          | inr (inl a) ↦ absurd (grind (text_eq-eq way.in-Found.field-0.scope fact.scope))
+          | inr (inr (inl a)) ↦ absurd grind
+          | inr (inr (inr a)) ↦
+            let counted : Counts when way.in-Found.field-0 = subst (Counts when) (sym same) counts in
+            absurd (grind (a.counts.ensures.value.1 counted, a.if-counts.is))
+        ]
+      | inr way ↦ absurd (grind (sym way.in-Checked.is ∙ is))
+    ]))
+
+pub is_led-returns {𝓁} : is_led-returns-goal {𝓁}
+is_led-returns known =
+  let (before, parts, alone) = known.loop-note.invariant in
+  let same : before ≡ known.args.notes.now = grind (append-nil before) in
+  (λ wrong. absurd grind, λ led. let (by, leads) = led in absurd (alone by (subst (λ l. Leads known.args.when l by known.args.fact.now) (sym same) leads)))
+
+pub standing-loop-note-preserved {𝓁} : standing-loop-note-preserved-goal {𝓁}
+standing-loop-note-preserved known =
+  let notes = known.args.notes.now in
+  let when = known.args.when in
+  let found = known.loop-note.found in
+  let rest = known.borrow-next.new in
+  let x = known.in-Some.field-0.now in
+  let ahead : known.loop-note.note-iterator ≡ x ∷ rest = grind in
+  let (before, parts, so-far) = known.loop-note.invariant in
+  let whole : (before ++ [ x ]) ++ rest ≡ notes = grind (append_assoc before [ x ] rest) in
+  (before ++ [ x ], whole, elim known.after-match-note.branch [
+      | inl way ↦ elim way.after-if-counts.branch [
+          | inl take ↦ subst (Gathered when notes (before ++ [ x ])) (sym (way.found-is ∙ take.found-is ∙ take.push.ensures.value))
+              (put-in when notes before x found _ so-far way.in-Found.is (way.counts.ensures.value.0 take.if-counts.is)
+                (λ by leads. absurd (grind (take.is_led.ensures.value.1 (by, leads), take.if-not-is_led.is))))
+          | inr skip ↦ subst (Gathered when notes (before ++ [ x ])) (sym (way.found-is ∙ skip.found-is))
+              (left-out when notes before x found so-far (λ fact is counts.
+                let same : way.in-Found.field-0 ≡ fact = grind (sym way.in-Found.is ∙ is) in
+                elim skip.not-then-counts.branch [
+                  | inl old ↦
+                    let counted : Counts when way.in-Found.field-0 = subst (Counts when) (sym same) counts in
+                    absurd (grind (way.counts.ensures.value.1 counted, old.if-counts.is))
+                  | inr led ↦ subst (λ f. (by : Fact) × Leads when notes by f) same (led.is_led.ensures.value.0 led.if-not-is_led.is)
+                ]))
+        ]
+      | inr way ↦ subst (Gathered when notes (before ++ [ x ])) (sym way.found-is)
+          (left-out when notes before x found so-far (λ fact is counts. absurd (grind (sym way.in-Checked.is ∙ is))))
+    ])
+
+pub standing-returns-clause-only {𝓁} : standing-returns-clause-only-goal {𝓁}
+standing-returns-clause-only known fact at =
+  let (before, parts, seen) = known.loop-note.invariant in
+  subst (λ l. Shows known.args.when l fact.now × Alone known.args.when known.args.notes.now fact.now) (grind (append-nil before))
+    (seen.0 fact at)
+
+pub standing-returns-clause-all {𝓁} : standing-returns-clause-all-goal {𝓁}
+standing-returns-clause-all known fact (shows, alone) =
+  let (before, parts, seen) = known.loop-note.invariant in
+  let same : before ≡ known.args.notes.now = grind (append-nil before) in
+  seen.1 fact (subst (λ l. Shows known.args.when l fact) (sym same) shows) alone
+
+pub latest_read-returns-clause-none {𝓁} : latest_read-returns-clause-none-goal {𝓁}
+latest_read-returns-clause-none known =
+  let (before, parts, seen) = known.loop-note.invariant in
+  let same : before ≡ known.args.notes.now = grind (append-nil before) in
+  λ is time read. seen.0 is time (subst (λ l. Read known.args.when l time) (sym same) read)
+
+pub latest_read-returns-clause-some {𝓁} : latest_read-returns-clause-some-goal {𝓁}
+latest_read-returns-clause-some known top is =
+  let (before, parts, seen) = known.loop-note.invariant in
+  subst (λ l. Read known.args.when l top.now × ((time : Time) → Read known.args.when l time → time.at ≤ top.now.at))
+    (grind (append-nil before)) (seen.1 top is)
+
+pub latest_read-loop-note-preserved {𝓁} : latest_read-loop-note-preserved-goal {𝓁}
+latest_read-loop-note-preserved known =
+  let when = known.args.when in
+  let latest = known.loop-note.latest in
+  let rest = known.borrow-next.new in
+  let x = known.in-Some.field-0.now in
+  let ahead : known.loop-note.note-iterator ≡ x ∷ rest = grind in
+  let (before, parts, so-far) = known.loop-note.invariant in
+  let whole : (before ++ [ x ]) ++ rest ≡ known.args.notes.now = grind (append_assoc before [ x ] rest) in
+  (before ++ [ x ], whole, elim known.after-match-note.branch [
+      | inl way ↦ elim way.after-match-read.branch [
+          | inl there ↦ elim there.after-if-not-eq.branch [
+              | inl take ↦ subst (Latest when (before ++ [ x ])) (sym (way.latest-is ∙ there.latest-is ∙ take.latest-is))
+                  (later when before x latest _ so-far
+                    (way.in-Found.field-0, way.in-Found.is, take.counts.ensures.value.0 take.if-counts.is, (λ is. absurd grind), there.in-Some-read.is)
+                    (take.is_later.ensures.yes take.if-is_later.is))
+              | inr skip ↦ subst (Latest when (before ++ [ x ])) (sym (way.latest-is ∙ there.latest-is ∙ skip.latest-is))
+                  (no-later when before x latest so-far (λ time (fact, is, counts, other, from).
+                    let same : way.in-Found.field-0 ≡ fact = grind (sym way.in-Found.is ∙ is) in
+                    elim skip.not-then-not-eq.branch [
+                      | inl a ↦ absurd (other grind)
+                      | inr (inl a) ↦
+                        let counted : Counts when way.in-Found.field-0 = subst (Counts when) (sym same) counts in
+                        absurd (grind (a.counts.ensures.value.1 counted, a.if-counts.is))
+                      | inr (inr a) ↦
+                        let one : there.in-Some-read.field-0 ≡ time = grind (there.in-Some-read.is, from, same) in
+                        subst (λ t. (top : RefValue Time) × (latest ≡ Some top) × (t.at ≤ top.now.at)) one (a.is_later.ensures.no a.if-is_later.is)
+                    ]))
+            ]
+          | inr none ↦ subst (Latest when (before ++ [ x ])) (sym (way.latest-is ∙ none.latest-is))
+              (no-later when before x latest so-far (λ time (fact, is, counts, other, from).
+                absurd (grind (sym way.in-Found.is ∙ is, none.in-None.is, from))))
+        ]
+      | inr way ↦ subst (Latest when (before ++ [ x ])) (sym way.latest-is)
+          (no-later when before x latest so-far (λ time (fact, is, _, _, _). absurd (grind (sym way.in-Checked.is ∙ is))))
+    ])

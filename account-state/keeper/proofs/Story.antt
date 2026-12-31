@@ -1,0 +1,88 @@
+from RattleGenerated.Prelude use List, inl, inr, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.keeper.specs use Apart, Bad, Blocks, Learnt, Moment, Sound, Stands, said
+from Rattle.keeper.crate.proofs.Steps use dated, refused
+from Rattle.keeper.types use Answer, Known, Look, NEVER, When
+from Rattle.lists.specs use In, in-either, to-back, to-front
+from Rattle.notes.specs use Covers, Overrules
+from Rattle.notes.types use Check, Checked, Fact, Found, Note
+from Rattle.tickets.types use Ticket
+from std.Path use subst, sym
+
+older : (by : Note) (fact : Fact) → Overrules by (Found fact) → fact.seen ≤ Moment by
+older (Found new) fact over = grind
+older (Checked check) fact over = grind
+
+or-less : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+or-less a b = grind
+
+-- An answer to a question cannot remove what was seen after the question was asked.
+pub late-answer
+  : (when : When) (ticket : Ticket) (look : Look) (answer : Answer) (before after : Known) (fact : Fact)
+    → Sound before
+    → Learnt when ticket look answer before after
+    → In before.notes (Found fact)
+    → when.now < fact.until
+    → ticket.number < fact.seen
+    → In after.notes (Found fact)
+late-answer when ticket look answer before after fact (_, apart) (_, unchanged, learnt) at lasts asked =
+  elim (or-less ticket.number before.memory.start) [
+    | inl early ↦ subst (λ k. In k.notes (Found fact)) (sym (unchanged early)) at
+    | inr known ↦
+      let (seen, heard, current) = learnt known in
+      let news = said look answer seen in
+      let (by, there, over) = current.1 (Found fact) (to-front before.notes news (Found fact) at) lasts in
+      elim (in-either before.notes news by (current.0 by there).0) [
+        | inl old ↦ subst (In after.notes) (apart (Found fact) by at old over) there
+        | inr new ↦ absurd (grind (older by fact over, dated look answer seen by new, heard.3, asked))
+      ]
+  ]
+
+either-kind : (note : Note) → ((fact : Fact) × (note ≡ Found fact)) ⊎ ((check : Check) × (note ≡ Checked check))
+either-kind (Found fact) = inl (fact, grind)
+either-kind (Checked check) = inr (check, grind)
+
+-- An answer that refuses the account leaves a fact that shuts it out, and only two things take its place: a fact about
+-- the same thing seen no earlier, or a check that covers it and began after it was seen.
+pub refusal-stands
+  : (when : When) (ticket : Ticket) (look : Look) (answer : Answer) (before after : Known)
+    → Learnt when ticket look answer before after
+    → before.memory.start ≤ ticket.number
+    → when.now < NEVER
+    → Bad answer.health
+    → (fact : Fact) × Blocks fact × (((new : Fact) × In after.notes (Found new) × Overrules (Found new) (Found fact))
+      ⊎ ((check : Check) × In before.notes (Checked check) × (fact.seen < check.began) × Covers check fact))
+refusal-stands when ticket look answer before after (_, _, learnt) known soon bad =
+  let (seen, heard, current) = learnt known in
+  let news = said look answer seen in
+  let (fact, at, blocks, ends) = refused look answer seen bad in
+  let told : In (before.notes ++ news) (Found fact) = to-back before.notes news (Found fact) at in
+  let (by, there, over) = current.1 (Found fact) told (grind (soon, ends)) in
+  (fact, blocks, elim (either-kind by) [
+      | inl (new, is) ↦ inl (new, subst (In after.notes) is there, subst (λ n. Overrules n (Found fact)) is over)
+      | inr (check, is) ↦
+        let (later, covers) = subst (λ n. Overrules n (Found fact)) is over in
+        elim (in-either before.notes news (Checked check) (subst (In (before.notes ++ news)) is (current.0 by there).0)) [
+          | inl old ↦ inr (check, old, later, covers)
+          | inr new ↦ absurd (grind (dated look answer seen (Checked check) new, dated look answer seen (Found fact) at, later))
+        ]
+    ])
+
+-- For each topic and scope at most one fact stands, so it makes no difference in which order they are told.
+pub one-each
+  : (when : When) (notes : List Note) (one other : Fact)
+    → Apart notes
+    → Stands when notes one
+    → Stands when notes other
+    → one.topic ≡ other.topic
+    → one.scope ≡ other.scope
+    → one ≡ other
+one-each when notes one other apart (shows, alone) (shows', alone') topic scope = elim (or-less one.until other.until) [
+  | inl longer ↦ absurd (alone other (shows', sym topic, sym scope, longer))
+  | inr upto ↦ elim (or-less other.until one.until) [
+      | inl longer ↦ absurd (alone' one (shows, topic, scope, longer))
+      | inr from ↦ elim (or-less one.seen other.seen) [
+          | inl newer ↦ grind (apart (Found one) (Found other) shows.0 shows'.0 (sym topic, sym scope, grind, from))
+          | inr newer ↦ grind (apart (Found other) (Found one) shows'.0 shows.0 (topic, scope, newer, upto))
+        ]
+    ]
+]

@@ -1,0 +1,203 @@
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, refl, true, ℕ, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.claims.crate.proofs.Steps use snoc-at, without-at, without-keeps
+from Rattle.claims.specs use Alone, At, Began, Blocks, Closes, Holds, SameLogin, Text, Told
+from Rattle.claims.types use Begun, Blocked, Claim, Failed, Heard, News, Redeemable, Sent, Target, Used
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_front, at_set_other, at_set_same, same_or_not
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What happens to the record over time. A program restart changes nothing here, because the record is on disk.
+pub data Event : Type 0 where
+  asks : (target : Target) (request : Text) (begun : Begun) → Event
+  hears : (request : Text) (news : News) (used : Option Bool) → Event
+
+abbrev pub Moves : List Claim → List Claim → Event → Type 0
+Moves old new (Event.asks target request begun) = Began old new target request begun
+Moves old new (Event.hears request news used) = Told old new request news used
+
+abbrev pub Run : List Claim → List Event → List Claim → Type 0
+Run old [] new = new ≡ old
+Run old (event ∷ events) new = (next : List Claim) × Moves old next event × Run next events new
+
+-- The events have a clear failure of `request`, or else its caller heard the result after the provider said that it used
+-- a reset. `used` says whether it said that before the events.
+abbrev pub Settled : Text → Bool → List Event → Type 0
+Settled request used [] = ⊥
+Settled request used (Event.asks _ _ _ ∷ events) = Settled request used events
+Settled request used (Event.hears about news _ ∷ events) =
+  ((about ≡ request) × ((news ≡ Failed) ⊎ ((news ≡ Heard) × (used ≡ true))))
+    ⊎ (((about ≡ request) × (news ≡ Used) × Settled request true events)
+      ⊎ Settled request used events)
+
+closing : (news : News) (used : Bool) → Closes news used → (news ≡ Failed) ⊎ ((news ≡ Heard) × (used ≡ true))
+closing Used used shut = absurd shut
+closing Failed used shut = inl refl
+closing Heard used shut = inr (refl, shut)
+
+abbrev Known : Claim → Text → News → Bool → Type 0
+Known claim request news used =
+  (used ≡ claim.used) ⊎ ((request ≡ claim.request) × (news ≡ Used) × (used ≡ true))
+
+learned
+  : (claim : Claim) (request : Text) (news : News) (used : Bool)
+    → claim.request ≡ request
+    → (used ≡ true → (claim.used ≡ true) ⊎ (news ≡ Used))
+    → (used ≡ false → (claim.used ≡ false) × (news ≡ Used → ⊥))
+    → Known claim request news used
+learned claim request news true named known unknown = elim (known refl) [
+  | inl before ↦ inl (sym before)
+  | inr shows ↦ inr (sym named, shows, refl)
+]
+learned claim request news false named known unknown = inl (sym (unknown refl).0)
+
+told
+  : (claim : Claim) (old new : List Claim) (request : Text) (news : News) (said : Option Bool)
+    → Told old new request news said
+    → Holds old claim
+    → ((used : Bool) × Holds new (record claim { used = used }) × Known claim request news used)
+      ⊎ ((request ≡ claim.request) × Closes news claim.used)
+told claim old new request news None (is, _) held = inl (claim.used, subst (λ l. Holds l claim) (sym is) held, inl refl)
+told claim old new request news (Some used) (i, about, at, named, way, known, unknown) (j, there) =
+  elim (same_or_not j i) [
+    | inl here ↦
+        let alike : about ≡ claim = grind only (here, there, at) in
+        elim way [
+          | inl (shut, _) ↦ inr (grind only (named, alike), subst (λ (c : Claim). Closes news c.used) alike shut)
+          | inr (_, is) ↦ inl (used
+              , (i, grind only (ap (λ l. get_elem? l i) is, at_set_same old i (record about { used = used }) (at_bound old i at), alike))
+              , subst (λ c. Known c request news used) alike (learned about request news used named known unknown))
+        ]
+    | inr away ↦ elim way [
+        | inl (_, is) ↦ let (k, now) = without-keeps old i j claim there away in
+            inl (claim.used, (k, ap (λ l. get_elem? l k) is ∙ now), inl refl)
+        | inr (_, is) ↦ inl (claim.used
+            , (j, grind only (ap (λ l. get_elem? l j) is, at_set_other old i j (record about { used = used }), away, there)), inl refl)
+      ]
+  ]
+
+pub stays-open
+  : (claim : Claim) (events : List Event) (old new : List Claim)
+    → Run old events new
+    → Holds old claim
+    → ((used : Bool) × Holds new (record claim { used = used })) ⊎ Settled claim.request claim.used events
+stays-open claim [] old new is held = inl (claim.used, subst (λ l. Holds l claim) (sym is) held)
+stays-open claim (Event.asks target request Sent ∷ events) old new (next, ((fresh, is, _, _, _), _), run) (j, there) =
+  stays-open claim events next new run (j, ap (λ l. get_elem? l j) is ∙ at_front old [ fresh ] j (at_bound old j there) ∙ there)
+stays-open claim (Event.asks target request (Blocked earlier) ∷ events) old new (next, (is, _, _), run) held =
+  stays-open claim events next new run (subst (λ l. Holds l claim) (sym is) held)
+stays-open claim (Event.asks target request (Redeemable earlier) ∷ events) old new (next, (is, _, _, _, _), run) held =
+  stays-open claim events next new run (subst (λ l. Holds l claim) (sym is) held)
+stays-open claim (Event.hears request news said ∷ events) old new (next, move, run) held =
+  elim (told claim old next request news said move held) [
+    | inr (same, shut) ↦ inr (inl (same, closing news claim.used shut))
+    | inl (used, now, known) ↦ elim (stays-open (record claim { used = used }) events next new run now) [
+        | inl still ↦ inl still
+        | inr more ↦ inr (inr (elim known [
+            | inl same ↦ inr (subst (λ u. Settled claim.request u events) same more)
+            | inr (same, shows, is) ↦ inl (same, shows, subst (λ u. Settled claim.request u events) is more)
+          ]))
+      ]
+  ]
+
+-- Promise 1. After a request is sent, no target blocked by it sends another request until a clear failure of that request,
+-- or until its caller heard that it used a reset. No reply is neither.
+pub one-request
+  : (claim : Claim) (events : List Event) (old now new : List Claim) (target : Target) (request : Text)
+    → Holds old claim
+    → Blocks target claim.owner
+    → Run old events now
+    → Began now new target request Sent
+    → Settled claim.request claim.used events
+one-request claim events old now new target request held blocked run (_, free) =
+  elim (stays-open claim events old now run held) [
+    | inl (used, still) ↦ absurd (free (record claim { used = used }) still blocked)
+    | inr settled ↦ settled
+  ]
+
+-- Promise 2. A non-sent begin is redeemable only when it returns a used claim of the same login and no open blocking claim exists.
+pub redeemable-safe
+  : (old new : List Claim) (target : Target) (request : Text) (claim : Claim)
+    → Began old new target request (Redeemable claim)
+    → Holds old claim
+      × (claim.used ≡ true)
+      × SameLogin target claim.owner
+      × ((other : Claim) → Holds old other → Blocks target other.owner → other.used ≡ false → ⊥)
+redeemable-safe old new target request claim (_, held, used, same, no-open) =
+  (held, used, same, no-open)
+
+pub stays-alone : (event : Event) (old new : List Claim) → Moves old new event → Alone old → Alone new
+stays-alone (Event.asks target request Sent) old new ((fresh, is, owned, _, _), free) alone = λ i j a b at-a at-b same.
+  elim (snoc-at old i fresh a (ap (λ l. get_elem? l i) (sym is) ∙ at-a)) [
+    | inl a-at ↦ elim (snoc-at old j fresh b (ap (λ l. get_elem? l j) (sym is) ∙ at-b)) [
+        | inl b-at ↦ alone i j a b a-at b-at same
+        | inr (_, b-is) ↦ absurd (free a (i, a-at) (inl (grind only (same, b-is, owned))))
+      ]
+    | inr (a-end, a-is) ↦ elim (snoc-at old j fresh b (ap (λ l. get_elem? l j) (sym is) ∙ at-b)) [
+        | inl b-at ↦ absurd (free b (j, b-at) (inl (grind only (same, a-is, owned))))
+        | inr (b-end, _) ↦ a-end ∙ sym b-end
+      ]
+  ]
+stays-alone (Event.asks target request (Blocked earlier)) old new (is, _, _) alone = subst Alone (sym is) alone
+stays-alone (Event.asks target request (Redeemable earlier)) old new (is, _, _, _, _) alone = subst Alone (sym is) alone
+stays-alone (Event.hears request news None) old new (is, _) alone = subst Alone (sym is) alone
+stays-alone (Event.hears request news (Some used)) old new (i, about, at, _, inl (_, is), _, _) alone = λ j k a b at-a at-b same.
+  elim (without-at old i j a (ap (λ l. get_elem? l j) (sym is) ∙ at-a)) [
+    | inl (j-low, a-at) ↦ elim (without-at old i k b (ap (λ l. get_elem? l k) (sym is) ∙ at-b)) [
+        | inl (_, b-at) ↦ alone j k a b a-at b-at same
+        | inr (k-high, b-at) ↦ absurd (omega only (alone j (suc k) a b a-at b-at same, j-low, k-high))
+      ]
+    | inr (j-high, a-at) ↦ elim (without-at old i k b (ap (λ l. get_elem? l k) (sym is) ∙ at-b)) [
+        | inl (k-low, b-at) ↦ absurd (omega only (alone (suc j) k a b a-at b-at same, j-high, k-low))
+        | inr (_, b-at) ↦ omega only (alone (suc j) (suc k) a b a-at b-at same)
+      ]
+  ]
+stays-alone (Event.hears request news (Some used)) old new (i, about, at, _, inr (_, is), _, _) alone = λ j k a b at-a at-b same.
+  let (a0, a-at, a-same) = was j a at-a in
+  let (b0, b-at, b-same) = was k b at-b in
+  alone j k a0 b0 a-at b-at (a-same ∙ same ∙ sym b-same)
+  where
+    was : (m : ℕ) (c : Claim) → At new m c → (c0 : Claim) × At old m c0 × (c0.owner ≡ c.owner)
+    was m c there = elim (same_or_not m i) [
+      | inl here ↦ (about, grind only (at, here)
+          , grind only (here, there, ap (λ l. get_elem? l i) is, at_set_same old i (record about { used = used }) (at_bound old i at)))
+      | inr away ↦ (c, grind only (ap (λ l. get_elem? l m) is, at_set_other old i m (record about { used = used }), away, there), refl)
+    ]
+
+-- Promise 3. After a clear failure of the sole blocking claim for `target`, `target` may send a new request.
+pub failure-frees
+  : (i : ℕ) (claim : Claim) (old next new : List Claim) (said : Option Bool) (target : Target) (request : Text) (begun : Begun)
+    → At old i claim
+    → ((j : ℕ) (other : Claim) → At old j other → Blocks target other.owner → j ≡ i)
+    → ((j : ℕ) (other : Claim) → At old j other → other.request ≡ claim.request → j ≡ i)
+    → claim.used ≡ false
+    → Told old next claim.request Failed said
+    → Began next new target request begun
+    → begun ≡ Sent
+failure-frees i claim old next new said target request Sent at-claim sole unique-req unused move began = refl
+failure-frees i claim old next new None target request (Blocked earlier) at-claim sole unique-req unused (_, missing) began =
+  absurd (missing claim (i, at-claim) refl)
+failure-frees i claim old next new (Some used) target request (Blocked earlier) at-claim sole unique-req unused
+  (m, about, at-about, named, way, _, _) (_, (k, there), blocked) =
+  let m-is : m ≡ i = unique-req m about at-about named in
+  let alike : about ≡ claim = grind only (m-is, at-about, at-claim) in
+  elim way [
+    | inr (kept, _) ↦ absurd (kept (grind only (alike, unused)))
+    | inl (_, is) ↦ elim (without-at old m k earlier (ap (λ l. get_elem? l k) (sym is) ∙ there)) [
+        | inl (low, before) ↦ absurd (omega only (sole k earlier before blocked, m-is, low))
+        | inr (high, before) ↦ absurd (omega only (sole (suc k) earlier before blocked, m-is, high))
+      ]
+  ]
+failure-frees i claim old next new None target request (Redeemable earlier) at-claim sole unique-req unused (_, missing) began =
+  absurd (missing claim (i, at-claim) refl)
+failure-frees i claim old next new (Some used) target request (Redeemable earlier) at-claim sole unique-req unused
+  (m, about, at-about, named, way, _, _) (_, (k, there), _, same, _) =
+  let m-is : m ≡ i = unique-req m about at-about named in
+  let alike : about ≡ claim = grind only (m-is, at-about, at-claim) in
+  elim way [
+    | inr (kept, _) ↦ absurd (kept (grind only (alike, unused)))
+    | inl (_, is) ↦ elim (without-at old m k earlier (ap (λ l. get_elem? l k) (sym is) ∙ there)) [
+        | inl (low, before) ↦ absurd (omega only (sole k earlier before (inr (inl same)), m-is, low))
+        | inr (high, before) ↦ absurd (omega only (sole (suc k) earlier before (inr (inl same)), m-is, high))
+      ]
+  ]

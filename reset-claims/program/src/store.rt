@@ -1,0 +1,62 @@
+//! The file that holds the claims. Each change holds an exclusive flock on `<file>.lock` and replaces `<file>` atomically.
+
+use crate::record;
+use claims::Claim;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+/// Holds the exclusive OS file lock on `<file>.lock` until dropped.
+pub struct LockGuard {
+    _file: File,
+}
+
+/// Acquires an exclusive `flock(LOCK_EX)` on `<file>.lock`, retrying on `EINTR`.
+pub fn lock(file: &str) -> Result<LockGuard, String> {
+    let lock_path = format!("{file}.lock");
+    let handle = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|fault| format!("cannot open the claims lock: {fault}"))?;
+    loop {
+        match handle.lock() {
+            Ok(()) => return Ok(LockGuard { _file: handle }),
+            Err(fault) if fault.kind() == ErrorKind::Interrupted => continue,
+            Err(fault) => return Err(format!("cannot lock the claims: {fault}")),
+        }
+    }
+}
+
+pub fn load(file: &str) -> Result<Vec<Claim>, String> {
+    match fs::read_to_string(file) {
+        Ok(text) => record::read_all(&text),
+        Err(fault) if fault.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(fault) => Err(format!("cannot read the claims: {fault}")),
+    }
+}
+
+/// Replaces the file, but only with text that reads back as the same claims.
+pub fn save(file: &str, claims: &Vec<Claim>) -> Result<(), String> {
+    let text = record::write_all(claims);
+    if record::read_all(&text).ok().as_ref() != Some(claims) {
+        return Err("a claim has a tab or a line break".to_string());
+    }
+    let draft = format!("{file}.new");
+    replace(file, &draft, &text).map_err(|fault| format!("cannot save the claims: {fault}"))
+}
+
+fn replace(file: &str, draft: &str, text: &str) -> std::io::Result<()> {
+    let mut out = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(draft)?;
+    out.write_all(text.as_bytes())?;
+    out.sync_all()?;
+    fs::rename(draft, file)?;
+    let folder = match Path::new(file).parent() {
+        Some(folder) if folder != Path::new("") => folder,
+        _ => Path::new("."),
+    };
+    File::open(folder)?.sync_all()
+}

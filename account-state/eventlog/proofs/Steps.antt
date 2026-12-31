@@ -1,0 +1,266 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Some, [], false, inl, inr, length, min, refl, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_end, at_front
+from Rattle.eventlog.specs use AllReady, HasConfirmed, MarkedEntry, MarkedList, StrictlyOrdered, count_be, entry_ids_spec, is_be, ready_b
+from Rattle.eventlog.types use BestEffort, Confirmed, Entry
+from Rattle.lists.specs use In, in-cons, in-either, in-end, in-snoc, in-tail, to-back, to-front
+from native.List use get_elem?, take
+from std.Bool use cond
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ {A : Type 0} where
+  pub at-kept : (xs : List A) (i : ℕ) (v : A) {x : A}
+      → get_elem? xs i ≡ Some x → get_elem? (xs ++ [ v ]) i ≡ Some x
+  at-kept [] _ _ found = absurd (grind only found)
+  at-kept (_ ∷ _) zero _ found = found
+  at-kept (_ ∷ rest) (suc i) v found = at-kept rest i v found
+
+  pub at-pushed : (xs : List A) (i : ℕ) (v : A) {x : A}
+      → get_elem? (xs ++ [ v ]) i ≡ Some x
+      → ((i ≡ length xs) × (x ≡ v)) ⊎ ((i ≢ length xs) × (get_elem? xs i ≡ Some x))
+  at-pushed [] zero _ found = inl (refl, grind only found)
+  at-pushed [] (suc _) _ found = absurd (grind only found)
+  at-pushed (_ ∷ _) zero _ found = inr ((λ e. omega only e), found)
+  at-pushed (_ ∷ rest) (suc i) v found = elim (at-pushed rest i v found) [
+      inl (here, same) ↦ inl (omega only here, same)
+    | inr (away, there) ↦ inr ((λ e. away (omega only e)), there)
+    ]
+
+  pub take-snoc : (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → take (suc i) xs ≡ take i xs ++ [ x ]
+  take-snoc [] zero x at = absurd (grind only at)
+  take-snoc [] (suc i) x at = absurd (grind only at)
+  take-snoc (y ∷ ys) zero x at = grind only at
+  take-snoc (y ∷ ys) (suc i) x at = ap (λ l. y ∷ l) (take-snoc ys i x at)
+
+  pub take-all : (xs : List A) → take (length xs) xs ≡ xs
+  take-all [] = refl
+  take-all (y ∷ ys) = ap (λ l. y ∷ l) (take-all ys)
+
+  pub length-append : (xs ys : List A) → length (xs ++ ys) ≡ length xs + length ys
+  length-append [] ys = omega
+  length-append (_ ∷ xs) ys = omega (length-append xs ys)
+
+  pub nil-of-len0 : (xs : List A) → length xs ≡ 0 → xs ≡ []
+  nil-of-len0 [] _ = refl
+  nil-of-len0 (_ ∷ _) h = absurd (grind only h)
+
+  pub at-append-cases : (xs ys : List A) (i : ℕ) {x : A}
+      → get_elem? (xs ++ ys) i ≡ Some x
+      → ((i < length xs) × (get_elem? xs i ≡ Some x))
+        ⊎ ((j : ℕ) × (i ≡ length xs + j) × (get_elem? ys j ≡ Some x))
+  at-append-cases [] ys i at = inr (i, omega, at)
+  at-append-cases (a ∷ xs) ys zero at = inl (grind, at)
+  at-append-cases (a ∷ xs) ys (suc i) at = elim (at-append-cases xs ys i at) [
+    | inl (lt, there) ↦ inl (grind lt, there)
+    | inr (j, eq, there) ↦ inr (j, grind eq, there)
+  ]
+
+pub map-append : {A B : Type 0} (f : A → B) (xs ys : List A) → map f (xs ++ ys) ≡ map f xs ++ map f ys
+map-append f [] ys = refl
+map-append f (x ∷ xs) ys = ap (λ l. f x ∷ l) (map-append f xs ys)
+
+pub count-be-append : (xs ys : List Entry) → count_be (xs ++ ys) ≡ count_be xs + count_be ys
+count-be-append [] ys = omega
+count-be-append (x ∷ xs) ys =
+  let ih = count-be-append xs ys in
+  elim (is_be x) [
+    | true ↦ grind ih
+    | false ↦ grind ih
+  ]
+
+pub count-be-le-len : (xs : List Entry) → count_be xs ≤ length xs
+count-be-le-len [] = grind
+count-be-le-len (x ∷ xs) =
+  let ih = count-be-le-len xs in
+  elim (is_be x) [
+    | true ↦ grind ih
+    | false ↦ grind ih
+  ]
+
+pub ordered-nil : (bound : ℕ) → StrictlyOrdered [] bound
+ordered-nil bound = ((λ i e at. absurd (grind only at)), λ i j a b _ at _. absurd (grind only at))
+
+pub ordered-weaken : (xs : List Entry) (b1 b2 : ℕ) → StrictlyOrdered xs b1 → b1 ≤ b2 → StrictlyOrdered xs b2
+ordered-weaken xs b1 b2 (under, inc) le = ((λ i e at. grind (under i e at, le)), inc)
+
+pub ordered-snoc : (xs : List Entry) (e : Entry) (b1 b2 : ℕ)
+    → StrictlyOrdered xs b1 → b1 ≤ e.id → e.id < b2 → StrictlyOrdered (xs ++ [ e ]) b2
+ordered-snoc xs e b1 b2 (under, inc) ge lt = (u', i')
+  where
+    u' : (i : ℕ) (a : Entry) → get_elem? (xs ++ [ e ]) i ≡ Some a → a.id < b2
+    u' i a at = elim (at-pushed xs i e at) [
+      | inl (_, same) ↦ grind (same, lt)
+      | inr (_, there) ↦ grind (under i a there, ge, lt)
+    ]
+
+    i' : (i j : ℕ) (a b : Entry) → i < j → get_elem? (xs ++ [ e ]) i ≡ Some a → get_elem? (xs ++ [ e ]) j ≡ Some b → a.id < b.id
+    i' i j a b hij ati atj = elim (at-pushed xs i e ati) [
+      | inl (ieq, _) ↦ elim (at-pushed xs j e atj) [
+          | inl (jeq, _) ↦ absurd (grind (hij, ieq, jeq))
+          | inr (_, there_j) ↦ absurd (grind (hij, ieq, at_bound xs j there_j))
+        ]
+      | inr (_, there_i) ↦ elim (at-pushed xs j e atj) [
+          | inl (_, same_b) ↦ grind (under i a there_i, ge, same_b)
+          | inr (_, there_j) ↦ inc i j a b hij there_i there_j
+        ]
+    ]
+
+pub ordered-snoc-all-lt : (xs : List Entry) (e : Entry) (bound : ℕ)
+    → StrictlyOrdered xs bound → e.id < bound
+    → ((a : Entry) → In xs a → a.id < e.id)
+    → StrictlyOrdered (xs ++ [ e ]) bound
+ordered-snoc-all-lt xs e bound (under, inc) lt all_lt = (u', i')
+  where
+    u' : (i : ℕ) (a : Entry) → get_elem? (xs ++ [ e ]) i ≡ Some a → a.id < bound
+    u' i a at = elim (at-pushed xs i e at) [
+      | inl (_, same) ↦ grind (same, lt)
+      | inr (_, there) ↦ under i a there
+    ]
+
+    i' : (i j : ℕ) (a b : Entry) → i < j → get_elem? (xs ++ [ e ]) i ≡ Some a → get_elem? (xs ++ [ e ]) j ≡ Some b → a.id < b.id
+    i' i j a b hij ati atj = elim (at-pushed xs i e ati) [
+      | inl (ieq, _) ↦ elim (at-pushed xs j e atj) [
+          | inl (jeq, _) ↦ absurd (grind (hij, ieq, jeq))
+          | inr (_, there_j) ↦ absurd (grind (hij, ieq, at_bound xs j there_j))
+        ]
+      | inr (_, there_i) ↦ elim (at-pushed xs j e atj) [
+          | inl (_, same_b) ↦ grind (all_lt a (i, there_i), same_b)
+          | inr (_, there_j) ↦ inc i j a b hij there_i there_j
+        ]
+    ]
+
+pub ordered-prefix : (front back : List Entry) (bound : ℕ)
+    → StrictlyOrdered (front ++ back) bound → StrictlyOrdered front bound
+ordered-prefix front back bound (under, inc) =
+  ( (λ i e at. under i e (at_front front back i (at_bound front i at) ∙ at))
+  , λ i j a b hij ati atj. inc i j a b hij
+      (at_front front back i (at_bound front i ati) ∙ ati)
+      (at_front front back j (at_bound front j atj) ∙ atj)
+  )
+
+pub ordered-suffix : (front back : List Entry) (bound : ℕ)
+    → StrictlyOrdered (front ++ back) bound → StrictlyOrdered back bound
+ordered-suffix front back bound (under, inc) =
+  ( (λ i e at. under (length front + i) e (at_back front back (length front + i) i refl ∙ at))
+  , λ i j a b hij ati atj. inc (length front + i) (length front + j) a b (grind hij)
+      (at_back front back (length front + i) i refl ∙ ati)
+      (at_back front back (length front + j) j refl ∙ atj)
+  )
+
+pub ordered-before-lt : (before rest xs : List Entry) (e : Entry) (bound : ℕ)
+    → before ++ (e ∷ rest) ≡ xs → StrictlyOrdered xs bound
+    → (a : Entry) → In before a → a.id < e.id
+ordered-before-lt before rest xs e bound eq (_, inc) a (i, ati) =
+  let bi = at_bound before i ati in
+  let ati_xs : get_elem? xs i ≡ Some a =
+    subst (λ l. get_elem? l i ≡ Some a) eq (at_front before (e ∷ rest) i bi ∙ ati) in
+  let ate_xs : get_elem? xs (length before) ≡ Some e =
+    subst (λ l. get_elem? l (length before) ≡ Some e) eq (at_back before (e ∷ rest) (length before) 0 (grind) ∙ refl) in
+  inc i (length before) a e bi ati_xs ate_xs
+
+pub ordered-in-lt-bound : (xs : List Entry) (bound : ℕ) (e : Entry)
+    → StrictlyOrdered xs bound → In xs e → e.id < bound
+ordered-in-lt-bound xs bound e (under, _) (i, at) = under i e at
+
+pub ordered-marked-list : (ids : List ℕ) (old new : List Entry) (bound : ℕ)
+    → StrictlyOrdered old bound → MarkedList ids old new → StrictlyOrdered new bound
+ordered-marked-list ids old new bound (under, inc) (len_eq, map_at) = (u', i')
+  where
+    from-new : (i : ℕ) (e' : Entry) → get_elem? new i ≡ Some e' → (e : Entry) × (get_elem? old i ≡ Some e) × (e'.id ≡ e.id)
+    from-new i e' at' =
+      let lt_old : i < length old = grind (at_bound new i at', len_eq) in
+      let old_get : (e : Entry) × (get_elem? old i ≡ Some e) = find-elem old i lt_old in
+      let (e, at_old) = old_get in
+      let (e2, at2, me) = map_at i e at_old in
+      (e, at_old, grind (at', at2, me.0))
+      where
+        find-elem : (ys : List Entry) (k : ℕ) → k < length ys → (e : Entry) × (get_elem? ys k ≡ Some e)
+        find-elem [] _ lt = absurd (grind only lt)
+        find-elem (x ∷ ys) zero _ = (x, refl)
+        find-elem (x ∷ ys) (suc k) lt = find-elem ys k (grind lt)
+
+    u' : (i : ℕ) (e' : Entry) → get_elem? new i ≡ Some e' → e'.id < bound
+    u' i e' at' =
+      let (e, at_old, id_eq) = from-new i e' at' in
+      grind (under i e at_old, id_eq)
+
+    i' : (i j : ℕ) (a' b' : Entry) → i < j → get_elem? new i ≡ Some a' → get_elem? new j ≡ Some b' → a'.id < b'.id
+    i' i j a' b' hij ati' atj' =
+      let (a, ati, eq_a) = from-new i a' ati' in
+      let (b, atj, eq_b) = from-new j b' atj' in
+      grind (inc i j a b hij ati atj, eq_a, eq_b)
+
+pub ordered-concat-marked : (ids : List ℕ) (front old_back new_back : List Entry) (bound : ℕ)
+    → StrictlyOrdered (front ++ old_back) bound → MarkedList ids old_back new_back
+    → StrictlyOrdered (front ++ new_back) bound
+ordered-concat-marked ids front old_back new_back bound (under, inc) (len_eq, map_at) = (u', i')
+  where
+    find-elem : (ys : List Entry) (k : ℕ) → k < length ys → (e : Entry) × (get_elem? ys k ≡ Some e)
+    find-elem [] _ lt = absurd (grind only lt)
+    find-elem (x ∷ ys) zero _ = (x, refl)
+    find-elem (x ∷ ys) (suc k) lt = find-elem ys k (grind lt)
+
+    from-new : (j : ℕ) (e' : Entry) → get_elem? new_back j ≡ Some e' → (e : Entry) × (get_elem? old_back j ≡ Some e) × (e'.id ≡ e.id)
+    from-new j e' at' =
+      let (e, at_old) = find-elem old_back j (grind (at_bound new_back j at', len_eq)) in
+      let (e2, at2, me) = map_at j e at_old in
+      (e, at_old, grind (at', at2, me.0))
+
+    from-cat : (i : ℕ) (e' : Entry) → get_elem? (front ++ new_back) i ≡ Some e'
+      → (e : Entry) × (get_elem? (front ++ old_back) i ≡ Some e) × (e'.id ≡ e.id)
+    from-cat i e' at' = elim (at-append-cases front new_back i at') [
+      | inl (lt, at_f) ↦ (e', at_front front old_back i lt ∙ at_f, refl)
+      | inr (j, eq, at_nb) ↦
+        let (e, at_ob, id_eq) = from-new j e' at_nb in
+        (e, at_back front old_back i j eq ∙ at_ob, id_eq)
+    ]
+
+    u' : (i : ℕ) (e' : Entry) → get_elem? (front ++ new_back) i ≡ Some e' → e'.id < bound
+    u' i e' at' =
+      let (e, at_o, eq) = from-cat i e' at' in
+      grind (under i e at_o, eq)
+
+    i' : (i j : ℕ) (a' b' : Entry) → i < j → get_elem? (front ++ new_back) i ≡ Some a' → get_elem? (front ++ new_back) j ≡ Some b' → a'.id < b'.id
+    i' i j a' b' hij ati' atj' =
+      let (a, ati, eq_a) = from-cat i a' ati' in
+      let (b, atj, eq_b) = from-cat j b' atj' in
+      grind (inc i j a b hij ati atj, eq_a, eq_b)
+
+pub ordered-concat-sub : (batch rest kept : List Entry) (bound : ℕ)
+    → StrictlyOrdered (batch ++ rest) bound
+    → StrictlyOrdered kept bound
+    → ((e : Entry) → In kept e → In rest e)
+    → StrictlyOrdered (batch ++ kept) bound
+ordered-concat-sub batch rest kept bound (under, inc) (u_k, i_k) kept_in_rest = (u', i')
+  where
+    u' : (i : ℕ) (e : Entry) → get_elem? (batch ++ kept) i ≡ Some e → e.id < bound
+    u' i e at = elim (at-append-cases batch kept i at) [
+      | inl (lt, at_b) ↦ under i e (at_front batch rest i lt ∙ at_b)
+      | inr (j, _, at_k) ↦ u_k j e at_k
+    ]
+
+    i' : (i j : ℕ) (a b : Entry) → i < j → get_elem? (batch ++ kept) i ≡ Some a → get_elem? (batch ++ kept) j ≡ Some b → a.id < b.id
+    i' i j a b hij ati atj = elim (at-append-cases batch kept i ati) [
+      | inl (lt_i, at_bi) ↦ elim (at-append-cases batch kept j atj) [
+          | inl (lt_j, at_bj) ↦ inc i j a b hij (at_front batch rest i lt_i ∙ at_bi) (at_front batch rest j lt_j ∙ at_bj)
+          | inr (jk, _, at_kj) ↦
+            let (jr, at_rj) = kept_in_rest b (jk, at_kj) in
+            inc i (length batch + jr) a b (grind lt_i)
+              (at_front batch rest i lt_i ∙ at_bi)
+              (at_back batch rest (length batch + jr) jr refl ∙ at_rj)
+        ]
+      | inr (ik, eq_i, at_ki) ↦ elim (at-append-cases batch kept j atj) [
+          | inl (lt_j, _) ↦ absurd (grind (hij, eq_i, lt_j))
+          | inr (jk, eq_j, at_kj) ↦ i_k ik jk a b (grind (hij, eq_i, eq_j)) at_ki at_kj
+        ]
+    ]
+
+pub all-ready-nil : AllReady []
+all-ready-nil e (i, at) = absurd (grind only at)
+
+pub all-ready-snoc : (xs : List Entry) (e : Entry) → AllReady xs → ready_b e ≡ true → AllReady (xs ++ [ e ])
+all-ready-snoc xs e ar r a at = elim (in-snoc xs e a at) [
+  | inl old ↦ ar a old
+  | inr same ↦ grind (same, r)
+]

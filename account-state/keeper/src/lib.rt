@@ -1,0 +1,431 @@
+//! Keeps what is known about one account and tells how the account stands.
+#![targets("x86_64-linux")]
+#![total]
+
+use notes::{current, Check, Fact, Note, Reach, Time, Topic};
+use tickets::{Memory, Ticket};
+
+ghost { from Rattle.lists.specs use In };
+ghost { from Rattle.notes.specs use Current };
+ghost { from Rattle.notes.types use Found, Upstream };
+
+/// The end of what has no known end.
+const NEVER: u64 = 9_223_372_036_854_775_808;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Health {
+    Unknown,
+    Healthy,
+    RateLimited,
+    NeedsLogin,
+    Error,
+}
+
+/// The quota `family` is used up. An empty name is the whole account.
+#[derive(Drop)]
+pub struct Limit {
+    pub family: String,
+    pub until: Option<Time>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Window {
+    FiveHour,
+    SevenDay,
+}
+
+#[derive(Drop)]
+pub struct Usage {
+    pub family: String,
+    pub window: Window,
+    pub value: String,
+}
+
+/// What a provider or a session says about an account. `read` is when the provider made its reading.
+#[derive(Drop)]
+pub struct Answer {
+    pub health: Health,
+    pub persistent: bool,
+    pub detail: String,
+    pub read: Option<Time>,
+    pub limits: Vec<Limit>,
+    pub usage: Vec<Usage>,
+}
+
+/// What a question looks at, if the answer is healthy. `Quota` names the family that was asked for.
+#[derive(Drop)]
+pub enum Look {
+    Nothing,
+    Windows,
+    Quota(String),
+    Account,
+}
+
+/// The present, and the oldest moment from which a reading still counts.
+#[derive(Copy, Clone)]
+pub struct When {
+    pub now: u64,
+    pub oldest: u64,
+}
+
+#[derive(Drop)]
+pub struct Known {
+    pub memory: Memory,
+    pub notes: Vec<Note>,
+    ghost sound: { specs.Holds memory notes },
+}
+
+/// What every fact from one answer has in common.
+#[derive(Drop)]
+struct Source {
+    seen: u64,
+    read: Option<Time>,
+    detail: String,
+}
+
+fn state(topic: Topic, well: bool, detail: String, source: &Source) -> Fact
+    ensures { result ≡ specs.state topic well detail source.now }
+{
+    Fact {
+        topic,
+        scope: String::new(),
+        seen: source.seen,
+        until: NEVER,
+        read: source.read.clone(),
+        well,
+        value: String::new(),
+        detail,
+    }
+}
+
+fn stated(health: Health, persistent: bool, source: &Source) -> Vec<Note>
+    ensures { result ≡ specs.state-notes health persistent source.now }
+{
+    let fact = match health {
+        Health::Unknown => return Vec::new(),
+        Health::Healthy | Health::RateLimited => state(Topic::Answer, true, String::new(), source),
+        Health::NeedsLogin => state(Topic::Login, false, source.detail.clone(), source),
+        Health::Error => {
+            let topic = if persistent { Topic::Disabled } else { Topic::Answer };
+            state(topic, false, source.detail.clone(), source)
+        }
+    };
+    let mut notes = Vec::new();
+    notes.push(Note::Found(fact));
+    notes
+}
+
+fn limited(limit: Limit, source: &Source) -> Fact
+    ensures { Found result ≡ specs.limit-note source.now limit }
+{
+    let (until, value) = match limit.until {
+        None => (NEVER, String::new()),
+        Some(time) => (time.at, time.text),
+    };
+    Fact {
+        topic: Topic::Limit,
+        scope: limit.family,
+        seen: source.seen,
+        until,
+        read: source.read.clone(),
+        well: false,
+        value,
+        detail: source.detail.clone(),
+    }
+}
+
+fn used(usage: Usage, source: &Source) -> Fact
+    ensures { Found result ≡ specs.usage-note source.now usage }
+{
+    Fact {
+        topic: match usage.window {
+            Window::FiveHour => Topic::FiveHour,
+            Window::SevenDay => Topic::SevenDay,
+        },
+        scope: usage.family,
+        seen: source.seen,
+        until: NEVER,
+        read: source.read.clone(),
+        well: true,
+        value: usage.value,
+        detail: String::new(),
+    }
+}
+
+fn limits(health: Health, mut limits: Vec<Limit>) -> Vec<Limit>
+    ensures { result ≡ specs.limits-of health limits }
+{
+    if health == Health::RateLimited && limits.is_empty() {
+        limits.push(Limit { family: String::new(), until: None });
+    }
+    limits
+}
+
+fn facts(answer: Answer, seen: u64) -> Vec<Note>
+    ensures { result ≡ specs.fact-notes answer seen }
+{
+    let source = Source { seen, read: answer.read, detail: answer.detail };
+    let mut notes = stated(answer.health, answer.persistent, &source);
+    for limit in limits(answer.health, answer.limits) {
+        notes.push(Note::Found(limited(limit, &source)));
+    }
+    for usage in answer.usage {
+        notes.push(Note::Found(used(usage, &source)));
+    }
+    notes
+}
+
+fn checks(look: Look, health: Health, began: u64) -> Vec<Note>
+    ensures { result ≡ specs.check-notes look health began }
+{
+    let mut notes = Vec::new();
+    if health != Health::Healthy {
+        return notes;
+    }
+    let (reach, scope) = match look {
+        Look::Nothing => return notes,
+        Look::Windows => (Reach::Windows, String::new()),
+        Look::Quota(family) => (Reach::Quota, family),
+        Look::Account => (Reach::Account, String::new()),
+    };
+    notes.push(Note::Checked(Check { reach, scope, began }));
+    notes
+}
+
+fn said(look: Look, answer: Answer, seen: u64) -> Vec<Note>
+    ensures { result ≡ specs.said look answer seen }
+{
+    let mut checks = checks(look, answer.health, seen);
+    let mut notes = facts(answer, seen);
+    notes.append(&mut checks);
+    notes
+}
+
+fn added(mut known: Vec<Note>, mut news: Vec<Note>, when: When) -> Vec<Note>
+    ensures { Current when.now (known ++ news) result }
+{
+    known.append(&mut news);
+    current(known, when.now)
+}
+
+impl Known {
+    /// Starts at `ticket`. Nothing older counts for this account.
+    pub fn open(ticket: Ticket) -> Known
+        ensures start { result.memory.start ≡ ticket.number }
+        ensures nothing { specs.Blank result }
+    {
+        let mut notes = Vec::new();
+        notes.push(Note::Checked(Check { reach: Reach::Account, scope: String::new(), began: ticket.number() }));
+        Known { memory: Memory::open(ticket), notes }
+    }
+
+    /// Takes in the answer to the question that was asked with `ticket`.
+    pub fn learn(self, when: When, ticket: Ticket, look: Look, answer: Answer) -> Known
+        ensures { specs.Learnt when ticket look answer self result }
+    {
+        if ticket.number() < self.memory.start {
+            return self;
+        }
+        let read = match &answer.read {
+            None => None,
+            Some(time) => Some(time.at),
+        };
+        let (seen, memory) = self.memory.hear(ticket, read, when.oldest);
+        Known { memory, notes: added(self.notes, said(look, answer, seen), when) }
+    }
+
+    fn add(self, when: When, ticket: Ticket, note: Note) -> Known
+        ensures { specs.Told when ticket note self result }
+    {
+        if ticket.number() < self.memory.start {
+            return self;
+        }
+        let mut news = Vec::new();
+        news.push(note);
+        Known { memory: self.memory, notes: added(self.notes, news, when) }
+    }
+
+    /// Takes in that the provider turned away the request that was sent with `ticket`.
+    pub fn cool_down(self, when: When, ticket: Ticket, until: Time) -> Known
+        ensures { specs.Told when ticket (Found (specs.turned-away ticket.number until)) self result }
+    {
+        let fact = Fact {
+            topic: Topic::Upstream,
+            scope: String::new(),
+            seen: ticket.number(),
+            until: until.at,
+            read: None,
+            well: false,
+            value: until.text,
+            detail: String::new(),
+        };
+        self.add(when, ticket, Note::Found(fact))
+    }
+
+    /// Takes in a usage reading together with a login that the provider has just verified. The login counts if the reading is
+    /// healthy or if nothing shuts the account out.
+    pub fn refresh(self, when: When, ticket: Ticket, answer: Answer) -> Known
+        ensures { specs.Refreshed when ticket answer self result }
+    {
+        let healthy = answer.health == Health::Healthy;
+        let known = self.learn(when, ticket, Look::Windows, answer);
+        if healthy || !is_shut_out(&known.notes, when) {
+            let began = ticket.number();
+            return known.add(when, ticket, Note::Checked(Check { reach: Reach::SignIn, scope: String::new(), began }));
+        }
+        known
+    }
+}
+
+fn counts(fact: &Fact, when: When) -> bool
+    ensures { result ≡ true ↔ specs.Counts when fact.now }
+{
+    if fact.until <= when.now {
+        return false;
+    }
+    match (fact.topic, &fact.read) {
+        (Topic::Answer | Topic::FiveHour | Topic::SevenDay, Some(read)) => when.oldest <= read.at,
+        _ => true,
+    }
+}
+
+/// A question about how an account stands. `Limited` asks only for limits of the whole account, `Refused` only for requests
+/// that were turned away.
+#[derive(Copy, Clone)]
+pub enum Ask {
+    Standing,
+    Limited,
+    Refused,
+    LimitedOrRefused,
+}
+
+fn rank(ask: Ask, fact: &Fact) -> u8
+    ensures { result ≡ specs.rank ask fact.now }
+{
+    let whole = fact.scope.len() == 0;
+    match (ask, fact.topic) {
+        (Ask::Standing, Topic::Login) => 5,
+        (Ask::Standing, Topic::Disabled) => 4,
+        (Ask::Standing, Topic::Answer) => if fact.well { 1 } else { 3 },
+        (Ask::Standing, Topic::Limit) => if whole { 2 } else { 0 },
+        (Ask::Limited | Ask::LimitedOrRefused, Topic::Limit) => if whole { 1 } else { 0 },
+        (Ask::Refused | Ask::LimitedOrRefused, Topic::Upstream) => 1,
+        _ => 0,
+    }
+}
+
+/// Returns the fact that answers `ask`, which is the gravest one and, among equals, the one that lasts longest.
+pub fn first(notes: &[Note], when: When, ask: Ask) -> Option<&Fact>
+    ensures none { result ≡ None → specs.Silent ask when notes.now }
+    ensures some { (top : _) → result ≡ Some top → specs.First ask when notes.now top.now }
+{
+    let mut best: Option<&Fact> = None;
+    for note in notes {
+        if let Note::Found(fact) = note {
+            if counts(fact, when) && rank(ask, fact) > 0 && !is_above(ask, best, fact) {
+                best = Some(fact);
+            }
+        }
+    }
+    best
+}
+
+fn is_above(ask: Ask, best: Option<&Fact>, fact: &Fact) -> bool
+    ensures no { result ≡ false → (top : _) → best ≡ Some top → specs.Below ask top.now fact.now }
+    ensures yes { result ≡ true → (top : _) × (best ≡ Some top) × specs.Below ask fact.now top.now }
+{
+    match best {
+        None => false,
+        Some(best) => {
+            let (old, new) = (rank(ask, best), rank(ask, fact));
+            new < old || (new == old && fact.until <= best.until)
+        }
+    }
+}
+
+fn is_shut_out(notes: &[Note], when: When) -> bool
+    ensures { result ≡ true ↔ specs.Shut-out when notes.now }
+{
+    match first(notes, when, Ask::Standing) {
+        None => false,
+        Some(fact) => rank(Ask::Standing, fact) > 2,
+    }
+}
+
+/// Returns how the account stands, and the fact that says so.
+pub fn health(notes: &[Note], when: When) -> (Health, Option<&Fact>)
+    ensures top { specs.Judged when notes.now result.0 result.1 }
+    ensures healthy { result.0 ≡ types.Healthy → specs.Fine when notes.now }
+    ensures bad { specs.Bad result.0 ↔ specs.Shut-out when notes.now }
+{
+    let top = first(notes, when, Ask::Standing);
+    let health = match top {
+        None => Health::Unknown,
+        Some(fact) => match fact.topic {
+            Topic::Login => Health::NeedsLogin,
+            Topic::Disabled => Health::Error,
+            Topic::Limit => Health::RateLimited,
+            _ => if fact.well { Health::Healthy } else { Health::Error },
+        },
+    };
+    (health, top)
+}
+
+fn is_led(notes: &[Note], when: When, fact: &Fact) -> bool
+    ensures { result ≡ true ↔ ((by : _) × specs.Leads when notes.now by fact.now) }
+{
+    for note in notes {
+        if let Note::Found(by) = note {
+            if by.topic == fact.topic && by.scope == fact.scope && fact.until < by.until && counts(by, when) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns the facts that count at present, and for each topic and scope only the one that lasts longest.
+pub fn standing(notes: &[Note], when: When) -> Vec<&Fact>
+    ensures only { (fact : _) → In result fact → specs.Stands when notes.now fact.now }
+    ensures all { (fact : _) → specs.Stands when notes.now fact → (shown : _) × In result shown × (shown.now ≡ fact) }
+{
+    let mut found = Vec::new();
+    for note in notes {
+        if let Note::Found(fact) = note {
+            if counts(fact, when) && !is_led(notes, when, fact) {
+                found.push(fact);
+            }
+        }
+    }
+    found
+}
+
+fn is_later(read: &Time, latest: Option<&Time>) -> bool
+    ensures no { result ≡ false → (top : _) × (latest ≡ Some top) × (read.now.at ≤ top.now.at) }
+    ensures yes { result ≡ true → (top : _) → latest ≡ Some top → top.now.at < read.now.at }
+{
+    match latest {
+        None => true,
+        Some(latest) => latest.at < read.at,
+    }
+}
+
+/// Returns when the newest reading was made of those that count at present.
+pub fn latest_read(notes: &[Note], when: When) -> Option<&Time>
+    ensures none { result ≡ None → (time : _) → specs.Read when notes.now time → ⊥ }
+    ensures some {
+        (top : _) → result ≡ Some top → specs.Read when notes.now top.now × ((time : _) → specs.Read when notes.now time → time.at ≤ top.now.at)
+    }
+{
+    let mut latest: Option<&Time> = None;
+    for note in notes {
+        if let Note::Found(fact) = note {
+            if let Some(read) = &fact.read {
+                if fact.topic != Topic::Upstream && counts(fact, when) && is_later(read, latest) {
+                    latest = Some(read);
+                }
+            }
+        }
+    }
+    latest
+}

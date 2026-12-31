@@ -1,0 +1,92 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Steps
+pub mod Story
+
+from RattleGenerated.Prelude use Some, [], inl, inr, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.lists.specs use retained
+from Rattle.tickets.crate.closures use without-closure-1-FnMut-members
+from Rattle.tickets.crate.needs use
+    dated-loop-i-preserved-goal, dated-returns-clause-again-goal, dated-returns-clause-exact-goal, impl-Memory-hear-returns-goal,
+    without-returns-goal
+from Rattle.tickets.crate.proofs.Steps use nothing-new, taken-in
+from Rattle.tickets.specs use Reached, Heard
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub dated-loop-i-preserved {𝓁} : dated-loop-i-preserved-goal {𝓁}
+dated-loop-i-preserved known =
+  let heard = known.args.memory.now.heard in
+  let (after, before, bound, least, under, reached) = known.loop-i.invariant in
+  let x = known.element-value.value in
+  let here : get_elem? heard known.loop-i.i ≡ Some x = grind in
+  let smaller : known.after-if-read-read.seen ≤ known.loop-i.seen = grind in
+  let at-x : x.read ≡ known.args.read → known.after-if-read-read.seen ≤ x.seen = grind in
+  (grind (known.requires.0 x (known.loop-i.i, here)), grind, grind, λ j old far at same.
+    let cases : (j < known.loop-i.i) ⊎ (j ≡ known.loop-i.i) = grind far in
+    elim cases [
+      | inl near ↦ grind (least j old near at same, smaller)
+      | inr last ↦
+        let is : x ≡ old = grind (here, at, last) in
+        grind (at-x, is, same)
+    ]
+  , grind
+  , elim known.after-if-read-read.branch [
+      | inl take ↦ inr (x, (known.loop-i.i, here), grind, grind)
+      | inr skip ↦ subst (λ s. Reached known.args.memory.now known.args.ticket known.args.read s) (sym skip.seen-is) reached
+    ])
+
+pub dated-returns-clause-again {𝓁} : dated-returns-clause-again-goal {𝓁}
+dated-returns-clause-again known seen after remembers = elim remembers [
+  | inl gone ↦ absurd (grind (gone, known.requires.2, known.if-read-floor.is))
+  | inr (old, (j, at), same, before) ↦
+    let bound = at_bound known.args.memory.now.heard j at in
+    let most = known.loop-i.invariant.3 j old (grind (bound, known.loop-i-test.is, known.len.ensures)) at same in
+    grind (most, before)
+]
+
+pub dated-returns-clause-exact {𝓁} : dated-returns-clause-exact-goal {𝓁}
+dated-returns-clause-exact known =
+  let (after, before, bound, least, under, reached) = known.loop-i.invariant in
+  (λ young. absurd (grind (young, known.if-read-floor.is))
+    , λ enough. (under
+      , λ old (j, at) same.
+        let inside = at_bound known.args.memory.now.heard j at in
+        least j old (grind (inside, known.loop-i-test.is, known.len.ensures)) at same
+      , reached))
+
+pub without-returns {𝓁} : without-returns-goal {𝓁}
+without-returns known =
+  let floor = known.args.floor in
+  let read = known.args.read in
+  let (from, kept) = retained (without-closure-1-FnMut-members {𝓁} (record {})).post
+    (record { floor = record { now = floor }; read = record { now = read } })
+    (λ old. (floor ≤ old.read) × (old.read ≡ read → ⊥)) (λ old. (old.read < floor) ⊎ (old.read ≡ read))
+    _ _ known.retain.ensures.value (λ next old is_kept gave. grind gave) in
+  ((λ old at. let (there, stays) = from old at in (there, stays.0, stays.1)), kept)
+
+pub impl-Memory-hear-returns {𝓁} : impl-Memory-hear-returns-goal {𝓁}
+impl-Memory-hear-returns known =
+  let (sound, later) = known.requires in
+  elim known.match-read.branch [
+    | inl way ↦ subst (λ v. Heard known.args.self known.args.ticket known.args.read known.args.oldest v.0 v.1) (sym way.value-is)
+        (nothing-new known.args.self known.args.ticket known.args.read known.args.oldest sound later way.in-None.is)
+    | inr way ↦
+      let made = way.in-Some.field-0 in
+      let first = way.dated-first.result in
+      let says = way.spoken in
+      let floor = way.max-floor.result in
+      let rest = way.without-heard in
+      let whole : known.match-read.value ≡ (says.result, record {
+        start = known.args.self.start;
+        floor = floor;
+        heard = rest.result ++ [ record { read = made; seen = first } ];
+      }) = way.value-is ∙ ap (λ l. (says.result, record { start = known.args.self.start; floor = floor; heard = l })) way.push.ensures.value in
+      subst (λ v. Heard known.args.self known.args.ticket known.args.read known.args.oldest v.0 v.1) (sym whole)
+        (taken-in known.args.self known.args.ticket known.args.read known.args.oldest made first says.result floor rest.result sound way.in-Some.is
+          way.dated-first.ensures.bounds.0 says.ensures.bounds says.ensures.old way.dated-first.ensures.again grind rest.ensures.value.0 rest.ensures.value.1
+          way.dated-first.ensures.exact says.ensures.new)
+  ]

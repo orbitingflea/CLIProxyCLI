@@ -1,0 +1,381 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, true, ℕ, ⊤, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.reload.specs use
+    AbortMeans, At, BeginMeans, BootProxyMeans, CommitMeans, DeliveringKept, FinishNoticeMeans, Means,
+    NeverPremature, NoTransientSlots, NoticesSafe, NoticesSame, PrepareProxyMeans, RegisterPoolMeans,
+    RemoveProxyMeans, SlotSafe, Steady, TakeNoticeMeans, abort-action, abort-actions, abort-slot, abort-slots,
+    commit-action, commit-actions, commit-slot, commit-slots
+from Rattle.reload.types use
+    Abort, Aborted, Activate, AddProxy, Answer, ApplyPolicy, Begin, Begun, BootProxy, Bound, CloseBound, Commit,
+    Committed, Deactivated, Deliver, Detached, Done, Event, FinishNotice, NoChange, NoNotice, PrepareProxy,
+    ProxyAdded, ProxyCommit, ProxyRollback, ProxySlot, PublishNotice, Refused, RegisterPool, RemoveProxy,
+    RestoreServing, Serving, Stopped, Stopping, Store, TakeNotice, Tx
+from native.List use get_elem?
+from std.Path use refl, subst
+
+-- Committing any safe proxy slot preserves committed-version safety and leaves no
+-- Bound or Stopping proxy behind.
+pub commit-slot-safe
+  : (slot : ProxySlot) (active_ver new_ver : ℕ) (tx : Option Tx)
+    → SlotSafe slot active_ver tx
+    → active_ver ≤ new_ver
+    → SlotSafe (commit-slot slot new_ver) new_ver None
+unfolding commit-slot
+commit-slot-safe slot active_ver new_ver tx safe mono =
+  elim slot.state [
+    | Detached ↦ grind
+    | Stopped ↦ grind
+    | Bound _ _ ↦ grind
+    | Serving _ _ ↦ grind
+    | Stopping _ _ ↦ grind
+  ]
+
+-- Aborting any safe proxy slot restores committed-version safety at the original
+-- active_version with no transaction open.
+pub abort-slot-safe
+  : (slot : ProxySlot) (active_ver : ℕ) (tx : Option Tx)
+    → SlotSafe slot active_ver tx
+    → SlotSafe (abort-slot slot) active_ver None
+unfolding abort-slot
+abort-slot-safe slot active_ver tx safe =
+  elim slot.state [
+    | Detached ↦ grind
+    | Stopped ↦ grind
+    | Bound _ _ ↦ grind
+    | Serving _ _ ↦ grind
+    | Stopping _ _ ↦ grind
+  ]
+
+pub commit-slot-no-transient
+  : (slot : ProxySlot) (new_ver v b : ℕ)
+    → ((commit-slot slot new_ver).state ≢ Bound v b) × ((commit-slot slot new_ver).state ≢ Stopping v b)
+unfolding commit-slot
+commit-slot-no-transient slot new_ver v b =
+  elim slot.state [
+    | Detached ↦ grind
+    | Stopped ↦ grind
+    | Bound _ _ ↦ grind
+    | Serving _ _ ↦ grind
+    | Stopping _ _ ↦ grind
+  ]
+
+pub abort-slot-no-transient
+  : (slot : ProxySlot) (v b : ℕ)
+    → ((abort-slot slot).state ≢ Bound v b) × ((abort-slot slot).state ≢ Stopping v b)
+unfolding abort-slot
+abort-slot-no-transient slot v b =
+  elim slot.state [
+    | Detached ↦ grind
+    | Stopped ↦ grind
+    | Bound _ _ ↦ grind
+    | Serving _ _ ↦ grind
+    | Stopping _ _ ↦ grind
+  ]
+
+pub commit-slots-at
+  : (list : List ProxySlot) (i new_ver : ℕ) (slot : ProxySlot)
+    → get_elem? list i ≡ Some slot
+    → get_elem? (commit-slots list new_ver) i ≡ Some (commit-slot slot new_ver)
+unfolding commit-slots
+commit-slots-at [] i new_ver slot found = grind
+commit-slots-at (x ∷ list) zero new_ver slot found = grind
+commit-slots-at (x ∷ list) (suc i) new_ver slot found = commit-slots-at list i new_ver slot found
+
+pub commit-slots-back
+  : (list : List ProxySlot) (i new_ver : ℕ) (slot : ProxySlot)
+    → get_elem? (commit-slots list new_ver) i ≡ Some slot
+    → (was : ProxySlot) × (get_elem? list i ≡ Some was) × (slot ≡ commit-slot was new_ver)
+unfolding commit-slots
+commit-slots-back [] i new_ver slot found = absurd grind
+commit-slots-back (x ∷ list) zero new_ver slot found = (x, refl, grind)
+commit-slots-back (x ∷ list) (suc i) new_ver slot found = commit-slots-back list i new_ver slot found
+
+pub commit-actions-at
+  : (list : List ProxySlot) (i : ℕ) (changed : Bool) (slot : ProxySlot)
+    → get_elem? list i ≡ Some slot
+    → get_elem? (commit-actions list changed) i ≡ Some (commit-action slot changed)
+unfolding commit-actions
+commit-actions-at [] i changed slot found = grind
+commit-actions-at (x ∷ list) zero changed slot found = grind
+commit-actions-at (x ∷ list) (suc i) changed slot found = commit-actions-at list i changed slot found
+
+pub abort-slots-at
+  : (list : List ProxySlot) (i : ℕ) (slot : ProxySlot)
+    → get_elem? list i ≡ Some slot
+    → get_elem? (abort-slots list) i ≡ Some (abort-slot slot)
+unfolding abort-slots
+abort-slots-at [] i slot found = grind
+abort-slots-at (x ∷ list) zero slot found = grind
+abort-slots-at (x ∷ list) (suc i) slot found = abort-slots-at list i slot found
+
+pub abort-slots-back
+  : (list : List ProxySlot) (i : ℕ) (slot : ProxySlot)
+    → get_elem? (abort-slots list) i ≡ Some slot
+    → (was : ProxySlot) × (get_elem? list i ≡ Some was) × (slot ≡ abort-slot was)
+unfolding abort-slots
+abort-slots-back [] i slot found = absurd grind
+abort-slots-back (x ∷ list) zero slot found = (x, refl, grind)
+abort-slots-back (x ∷ list) (suc i) slot found = abort-slots-back list i slot found
+
+pub abort-actions-at
+  : (list : List ProxySlot) (i : ℕ) (slot : ProxySlot)
+    → get_elem? list i ≡ Some slot
+    → get_elem? (abort-actions list) i ≡ Some (abort-action slot)
+unfolding abort-actions
+abort-actions-at [] i slot found = grind
+abort-actions-at (x ∷ list) zero slot found = grind
+abort-actions-at (x ∷ list) (suc i) slot found = abort-actions-at list i slot found
+
+-- What `step` promises about one event.
+abbrev pub Step : Store → Event → Answer → Store → Type 0
+Step old event answer new =
+  Steady old new × NeverPremature new × NoticesSafe new × DeliveringKept event old new × Means old event answer new
+
+-- `new` is what `old` becomes by `steps` events, each satisfying `Allowed`.
+abbrev pub Run : (Event → Type 0) → ℕ → Store → Store → Type 0
+Run Allowed zero old new = old ≡ new
+Run Allowed (suc more) old new =
+  (event : Event) × (answer : Answer) × (next : Store) × Allowed event × Step old event answer next × Run Allowed more next new
+
+abbrev pub AnyEvent : Event → Type 0
+AnyEvent _ = ⊤
+
+-- 1. Multi-step monotonicity: version, commit/delivery counters, and slot generations never decrease.
+
+pub steady-refl : (s : Store) → Steady s s
+steady-refl s = (grind, grind, grind, grind, grind, grind, λ idx slot at. (slot, at, grind))
+
+pub steady-trans : (a b c : Store) → Steady a b → Steady b c → Steady a c
+steady-trans a b c ab bc =
+  ( grind only (ab.0, bc.0)
+  , grind only (ab.1, bc.1)
+  , grind only (ab.2, bc.2)
+  , grind only (ab.3, bc.3)
+  , grind only (ab.4, bc.4)
+  , grind only (ab.5, bc.5)
+  , λ idx old_s at_a.
+      let (mid_s, at_b, le1) = ab.6 idx old_s at_a in
+      let (new_s, at_c, le2) = bc.6 idx mid_s at_b in
+      (new_s, at_c, grind only (le1, le2)) )
+
+pub run-steady
+  : (Allowed : Event → Type 0) (steps : ℕ) (old new : Store)
+    → Run Allowed steps old new → Steady old new
+run-steady Allowed zero old new same = subst (λ t. Steady old t) same (steady-refl old)
+run-steady Allowed (suc more) old new (event, answer, next, _, step, rest) =
+  steady-trans old next new step.0 (run-steady Allowed more next new rest)
+
+pub version-never-decreases
+  : (Allowed : Event → Type 0) (steps : ℕ) (old new : Store)
+    → Run Allowed steps old new → old.active_version ≤ new.active_version
+version-never-decreases Allowed steps old new run = (run-steady Allowed steps old new run).0
+
+pub commit-versions-and-seqs-ordered
+  : (Allowed : Event → Type 0) (steps : ℕ)
+    (s0 s1 s2 s3 : Store) (tx1 tx2 v1 v2 seq1 seq2 : ℕ) (a1 a2 : List ProxyCommit)
+    → Step s0 (Commit tx1) (Committed v1 seq1 a1) s1
+    → Run Allowed steps s1 s2
+    → Step s2 (Commit tx2) (Committed v2 seq2 a2) s3
+    → (seq1 < seq2) × (v1 ≤ v2)
+commit-versions-and-seqs-ordered Allowed steps s0 s1 s2 s3 tx1 tx2 v1 v2 seq1 seq2 a1 a2 c1 run c2 =
+  let st12 = run-steady Allowed steps s1 s2 run in
+  let (_, _, _, _, _, _, is_v1, _, is_seq1, _, _, _) = c1.4.5 v1 seq1 a1 refl in
+  let (_, _, _, _, _, _, is_v2, _, is_seq2, eq_seq2, _, _) = c2.4.5 v2 seq2 a2 refl in
+  (grind only (is_seq1, st12.3, is_seq2, eq_seq2), grind only (is_v1, st12.0, c2.0.0, is_v2))
+
+-- 2. Atomic commit/abort, never serving uncommitted versions, and no half-committed proxy slots.
+
+pub never-serves-uncommitted
+  : (Allowed : Event → Type 0) (steps : ℕ) (old new : Store)
+    → NeverPremature old → Run Allowed steps old new → NeverPremature new
+never-serves-uncommitted Allowed zero old new safe same = subst NeverPremature same safe
+never-serves-uncommitted Allowed (suc more) old new safe (event, answer, next, _, step, rest) =
+  never-serves-uncommitted Allowed more next new step.1 rest
+
+pub commit-requires-all-active-prepared
+  : (old new : Store) (tx_id idx : ℕ) (slot : ProxySlot) (answer : Answer)
+    → Step old (Commit tx_id) answer new
+    → At old idx slot → slot.state ≢ Detached → slot.prepared_tx ≢ tx_id
+    → (answer ≡ Refused) × (new ≡ old)
+commit-requires-all-active-prepared old new tx_id idx slot answer (_, _, _, _, means) at not_det not_prep =
+  means.4 idx slot at not_det not_prep
+
+pub commit-atomic-no-half-committed-slots
+  : (old new : Store) (tx_id ver seq : ℕ) (actions : List ProxyCommit)
+    → Step old (Commit tx_id) (Committed ver seq actions) new
+    → (new.tx ≡ None)
+        × (new.active_version ≡ ver)
+        × NoTransientSlots new
+        × ((idx v b : ℕ) (old_s : ProxySlot) → At old idx old_s → old_s.state ≡ Bound v b
+            → (new_s : ProxySlot) × At new idx new_s × (new_s.state ≡ Serving ver b) × (get_elem? actions idx ≡ Some (Activate b)))
+        × ((idx v b : ℕ) (old_s : ProxySlot) → At old idx old_s → old_s.state ≡ Stopping v b
+            → (new_s : ProxySlot) × At new idx new_s × (new_s.state ≡ Stopped) × (get_elem? actions idx ≡ Some Deactivated))
+        × ((idx v b : ℕ) (old_s : ProxySlot) → At old idx old_s → old_s.state ≡ Serving v b
+            → (new_s : ProxySlot) × At new idx new_s × (new_s.state ≡ Serving ver b))
+        × ((idx : ℕ) (old_s : ProxySlot) → At old idx old_s → old_s.state ≡ Detached
+            → (new_s : ProxySlot) × At new idx new_s × (new_s.state ≡ Detached) × (get_elem? actions idx ≡ Some NoChange))
+unfolding commit-slot commit-action
+commit-atomic-no-half-committed-slots old new tx_id ver seq actions (_, _, _, _, means) =
+  let (t, _, _, _, _, tx_none, is_ver, _, _, _, eq_p, eq_a) = means.5 ver seq actions refl in
+  ( tx_none
+  , is_ver
+  , (λ idx v b slot at_new.
+      let (was, _, is_c) = commit-slots-back old.proxies idx ver slot (grind (eq_p, at_new)) in
+      let (nb, ns) = commit-slot-no-transient was ver v b in
+      (grind (is_c, nb), grind (is_c, ns)))
+  , (λ idx v b old_s at_old is_b.
+      let at_n = commit-slots-at old.proxies idx ver old_s at_old in
+      let at_act = commit-actions-at old.proxies idx t.changed old_s at_old in
+      (commit-slot old_s ver, grind (eq_p, at_n), grind (is_b), grind (eq_a, at_act, is_b)))
+  , (λ idx v b old_s at_old is_st.
+      let at_n = commit-slots-at old.proxies idx ver old_s at_old in
+      let at_act = commit-actions-at old.proxies idx t.changed old_s at_old in
+      (commit-slot old_s ver, grind (eq_p, at_n), grind (is_st), grind (eq_a, at_act, is_st)))
+  , (λ idx v b old_s at_old is_srv.
+      let at_n = commit-slots-at old.proxies idx ver old_s at_old in
+      (commit-slot old_s ver, grind (eq_p, at_n), grind (is_srv)))
+  , (λ idx old_s at_old is_det.
+      let at_n = commit-slots-at old.proxies idx ver old_s at_old in
+      let at_act = commit-actions-at old.proxies idx t.changed old_s at_old in
+      (commit-slot old_s ver, grind (eq_p, at_n), grind (is_det), grind (eq_a, at_act, is_det))) )
+
+pub abort-atomic-restores-serving-and-closes-bound
+  : (old new : Store) (tx_id : ℕ) (rbs : List ProxyRollback)
+    → Step old (Abort tx_id) (Aborted rbs) new
+    → (new.tx ≡ None)
+        × (new.active_version ≡ old.active_version)
+        × NoticesSame old new
+        × NoTransientSlots new
+        × ((idx v b : ℕ) (old_s : ProxySlot) → At old idx old_s → old_s.state ≡ Stopping v b
+            → (new_s : ProxySlot) × At new idx new_s × (new_s.state ≡ Serving v b) × (get_elem? rbs idx ≡ Some (RestoreServing b)))
+        × ((idx v b : ℕ) (old_s : ProxySlot) → At old idx old_s → old_s.state ≡ Serving v b
+            → (new_s : ProxySlot) × At new idx new_s × (new_s.state ≡ Serving v b) × (get_elem? rbs idx ≡ Some NoChange))
+        × ((idx v b : ℕ) (old_s : ProxySlot) → At old idx old_s → old_s.state ≡ Bound v b
+            → (new_s : ProxySlot) × At new idx new_s × (new_s.state ≡ Stopped) × (get_elem? rbs idx ≡ Some (CloseBound b)))
+unfolding abort-slot abort-action
+abort-atomic-restores-serving-and-closes-bound old new tx_id rbs (_, _, _, _, means) =
+  let (_, _, _, tx_none, eq_p, eq_r) = means.3 rbs refl in
+  ( tx_none
+  , means.1
+  , means.0
+  , (λ idx v b slot at_new.
+      let (was, _, is_a) = abort-slots-back old.proxies idx slot (grind (eq_p, at_new)) in
+      let (nb, ns) = abort-slot-no-transient was v b in
+      (grind (is_a, nb), grind (is_a, ns)))
+  , (λ idx v b old_s at_old is_st.
+      let at_n = abort-slots-at old.proxies idx old_s at_old in
+      let at_rb = abort-actions-at old.proxies idx old_s at_old in
+      (abort-slot old_s, grind (eq_p, at_n), grind (is_st), grind (eq_r, at_rb, is_st)))
+  , (λ idx v b old_s at_old is_srv.
+      let at_n = abort-slots-at old.proxies idx old_s at_old in
+      let at_rb = abort-actions-at old.proxies idx old_s at_old in
+      (abort-slot old_s, grind (eq_p, at_n), grind (is_srv), grind (eq_r, at_rb, is_srv)))
+  , (λ idx v b old_s at_old is_b.
+      let at_n = abort-slots-at old.proxies idx old_s at_old in
+      let at_rb = abort-actions-at old.proxies idx old_s at_old in
+      (abort-slot old_s, grind (eq_p, at_n), grind (is_b), grind (eq_r, at_rb, is_b))) )
+
+-- 3. Single reload authority & permanent listener generation fencing across runs.
+
+pub no-overlap-during-tx
+  : (old new : Store) (event : Event) (answer : Answer)
+    → old.tx ≢ None → Step old event answer new
+    → (event ≡ RegisterPool → (answer ≡ Refused) × (new ≡ old))
+        × (event ≡ AddProxy → (answer ≡ Refused) × (new ≡ old))
+        × ((idx g : ℕ) → event ≡ RemoveProxy idx g → (answer ≡ Refused) × (new ≡ old))
+        × ((idx g : ℕ) → event ≡ BootProxy idx g → (answer ≡ Refused) × (new ≡ old))
+        × ((base : ℕ) (chg : Bool) → event ≡ Begin base chg → (answer ≡ Refused) × (new ≡ old))
+no-overlap-during-tx old new RegisterPool answer is_open (_, _, _, _, means) =
+  (λ _. (means.2 is_open, means.0), λ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e))
+no-overlap-during-tx old new AddProxy answer is_open (_, _, _, _, means) =
+  (λ e. absurd (grind e), λ _. means.3 is_open, λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e))
+no-overlap-during-tx old new (RemoveProxy _ _) answer is_open (_, _, _, _, means) =
+  (λ e. absurd (grind e), λ e. absurd (grind e), λ _ _ _. means.4 is_open, λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e))
+no-overlap-during-tx old new (BootProxy _ _) answer is_open (_, _, _, _, means) =
+  (λ e. absurd (grind e), λ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ _. means.4 is_open, λ _ _ e. absurd (grind e))
+no-overlap-during-tx old new (Begin _ _) answer is_open (_, _, _, _, means) =
+  (λ e. absurd (grind e), λ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ _. means.3 is_open)
+no-overlap-during-tx old new (PrepareProxy _ _ _ _) answer is_open _ =
+  (λ e. absurd (grind e), λ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e))
+no-overlap-during-tx old new (Commit _) answer is_open _ =
+  (λ e. absurd (grind e), λ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e))
+no-overlap-during-tx old new (Abort _) answer is_open _ =
+  (λ e. absurd (grind e), λ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e))
+no-overlap-during-tx old new (PublishNotice _) answer is_open _ =
+  (λ e. absurd (grind e), λ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e))
+no-overlap-during-tx old new TakeNotice answer is_open _ =
+  (λ e. absurd (grind e), λ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e))
+no-overlap-during-tx old new (FinishNotice _) answer is_open _ =
+  (λ e. absurd (grind e), λ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e), λ _ _ e. absurd (grind e))
+
+pub reuse-fences-old-generation-forever
+  : (Allowed : Event → Type 0) (steps : ℕ)
+    (s0 s1 s2 s3 : Store) (idx old_g new_g tx_id : ℕ) (want : Bool)
+    (old_s : ProxySlot) (answer : Answer)
+    → At s0 idx old_s → old_s.gen_id ≡ old_g
+    → Step s0 AddProxy (ProxyAdded idx new_g) s1
+    → Run Allowed steps s1 s2
+    → ((Step s2 (RemoveProxy idx old_g) answer s3 → (answer ≡ Refused) × (s3 ≡ s2))
+        × (Step s2 (BootProxy idx old_g) answer s3 → (answer ≡ Refused) × (s3 ≡ s2))
+        × (Step s2 (PrepareProxy tx_id idx old_g want) answer s3 → (answer ≡ Refused) × (s3 ≡ s2)))
+reuse-fences-old-generation-forever Allowed steps s0 s1 s2 s3 idx old_g new_g tx_id want old_s answer at0 eq_g added run =
+  let (_, s1_slot, at1, eq_ng, _, _, reused, _) = added.4.5 idx new_g refl in
+  let (_, lt_g) = reused old_s at0 in
+  let (s2_slot, at2, le_g) = (run-steady Allowed steps s1 s2 run).6 idx s1_slot at1 in
+  let neq : s2_slot.gen_id ≢ old_g = grind only (eq_g, eq_ng, lt_g, le_g) in
+  ( λ st. st.4.6 s2_slot at2 neq
+  , λ st. st.4.6 s2_slot at2 neq
+  , λ st. st.4.5 s2_slot at2 neq )
+
+-- 4. Post-commit notification ordering and non-blocking reloads across runs.
+
+abbrev pub BeforeFinish : ℕ → Event → Type 0
+BeforeFinish s event = event ≢ FinishNotice s
+
+pub delivering-held-until-finish
+  : (steps : ℕ) (old new : Store) (s : ℕ)
+    → old.delivering_seq ≡ Some s
+    → Run (BeforeFinish s) steps old new
+    → new.delivering_seq ≡ Some s
+delivering-held-until-finish zero old new s held same = subst (λ t. t.delivering_seq ≡ Some s) same held
+delivering-held-until-finish (suc more) old new s held (event, answer, next, not_fin, step, rest) =
+  delivering-held-until-finish more next new s (step.3 s not_fin held) rest
+
+pub no-concurrent-or-wrong-finish-while-delivering
+  : (steps : ℕ) (s0 s1 s2 s3 : Store) (s other : ℕ) (answer : Answer)
+    → Step s0 TakeNotice (Deliver s) s1
+    → Run (BeforeFinish s) steps s1 s2
+    → ((Step s2 TakeNotice answer s3 → (answer ≡ NoNotice) × (s3 ≡ s2))
+        × (other ≢ s → Step s2 (FinishNotice other) answer s3 → (answer ≡ Refused) × (s3 ≡ s2)))
+no-concurrent-or-wrong-finish-while-delivering steps s0 s1 s2 s3 s other answer took run =
+  let (_, _, _, _, _, _, held1) = took.4.7 s refl in
+  let held2 = delivering-held-until-finish steps s1 s2 s held1 run in
+  ( λ st. st.4.4 (grind only (held2))
+  , λ neq st. st.4.3 (grind only (held2, neq)) )
+
+pub deliver-only-published-and-in-strict-order
+  : (Allowed : Event → Type 0) (steps : ℕ)
+    (s0 s1 s2 s3 : Store) (seq1 seq2 : ℕ)
+    → Step s0 (FinishNotice seq1) Done s1
+    → Run Allowed steps s1 s2
+    → Step s2 TakeNotice (Deliver seq2) s3
+    → (seq1 < seq2) × (0 < seq2) × (seq2 ≤ s2.ready_seq) × (seq2 ≤ s2.committed_seq)
+deliver-only-published-and-in-strict-order Allowed steps s0 s1 s2 s3 seq1 seq2 fin run took =
+  let (_, eq_d1, _) = fin.4.5 refl in
+  let st12 = run-steady Allowed steps s1 s2 run in
+  let (_, _, eq_s2, pos2, le_r2, le_c2, _) = took.4.7 seq2 refl in
+  (grind only (eq_d1, st12.5, eq_s2), pos2, le_r2, le_c2)
+
+pub delivery-does-not-block-reload
+  : (old new : Store) (s base : ℕ) (changed : Bool) (answer : Answer)
+    → old.delivering_seq ≡ Some s
+    → old.tx ≡ None → base ≡ old.active_version
+    → old.ready_seq ≡ old.committed_seq
+    → old.next_tx_id < 4611686018427387903
+    → old.active_version < 4611686018427387903
+    → old.committed_seq < 4611686018427387903
+    → Step old (Begin base changed) answer new
+    → (prop : ℕ) × (answer ≡ Begun (old.next_tx_id + 1) prop) × (new.delivering_seq ≡ Some s)
+delivery-does-not-block-reload old new s base changed answer held closed eq_v eq_r ok_tx ok_v ok_c step =
+  let (prop, is_beg, _, _, _, _, _, _, _) = step.4.7 closed eq_v eq_r ok_tx ok_v ok_c in
+  (prop, is_beg, grind only (step.4.0.3, held))

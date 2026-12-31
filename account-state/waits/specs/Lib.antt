@@ -1,0 +1,18 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, false, min, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.tickets.types use Ticket
+from Rattle.waits.types use Tries
+
+-- How long to wait after so many failures in a row.
+abbrev pub wait : ℕ → ℕ → ℕ → ℕ → ℕ
+wait zero idle first most = idle
+wait (suc zero) idle first most = min first most
+wait (suc (suc fails)) idle first most = min (wait (suc fails) idle first most * 2) most
+
+-- An answer to an older question than the latest answered one changes nothing.
+abbrev pub Told : Tries → Ticket → Bool → ℕ → Tries → Type 0
+Told before ticket worked now after =
+  (ticket.number < before.latest → after ≡ before)
+    × (before.latest ≤ ticket.number → (after.latest ≡ ticket.number) × (after.heard ≡ now))
+    × (before.latest ≤ ticket.number → worked ≡ true → after.fails ≡ 0)
+    × (before.latest ≤ ticket.number → worked ≡ false → after.fails ≡ min (before.fails + 1) (2 ^ 64 - 1))

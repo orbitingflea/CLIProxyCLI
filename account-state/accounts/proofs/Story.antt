@@ -1,0 +1,205 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Some, None, Option, Bool, List, false, inl, inr, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.accounts.specs use Alone, Numbers, Closes, Hears, HoldsTokenGen, Named, Offers, Opens, Others, Tells
+from Rattle.accounts.types use Account, Accounts, Answered, Issued, LoggedIn, Login, News, Poll, Tried, TurnedAway
+from Rattle.keeper.specs use Judged
+from Rattle.keeper.types use Answer, Known, NeedsLogin, When
+from Rattle.lists.specs use In
+from Rattle.notes.types use Fact
+from Rattle.tickets.types use Ticket
+from RattleOwnership.References use RefValue
+from std.Path use refl, subst, sym, ◌∙◌
+
+-- One request about the account called `name`.
+abbrev pub Asked : List ℕ → Accounts → Accounts → Type 0
+Asked name before after =
+  ((when : When) × (answer : Answer) × (done : Bool) × Opens name when answer before after done)
+    ⊎ (((done : Bool) × Closes name before after done)
+      ⊎ ((when : When) × (number asked : ℕ) × (news : News) × (done : Bool) × Tells name when number asked news before after done))
+
+-- `after` is what `before` becomes by any requests, none of them about `mine`.
+abbrev pub Elsewhere : List ℕ → ℕ → Accounts → Accounts → Type 0
+Elsewhere mine zero before after = before ≡ after
+Elsewhere mine (suc more) before after =
+  (name : List ℕ) × (next : Accounts) × (name ≡ mine → ⊥) × Asked name before next × Elsewhere mine more next after
+
+only-there : (name : List ℕ) (before after : Accounts) → Asked name before after → Others name before.held after.held
+only-there name before after (inl (when, answer, true, opens)) = opens.0
+only-there name before after (inl (when, answer, false, (same, _))) =
+  subst (λ a. Others name before.held a.held) (sym same) ((λ other is at. at), λ other is at. at)
+only-there name before after (inr (inl (done, closes))) = closes.1
+only-there name before after (inr (inr (when, number, asked, news, true, tells))) = tells.1
+only-there name before after (inr (inr (when, number, asked, news, false, tells))) =
+  ((λ other is at. tells.1 other at), λ other is at. tells.2 other at)
+
+-- However many requests come about other accounts, an account stays exactly as it was.
+pub others-change-nothing
+  : (mine : List ℕ) (steps : ℕ) (before after : Accounts) (account : Account)
+    → Elsewhere mine steps before after
+    → Named mine account
+    → In before.held account
+    → In after.held account
+others-change-nothing mine zero before after account same named at = subst (λ a. In a.held account) same at
+others-change-nothing mine (suc more) before after account (name, next, other, asked, rest) named at =
+  others-change-nothing mine more next after account rest named
+    ((only-there name before next asked).0 account (λ is. other (sym is ∙ named)) at)
+
+-- Everything about this login comes from questions later than `number`.
+abbrev pub Since : ℕ → Account → Type 0
+Since number account =
+  (number < account.known.memory.start) × (number < account.polls.latest) × (number < account.logins.latest)
+    × (number < account.token)
+
+-- What was asked before a login changes nothing about it.
+pub earlier-questions-change-nothing
+  : (number : ℕ) (when : When) (ticket : Ticket) (news : News) (before after : Account)
+    → Since number before
+    → ticket.number ≤ number
+    → Hears when ticket news before after
+    → (after.known ≡ before.known) × (after.polls ≡ before.polls) × (after.logins ≡ before.logins)
+      × (after.token ≡ before.token)
+earlier-questions-change-nothing number when ticket (Answered look answer) before after (known, _, _, _) from (learnt, polls, logins, token, _) =
+  (learnt.1 grind, polls, logins, token)
+earlier-questions-change-nothing number when ticket (LoggedIn answer) before after (known, _, _, _) from ((read, learnt, cases), polls, logins, token, _) =
+  let same : read ≡ before.known = learnt.1 grind in
+  ( elim cases [
+      | inl (refused, is) ↦ is ∙ same
+      | inr (verified, told) ↦
+        told.2 (subst (λ k. ticket.number < k.memory.start) (sym same) grind) ∙ same
+    ]
+  , polls
+  , logins
+  , token )
+earlier-questions-change-nothing number when ticket (TurnedAway until) before after (known, _, _, _) from (told, polls, logins, token, _) =
+  (told.2 grind, polls, logins, token)
+earlier-questions-change-nothing number when ticket (Issued same) before after (_, _, _, token) from (taken, known, polls, logins, _, _, _, _) =
+  (known, polls, logins, grind)
+earlier-questions-change-nothing number when ticket (Tried Poll worked) before after (_, polls, _, _) from (told, known, logins, token, _) =
+  (known, told.0 grind, logins, token)
+earlier-questions-change-nothing number when ticket (Tried Login worked) before after (_, _, logins, _) from (told, known, polls, token, _) =
+  (known, polls, told.0 grind, token)
+
+-- Whatever is heard about an account, a token that was refused before is refused after.
+pub tokens-only-get-newer
+  : (when : When) (ticket : Ticket) (news : News) (before after : Account)
+    → Hears when ticket news before after
+    → before.token ≤ after.token
+tokens-only-get-newer when ticket (Answered look answer) before after hears = grind
+tokens-only-get-newer when ticket (LoggedIn answer) before after hears = grind
+tokens-only-get-newer when ticket (TurnedAway until) before after hears = grind
+tokens-only-get-newer when ticket (Issued same) before after hears = grind
+tokens-only-get-newer when ticket (Tried Poll worked) before after hears = grind
+tokens-only-get-newer when ticket (Tried Login worked) before after hears = grind
+
+-- `after` is what `before` becomes by any requests.
+abbrev pub Goes-on : ℕ → Accounts → Accounts → Type 0
+Goes-on zero before after = before ≡ after
+Goes-on (suc more) before after =
+  (next : Accounts)
+    × (((now : ℕ) × (given : Option Ticket) × Numbers now before next given) ⊎ ((name : List ℕ) × Asked name before next))
+    × Goes-on more next after
+
+numbers-grow : (name : List ℕ) (before after : Accounts) → Asked name before after → before.counter.last ≤ after.counter.last
+numbers-grow name before after (inl (when, answer, true, opens)) = grind
+numbers-grow name before after (inl (when, answer, false, opens)) = grind
+numbers-grow name before after (inr (inl (done, closes))) = grind
+numbers-grow name before after (inr (inr (when, number, asked, news, true, tells))) = grind
+numbers-grow name before after (inr (inr (when, number, asked, news, false, tells))) = grind
+
+numbers-stay : (steps : ℕ) (before after : Accounts) → Goes-on steps before after → before.counter.last ≤ after.counter.last
+numbers-stay zero before after same = grind
+numbers-stay (suc more) before after (next, inl (now, Some ticket, numbers), rest) = grind (numbers-stay more next after rest)
+numbers-stay (suc more) before after (next, inl (now, None, numbers), rest) = grind (numbers-stay more next after rest)
+numbers-stay (suc more) before after (next, inr (name, asked), rest) =
+  grind (numbers-grow name before next asked, numbers-stay more next after rest)
+
+-- Whatever comes after a question, its answer is taken in as long as the account is open.
+pub answers-are-taken
+  : (name : List ℕ) (now : ℕ) (when : When) (ticket : Ticket) (news : News) (steps : ℕ) (first asked before after : Accounts)
+    (account : Account)
+    → Numbers now first asked (Some ticket)
+    → Goes-on steps asked before
+    → In before.held account
+    → Named name account
+    → Tells name when ticket.number ticket.asked news before after false
+    → ⊥
+answers-are-taken name now when ticket news steps first asked before after account (_, given, _) later at named (_, _, _, why) =
+  let grown = numbers-stay steps asked before later in
+  elim why [
+    | inl above ↦ absurd grind
+    | inr (inl early) ↦ absurd grind
+    | inr (inr unknown) ↦ unknown account at named
+  ]
+
+-- Once a newer different token is taken for an account, any older token generation is no longer held for delivery.
+pub replaced-token-is-not-held
+  : (name : List ℕ) (when when' : When) (old new new-asked : ℕ) (before after : Accounts)
+    → Alone after.held
+    → old < new
+    → ((acc : Account) → In before.held acc → Named name acc → acc.token < new)
+    → Offers name when new new-asked false before after true
+    → HoldsTokenGen name when' old after true
+    → ⊥
+replaced-token-is-not-held name when when' old new new-asked before after alone newer strictly ((_, _, (ticket, num, _, _, before-acc, after-acc, at-before, named-before, at-after, named-after, hears)), _) (acc, at, named, _, gen-eq, _) =
+  let same : acc ≡ after-acc = alone acc after-acc at at-after (named ∙ sym named-after) in
+  let lt : before-acc.token < ticket.number = grind (strictly before-acc at-before named-before, num) in
+  let eq-since : after-acc.token_since ≡ ticket.number = hears.4 lt refl in
+  absurd grind
+
+-- A newer question that reads the same token keeps the active token generation deliverable.
+pub same-token-stays-held
+  : (name : List ℕ) (when when' : When) (gen new new-asked : ℕ) (before after : Accounts)
+    → Alone before.held
+    → Alone after.held
+    → HoldsTokenGen name when' gen before true
+    → ((acc : Account) → In before.held acc → Named name acc → acc.token < new)
+    → ((acc : Account) → In before.held acc → Named name acc → acc.token_since ≤ acc.token)
+    → Offers name when new new-asked true before after true
+    → HoldsTokenGen name when' gen after true
+same-token-stays-held name when when' gen new new-asked before after alone-before alone-after (acc-old, at-old, named-old, start-lt, gen-eq, not-login) strictly ordered ((_, _, (ticket, num, _, _, before-acc, after-acc, at-before, named-before, at-after, named-after, hears)), _) =
+  let same-before : acc-old ≡ before-acc = alone-before acc-old before-acc at-old at-before (named-old ∙ sym named-before) in
+  let lt : before-acc.token < ticket.number = grind (strictly before-acc at-before named-before, num) in
+  let le-tok : before-acc.token_since ≤ before-acc.token = ordered before-acc at-before named-before in
+  let start-lt-tok : before-acc.known.memory.start < before-acc.token = grind (same-before, start-lt, le-tok) in
+  let eq-since : after-acc.token_since ≡ before-acc.token_since = hears.5 lt refl start-lt-tok in
+  let same-known : acc-old.known ≡ after-acc.known = grind (same-before, hears.1) in
+  ( after-acc
+  , at-after
+  , named-after
+  , grind (same-before, hears.1, eq-since, start-lt)
+  , grind (same-before, eq-since, gen-eq)
+  , λ top j. not-login top (subst (λ (k : Known). Judged when' k.notes NeedsLogin top) (sym same-known) j) )
+
+-- Once an account is reopened, any token generation from an earlier login is no longer held for delivery.
+pub reopened-account-drops-old-token
+  : (name : List ℕ) (when when' : When) (old : ℕ) (answer : Answer) (before after : Accounts)
+    → Alone after.held
+    → old ≤ before.counter.last
+    → Opens name when answer before after true
+    → HoldsTokenGen name when' old after true
+    → ⊥
+reopened-account-drops-old-token name when when' old answer before after alone prior (_, (ticket, given, _, opened-acc, at-opened, (named-opened, _, _, _, tok-opened, since-opened))) (acc, at, named, _, gen-eq, _) =
+  let same : acc ≡ opened-acc = alone acc opened-acc at at-opened (named ∙ sym named-opened) in
+  absurd grind
+
+-- Once an account is closed, no token generation is held for it.
+pub closed-account-drops-token
+  : (name : List ℕ) (when : When) (gen : ℕ) (before after : Accounts) (closed : Bool)
+    → Closes name before after closed
+    → HoldsTokenGen name when gen after true
+    → ⊥
+closed-account-drops-token name when gen before after closed (_, _, unknown, _) (acc, at, named, _, _, _) =
+  unknown acc at named
+
+-- While an account needs login, no token generation is held for delivery.
+pub needs-login-refuses-token
+  : (name : List ℕ) (when : When) (gen : ℕ) (accounts : Accounts) (account : Account) (top : Option (RefValue Fact))
+    → Alone accounts.held
+    → In accounts.held account
+    → Named name account
+    → Judged when account.known.notes NeedsLogin top
+    → HoldsTokenGen name when gen accounts true
+    → ⊥
+needs-login-refuses-token name when gen accounts account top alone at-acc named-acc judged (acc, at, named, _, _, not-login) =
+  let same : account ≡ acc = alone account acc at-acc at (named-acc ∙ sym named) in
+  not-login top (subst (λ a. Judged when a.known.notes NeedsLogin top) same judged)

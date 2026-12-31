@@ -1,0 +1,145 @@
+//! What is known about one account. An answer shows only the moment when its question was asked.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Rattle.lists.specs use In };
+
+/// What a fact is about. `Answer` says how the account last answered, `FiveHour` and `SevenDay` how much of a window is
+/// used, and `Upstream` that the provider turned a request away.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Topic {
+    Login,
+    Disabled,
+    Answer,
+    FiveHour,
+    SevenDay,
+    Limit,
+    Upstream,
+}
+
+/// A moment, and how the caller wrote it.
+#[derive(Clone, Drop)]
+pub struct Time {
+    pub at: u64,
+    pub text: String,
+}
+
+/// Something that was true at `seen` and stops being true at `until`. `scope` names the quota it is about, `read` is when
+/// the provider was read, `well` says whether the account answered well, and `value` and `detail` are the caller's words.
+#[derive(Drop)]
+pub struct Fact {
+    pub topic: Topic,
+    pub scope: String,
+    pub seen: u64,
+    pub until: u64,
+    pub read: Option<Time>,
+    pub well: bool,
+    pub value: String,
+    pub detail: String,
+}
+
+/// What a successful check looks at. `Quota` looks at the limit of one scope, `SignIn` at whether the provider lets
+/// the account in, and `Account` at everything.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Reach {
+    Windows,
+    Quota,
+    SignIn,
+    Account,
+}
+
+/// A successful check that began at `began`. It says nothing about later moments.
+#[derive(Drop)]
+pub struct Check {
+    pub reach: Reach,
+    pub scope: String,
+    pub began: u64,
+}
+
+#[derive(Drop)]
+pub enum Note {
+    Found(Fact),
+    Checked(Check),
+}
+
+fn covers(check: &Check, fact: &Fact) -> bool
+    ensures { result ≡ true ↔ specs.Covers check.now fact.now }
+{
+    match (check.reach, fact.topic) {
+        (Reach::Account, _) => true,
+        (Reach::Windows, Topic::FiveHour | Topic::SevenDay) => true,
+        (Reach::Quota, Topic::Limit) => fact.scope == check.scope,
+        (Reach::SignIn, Topic::Login | Topic::Disabled | Topic::Upstream) => true,
+        _ => false,
+    }
+}
+
+fn overrules(new: &Note, old: &Note) -> bool
+    ensures { result ≡ true ↔ specs.Overrules new.now old.now }
+{
+    match (new, old) {
+        (Note::Found(new), Note::Found(old)) => {
+            new.topic == old.topic
+                && new.scope == old.scope
+                && old.seen <= new.seen
+                && old.until <= new.until
+        }
+        (Note::Checked(check), Note::Found(fact)) => fact.seen < check.began && covers(check, fact),
+        (Note::Checked(new), Note::Checked(old)) => {
+            new.reach == old.reach && new.scope == old.scope && old.began <= new.began
+        }
+        (Note::Found(_), Note::Checked(_)) => false,
+    }
+}
+
+fn is_overruled(held: &[Note], note: &Note) -> bool
+    ensures overruled { result ≡ true → (by : types.Note) × In held.now by × specs.Overrules by note.now }
+    ensures news { result ≡ false → (by : types.Note) → In held.now by → specs.Overrules by note.now → ⊥ }
+{
+    for i in 0..held.len() {
+        if overrules(&held[i], note) {
+            return true;
+        }
+    }
+    false
+}
+
+fn without_overruled(mut held: Vec<Note>, note: &Note) -> Vec<Note>
+    ensures {
+        ((old : types.Note) → In result old → In held old × (specs.Overrules note.now old → ⊥))
+            × ((old : types.Note) → In held old → In result old ⊎ specs.Overrules note.now old)
+    }
+{
+    held.retain(|old: &Note| -> bool
+        ensures { result ≡ false ↔ specs.Overrules note.now old.now }
+    {
+        !overrules(note, old)
+    });
+    held
+}
+
+fn lasts(note: &Note, now: u64) -> bool
+    ensures { result ≡ true ↔ specs.Lasts now note.now }
+{
+    match note {
+        Note::Found(fact) => now < fact.until,
+        Note::Checked(_) => true,
+    }
+}
+
+/// Returns the notes that hold at `now` after everything in `told`, in whatever order it was told.
+pub fn current(told: Vec<Note>, now: u64) -> Vec<Note>
+    ensures { specs.Current now told result }
+{
+    let mut held = Vec::new();
+    for note in told {
+        if lasts(&note, now) {
+            if !is_overruled(&held, &note) {
+                held = without_overruled(held, &note);
+                held.push(note);
+            }
+        }
+    }
+    held
+}

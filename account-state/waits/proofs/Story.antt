@@ -1,0 +1,62 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, false, inl, inr, min, refl, true, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.tickets.types use Ticket
+from Rattle.waits.specs use Told, wait
+from Rattle.waits.types use Tries
+from std.Path use subst, sym
+
+-- `after` is what `before` becomes by taking in any answers that `Such` allows, one after another.
+abbrev pub Follows : (Ticket → Bool → Type 0) → ℕ → Tries → Tries → Type 0
+Follows Such zero before after = before ≡ after
+Follows Such (suc more) before after =
+  (next : Tries) × (ticket : Ticket) × (worked : Bool) × (now : ℕ) × Such ticket worked × Told before ticket worked now next × Follows Such more next after
+
+abbrev pub Older : ℕ → Ticket → Bool → Type 0
+Older number ticket worked = ticket.number < number
+
+abbrev pub OlderIfWorked : ℕ → Ticket → Bool → Type 0
+OlderIfWorked number ticket worked = worked ≡ true → ticket.number < number
+
+-- However many late answers come, the time to ask again stays the same.
+pub late-answers-change-nothing
+  : (steps : ℕ) (before after : Tries) → Follows (Older before.latest) steps before after → after ≡ before
+late-answers-change-nothing zero before after same = sym same
+late-answers-change-nothing (suc more) before after (next, ticket, worked, now, older, told, rest) =
+  let same : next ≡ before = told.0 older in
+  late-answers-change-nothing more before after (subst (λ t. Follows (Older before.latest) more t after) same rest)
+
+keeps
+  : (number : ℕ) (before next : Tries) (ticket : Ticket) (worked : Bool) (now : ℕ)
+    → number ≤ before.latest
+    → 0 < before.fails
+    → OlderIfWorked number ticket worked
+    → Told before ticket worked now next
+    → (number ≤ next.latest) × (0 < next.fails)
+keeps number before next ticket true now from failed allowed (stale, fresh, success, failure) =
+  let same : next ≡ before = stale grind in
+  (subst (λ t. number ≤ t.latest) (sym same) from, subst (λ t. 0 < t.fails) (sym same) failed)
+keeps number before next ticket false now from failed allowed (stale, fresh, success, failure) =
+  let cases : (ticket.number < before.latest) ⊎ (before.latest ≤ ticket.number) = omega in
+  elim cases [
+    | inl old ↦
+      let same : next ≡ before = stale old in
+      (subst (λ t. number ≤ t.latest) (sym same) from, subst (λ t. 0 < t.fails) (sym same) failed)
+    | inr new ↦ (grind ((fresh new).0, new, from), grind (failure new refl, failed))
+  ]
+
+-- Only a success of a question that is as late as the failure ends the wait after the failure.
+pub a-failure-stays
+  : (number steps : ℕ) (before after : Tries)
+    → number ≤ before.latest
+    → 0 < before.fails
+    → Follows (OlderIfWorked number) steps before after
+    → 0 < after.fails
+a-failure-stays number zero before after from failed same = subst (λ t. 0 < t.fails) same failed
+a-failure-stays number (suc more) before after from failed (next, ticket, worked, now, allowed, told, rest) =
+  let (later, still) : (number ≤ next.latest) × (0 < next.fails) = keeps number before next ticket worked now from failed allowed told in
+  a-failure-stays number more next after later still rest
+
+-- After a failure, the wait is neither shorter than the first one nor longer than the longest one.
+pub bounds : (fails idle first most : ℕ) → (min first most ≤ wait (suc fails) idle first most) × (wait (suc fails) idle first most ≤ most)
+bounds zero idle first most = grind
+bounds (suc fails) idle first most = grind (bounds fails idle first most)

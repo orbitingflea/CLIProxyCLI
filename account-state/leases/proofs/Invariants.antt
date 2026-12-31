@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Some, length, ℕ, ◌<◌, ◌≡◌, ◌≢◌, ◌-◌, ◌≤◌
+from Rattle.leases.crate.given use has_exact_wake-given, has_wake_for_index-given, start-given
+from Rattle.leases.types use Session, Wake
+from native.List use get_elem?
+
+abbrev pub start {𝓁} : start-given {𝓁, _}
+start = record {
+  loop-i = λ now. (j : ℕ) (session : Session) → j < now.i → get_elem? now.sessions j ≡ Some session
+    → session.epoch ≤ now.last;
+  loop-i-measure = λ now. length now.sessions - now.i;
+}
+
+abbrev pub has_wake_for_index {𝓁} : has_wake_for_index-given {𝓁, _}
+has_wake_for_index = record {
+  loop-i = λ now. (j : ℕ) (w : Wake) → j < now.i → get_elem? now.args.wakes.now j ≡ Some w
+    → w.index ≢ now.args.index;
+}
+
+abbrev pub has_exact_wake {𝓁} : has_exact_wake-given {𝓁, _}
+has_exact_wake = record {
+  loop-i = λ now. (j : ℕ) (w : Wake) → j < now.i → get_elem? now.args.wakes.now j ≡ Some w
+    → w ≢ record { index = now.args.index; epoch = now.args.epoch; ver = now.args.ver; };
+}

@@ -1,0 +1,176 @@
+//! Keeps the record of reset requests in a file, and says whether a new one may be sent.
+#![dialect(Rust)]
+
+mod record;
+mod store;
+
+use claims::{Begun, Claim, News, Target};
+use std::process::ExitCode;
+
+const USAGE: &str = "usage: cliproxycli-reset-claims begin FILE OWNER REQUEST [--same OWNER]... [--block OWNER]... [--block-prefix PREFIX]
+       cliproxycli-reset-claims tell FILE REQUEST NEWS
+begin prints sent, blocked<TAB>request<TAB>owner<TAB>state, or redeemable<TAB>request<TAB>owner<TAB>state.
+NEWS is used, failed or heard. tell prints used when the request is known to have used a reset, or else open.";
+
+fn news(text: &str) -> Result<News, String> {
+    match text {
+        "used" => Ok(News::Used),
+        "failed" => Ok(News::Failed),
+        "heard" => Ok(News::Heard),
+        _ => Err(USAGE.to_string()),
+    }
+}
+
+fn parse_target(owner: &str, rest: &[&str]) -> Result<Target, String> {
+    let mut same_owners: Vec<String> = Vec::new();
+    let mut block_owners: Vec<String> = Vec::new();
+    let mut block_prefix: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        if i + 1 >= rest.len() {
+            return Err(USAGE.to_string());
+        }
+        let flag = rest[i];
+        let value = rest[i + 1];
+        match flag {
+            "--same" => same_owners.push(value.to_string()),
+            "--block" => block_owners.push(value.to_string()),
+            "--block-prefix" => {
+                if block_prefix.is_some() {
+                    return Err(USAGE.to_string());
+                }
+                block_prefix = Some(value.to_string());
+            }
+            _ => return Err(USAGE.to_string()),
+        }
+        i += 2;
+    }
+    Ok(Target {
+        owner: owner.to_string(),
+        same_owners,
+        block_owners,
+        block_prefix,
+    })
+}
+
+fn begin_claims(claims: &mut Vec<Claim>, target: Target, request: &str) -> (bool, String) {
+    match claims::begin(claims, target, request.to_string()) {
+        Begun::Sent => (true, "sent".to_string()),
+        Begun::Blocked(claim) => (false, format!("blocked\t{}", record::write(&claim))),
+        Begun::Redeemable(claim) => (false, format!("redeemable\t{}", record::write(&claim))),
+    }
+}
+
+fn begin(file: &str, owner: &str, request: &str, rest: &[&str]) -> Result<(), String> {
+    let target = parse_target(owner, rest)?;
+    let _lock = store::lock(file)?;
+    let mut claims = store::load(file)?;
+    let (changed, line) = begin_claims(&mut claims, target, request);
+    if changed {
+        store::save(file, &claims)?;
+    }
+    println!("{line}");
+    Ok(())
+}
+
+fn tell(file: &str, request: &str, told: &str) -> Result<(), String> {
+    let told = news(told)?;
+    let _lock = store::lock(file)?;
+    let mut claims = store::load(file)?;
+    let used = match claims::tell(&mut claims, &request.to_string(), told) {
+        Some(used) => used,
+        None => return Err(format!("no claim has request {request}")),
+    };
+    store::save(file, &claims)?;
+    println!("{}", record::known(used));
+    Ok(())
+}
+
+fn run(words: &[&str]) -> Result<(), String> {
+    if words.len() >= 4 && words[0] == "begin" {
+        return begin(words[1], words[2], words[3], &words[4..]);
+    }
+    match words {
+        ["tell", file, request, told] => tell(file, request, told),
+        _ => Err(USAGE.to_string()),
+    }
+}
+
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = words.iter().map(|word| word.as_str()).collect();
+    match run(&words) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(fault) => {
+            eprintln!("{fault}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(request: &str, owner: &str, used: bool) -> Claim {
+        Claim { owner: owner.to_string(), request: request.to_string(), used }
+    }
+
+    #[test]
+    fn member_is_blocked_not_redeemable_by_workspace_only_used_claim() {
+        let mut claims = vec![claim("r1", "codex:W", true)];
+        let target = parse_target(
+            "codex:W/M2",
+            &["--same", "codex:W/M2", "--same", "codex:M2", "--block", "codex:W"],
+        )
+        .unwrap();
+        let (changed, line) = begin_claims(&mut claims, target, "r2");
+        assert!(!changed);
+        assert!(line == "blocked\tr1\tcodex:W\tused");
+    }
+
+    #[test]
+    fn workspace_only_click_is_blocked_not_redeemable_by_workspace_used_claim() {
+        let mut claims = vec![claim("r1", "codex:W", true)];
+        let target = parse_target("codex:W", &["--block-prefix", "codex:W/"]).unwrap();
+        let (changed, line) = begin_claims(&mut claims, target, "r2");
+        assert!(!changed);
+        assert!(line == "blocked\tr1\tcodex:W\tused");
+    }
+
+    #[test]
+    fn open_blocking_claim_beats_same_login_used_claim() {
+        let mut claims = vec![
+            claim("r-used", "codex:W/M1", true),
+            claim("r-open", "codex:W", false),
+        ];
+        let target = parse_target(
+            "codex:W/M1",
+            &["--same", "codex:W/M1", "--same", "codex:M1", "--block", "codex:W"],
+        )
+        .unwrap();
+        let (changed, line) = begin_claims(&mut claims, target, "r2");
+        assert!(!changed);
+        assert!(line == "blocked\tr-open\tcodex:W\topen");
+    }
+
+    #[test]
+    fn legacy_member_used_claim_is_redeemable_for_same_member() {
+        let mut claims = vec![claim("r-old", "codex:M1", true)];
+        let target = parse_target(
+            "codex:W/M1",
+            &["--same", "codex:W/M1", "--same", "codex:M1", "--block", "codex:W"],
+        )
+        .unwrap();
+        let (changed, line) = begin_claims(&mut claims, target, "r2");
+        assert!(!changed);
+        assert!(line == "redeemable\tr-old\tcodex:M1\tused");
+    }
+
+    #[test]
+    fn invalid_begin_flags_are_rejected() {
+        assert!(parse_target("a", &["--same"]).is_err());
+        assert!(parse_target("a", &["--unknown", "b"]).is_err());
+        assert!(parse_target("a", &["--block-prefix", "p1", "--block-prefix", "p2"]).is_err());
+    }
+}

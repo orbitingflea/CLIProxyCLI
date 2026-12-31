@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Some, drop, length, ℕ, ◌++◌, ◌+◌, ◌≡◌, ◌≢◌
+from Rattle.reload.crate.given use abort-given, add_proxy-given, commit-given
+from Rattle.reload.specs use
+    abort-actions, abort-slots, commit-actions, commit-slots
+from Rattle.reload.types use Detached, ProxySlot
+from native.List use get_elem?
+
+abbrev pub add_proxy {𝓁} : add_proxy-given {𝓁, _}
+add_proxy = record {
+  loop-slot = λ now.
+    (now.i + length now.slot-iterator ≡ length now.args.store.old.proxies)
+    × (now.slot-iterator ≡ drop now.i now.args.store.old.proxies);
+}
+
+abbrev pub commit {𝓁} : commit-given {𝓁, _}
+commit = record {
+  loop-slot = λ now.
+    (now.next_proxies ++ commit-slots now.slot-iterator now.new_ver
+      ≡ commit-slots now.args.store.old.proxies now.new_ver)
+    × (now.actions ++ commit-actions now.slot-iterator now.t.changed
+      ≡ commit-actions now.args.store.old.proxies now.t.changed)
+    × ((idx : ℕ) (slot : ProxySlot) → get_elem? now.next_proxies idx ≡ Some slot → slot.state ≢ Detached → slot.prepared_tx ≡ now.args.tx_id);
+}
+
+abbrev pub abort {𝓁} : abort-given {𝓁, _}
+abort = record {
+  loop-slot = λ now.
+    (now.next_proxies ++ abort-slots now.slot-iterator
+      ≡ abort-slots now.args.store.old.proxies)
+    × (now.rollbacks ++ abort-actions now.slot-iterator
+      ≡ abort-actions now.args.store.old.proxies);
+}

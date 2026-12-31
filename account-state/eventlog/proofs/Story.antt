@@ -1,0 +1,437 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_front
+from Rattle.eventlog.crate.proofs.Steps use
+    all-ready-nil, at-append-cases, at-kept, at-pushed, count-be-append, nil-of-len0,
+    ordered-concat-marked, ordered-concat-sub, ordered-nil, ordered-snoc, ordered-suffix
+from Rattle.eventlog.specs use
+    AllReady, CommittedFlush, FailedFlush, HasConfirmed, MarkedEntry, MarkedList, MarkedReady,
+    Pushed, SplitReady, StrictlyOrdered, TookReady, Trimmed, count_be, entry_ids_spec, is_be, ready_b
+from Rattle.eventlog.types use BestEffort, Confirmed, Entry, Kind, Queue
+from Rattle.lists.specs use In, in-cons, in-either, in-end, in-snoc, to-back, to-front
+from native.List use get_elem?
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Multi-step trace model covering all five queue transitions.
+-- Each transition carries its input and output in one tagged branch:
+--   1. Push(kind, out)
+--   2. MarkReady(ids)
+--   3. TakeReady(out)
+--   4. CommitFlush(out)
+--   5. FailFlush(out)
+abbrev pub Transition : Type 0
+Transition =
+  (Kind × Option ℕ)
+    ⊎ List ℕ
+    ⊎ Option (List ℕ × List ℕ)
+    ⊎ Option (List ℕ)
+    ⊎ Option (List ℕ)
+
+abbrev pub Step : Queue → Transition → Queue → Type 0
+Step old (inl (kind, out)) new = Pushed old kind out new
+Step old (inr (inl ids)) new = MarkedReady old ids new
+Step old (inr (inr (inl out))) new = TookReady old out new
+Step old (inr (inr (inr (inl out)))) new = CommittedFlush old out new
+Step old (inr (inr (inr (inr out)))) new = FailedFlush old out new
+
+abbrev pub ValidQueue : Queue → Type 0
+ValidQueue q = StrictlyOrdered (q.in_flight ++ q.pending) q.next_id × AllReady q.in_flight × (1 ≤ q.next_id)
+
+abbrev pub Run : (Queue → Transition → Type 0) → ℕ → Queue → Queue → Type 0
+Run Allowed zero old new = old ≡ new
+Run Allowed (suc more) old new =
+  (tr : Transition) × (next : Queue)
+    × Allowed old tr × ValidQueue old × ValidQueue next
+    × Step old tr next × Run Allowed more next new
+
+-- Helper: in a strictly ordered list, entry IDs uniquely determine the entry.
+ordered-unique-id : (xs : List Entry) (bound : ℕ) (a b : Entry)
+    → StrictlyOrdered xs bound → In xs a → In xs b → a.id ≡ b.id → a ≡ b
+ordered-unique-id xs bound a b (_, inc) (i, ati) (j, atj) eq_id =
+  let cmp : (i < j) ⊎ (i ≡ j) ⊎ (j < i) = omega in
+  elim cmp [
+    | inl lt ↦ absurd (grind (inc i j a b lt ati atj, eq_id))
+    | inr (inl eq) ↦ grind (eq, ati, atj)
+    | inr (inr gt) ↦ absurd (grind (inc j i b a gt atj ati, eq_id))
+  ]
+
+-- Helper: unready entry must be Confirmed(lid, false).
+unready-is-confirmed : (e : Entry) → ready_b e ≡ false → (lid : ℕ) × (e.kind ≡ Confirmed lid false)
+unready-is-confirmed (record { id = _; kind = BestEffort; }) h = absurd (grind only h)
+unready-is-confirmed (record { id = _; kind = Confirmed lid true; }) h = absurd (grind only h)
+unready-is-confirmed (record { id = _; kind = Confirmed lid false; }) _ = (lid, refl)
+
+-- Helper: decidable membership for ℕ lists.
+dec-eq-nat : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+dec-eq-nat a b =
+  let cmp : (a < b) ⊎ (a ≡ b) ⊎ (b < a) = omega in
+  elim cmp [
+    | inl lt ↦ inr (λ eq. omega (lt, eq))
+    | inr (inl eq) ↦ inl eq
+    | inr (inr gt) ↦ inr (λ eq. omega (gt, eq))
+  ]
+
+dec-in-nat : (xs : List ℕ) (x : ℕ) → In xs x ⊎ (In xs x → ⊥)
+dec-in-nat [] x = inr (λ (_, at). absurd (grind only at))
+dec-in-nat (y ∷ ys) x = elim (dec-eq-nat y x) [
+  | inl eq ↦ inl (0, grind eq)
+  | inr neq ↦ elim (dec-in-nat ys x) [
+      | inl (i, at) ↦ inl (suc i, at)
+      | inr not_in ↦ inr (λ at. elim (in-cons y ys x at) [
+          | inl eq ↦ neq (sym eq)
+          | inr tail ↦ not_in tail
+        ])
+    ]
+]
+
+in-map-witness : {A B : Type 0} (f : A → B) (xs : List A) (b : B) → In (map f xs) b → (a : A) × In xs a × (f a ≡ b)
+in-map-witness f [] b (_, at) = absurd (grind only at)
+in-map-witness f (x ∷ xs) b (zero, at) = (x, (0, refl), grind only at)
+in-map-witness f (x ∷ xs) b (suc i, at) =
+  let (a, (k, atk), eq) = in-map-witness f xs b (i, at) in
+  (a, (suc k, atk), eq)
+
+-- Helper: MarkedList preserves HasConfirmed.
+marked-entry-confirmed : (ids : List ℕ) (id lid : ℕ) (r : Bool) (e' : Entry)
+    → MarkedEntry ids (record { id = id; kind = Confirmed lid r; }) e'
+    → (r' : Bool) × (e' ≡ record { id = id; kind = Confirmed lid r'; })
+marked-entry-confirmed ids id lid true e' me =
+  (true, grind (me.0, me.2 lid refl))
+marked-entry-confirmed ids id lid false e' me = elim (dec-in-nat ids lid) [
+  | inl in_ids ↦ (true, grind (me.0, me.3 lid refl in_ids))
+  | inr not_in ↦ (false, grind (me.0, me.4 lid refl not_in))
+]
+
+marked-preserves-confirmed : (ids : List ℕ) (old new : List Entry) (id lid : ℕ)
+    → MarkedList ids old new → HasConfirmed old id lid → HasConfirmed new id lid
+marked-preserves-confirmed ids old new id lid (_, map_at) (r, (i, at)) =
+  let (e', at', me) = map_at i (record { id = id; kind = Confirmed lid r; }) at in
+  let (r', eq_e) = marked-entry-confirmed ids id lid r e' me in
+  (r', (i, subst (λ v. get_elem? new i ≡ Some v) eq_e at'))
+
+-- 1. Invariant 1: strictly-ordered (and monotone next_id) across arbitrary runs.
+
+pub new-is-valid : (m : ℕ) → ValidQueue (record { next_id = 1; max_pending = m; pending = []; in_flight = []; })
+new-is-valid m = (ordered-nil 1, all-ready-nil, omega)
+
+pub step-next-id-monotone : (old new : Queue) (tr : Transition)
+    → Step old tr new → old.next_id ≤ new.next_id
+step-next-id-monotone old new (inl (kind, out)) (inl (_, _, same)) = grind same
+step-next-id-monotone old new (inl (kind, out)) (inr (_, _, eq, _, _, _)) = grind eq
+step-next-id-monotone old new (inr (inl ids)) (eq, _, _, _) = grind eq
+step-next-id-monotone old new (inr (inr (inl out))) (inl (_, _, same)) = grind same
+step-next-id-monotone old new (inr (inr (inl out))) (inr (_, eq, _, _)) = grind eq
+step-next-id-monotone old new (inr (inr (inr (inl out)))) (inl (_, _, same)) = grind same
+step-next-id-monotone old new (inr (inr (inr (inl out)))) (inr (_, _, eq, _, _, _)) = grind eq
+step-next-id-monotone old new (inr (inr (inr (inr out)))) (inl (_, _, same)) = grind same
+step-next-id-monotone old new (inr (inr (inr (inr out)))) (inr (_, eq, _, _, _)) = grind eq
+
+pub step-preserves-valid : (old new : Queue) (tr : Transition)
+    → ValidQueue old → Step old tr new → ValidQueue new
+step-preserves-valid old new (inl (kind, out)) valid (inl (_, _, same)) =
+  subst ValidQueue (sym same) valid
+step-preserves-valid old new (inl (kind, out)) (ord, ar, pos) (inr (lt_max, _, eq_nid, _, eq_inf, eq_pend)) =
+  let entry : Entry = record { id = old.next_id; kind = kind; } in
+  let cat : new.in_flight ++ new.pending ≡ (old.in_flight ++ old.pending) ++ [ entry ] =
+    grind (eq_inf, eq_pend, append_assoc old.in_flight old.pending [ entry ]) in
+  ( subst (λ l. StrictlyOrdered l new.next_id) (sym cat)
+      (subst (λ b. StrictlyOrdered ((old.in_flight ++ old.pending) ++ [ entry ]) b) (sym eq_nid)
+        (ordered-snoc (old.in_flight ++ old.pending) entry old.next_id (old.next_id + 1) ord omega omega))
+  , subst AllReady (sym eq_inf) ar
+  , grind (pos, eq_nid)
+  )
+step-preserves-valid old new (inr (inl ids)) (ord, ar, pos) (eq_nid, _, eq_inf, ml) =
+  ( subst (λ b. StrictlyOrdered (new.in_flight ++ new.pending) b) (sym eq_nid)
+      (subst (λ l. StrictlyOrdered (l ++ new.pending) old.next_id) (sym eq_inf)
+        (ordered-concat-marked ids old.in_flight old.pending new.pending old.next_id ord ml))
+  , subst AllReady (sym eq_inf) ar
+  , grind (pos, eq_nid)
+  )
+step-preserves-valid old new (inr (inr (inl out))) valid (inl (_, _, same)) =
+  subst ValidQueue (sym same) valid
+step-preserves-valid old new (inr (inr (inl out))) (ord, ar, pos)
+    (inr (inf_nil, eq_nid, _, (rest, ev, (eq_br, ar_b, _), tr, _))) =
+  let ord_p : StrictlyOrdered old.pending old.next_id =
+    subst (λ l. StrictlyOrdered (l ++ old.pending) old.next_id) inf_nil ord in
+  let ord_br : StrictlyOrdered (new.in_flight ++ rest) old.next_id =
+    subst (λ l. StrictlyOrdered l old.next_id) (sym eq_br) ord_p in
+  let ord_r : StrictlyOrdered rest old.next_id = ordered-suffix new.in_flight rest old.next_id ord_br in
+  ( subst (λ b. StrictlyOrdered (new.in_flight ++ new.pending) b) (sym eq_nid)
+      (ordered-concat-sub new.in_flight rest new.pending old.next_id ord_br (tr.1 old.next_id ord_r) tr.2)
+  , ar_b
+  , grind (pos, eq_nid)
+  )
+step-preserves-valid old new (inr (inr (inr (inl out)))) valid (inl (_, _, same)) =
+  subst ValidQueue (sym same) valid
+step-preserves-valid old new (inr (inr (inr (inl out)))) (ord, _, pos)
+    (inr (_, _, eq_nid, _, inf_nil, eq_pend)) =
+  let ord_p : StrictlyOrdered old.pending old.next_id = ordered-suffix old.in_flight old.pending old.next_id ord in
+  ( subst (λ b. StrictlyOrdered (new.in_flight ++ new.pending) b) (sym eq_nid)
+      (subst (λ l. StrictlyOrdered (l ++ new.pending) old.next_id) (sym inf_nil)
+        (subst (λ p. StrictlyOrdered p old.next_id) (sym eq_pend) ord_p))
+  , subst AllReady (sym inf_nil) all-ready-nil
+  , grind (pos, eq_nid)
+  )
+step-preserves-valid old new (inr (inr (inr (inr out)))) valid (inl (_, _, same)) =
+  subst ValidQueue (sym same) valid
+step-preserves-valid old new (inr (inr (inr (inr out)))) (ord, _, pos)
+    (inr (_, eq_nid, _, inf_nil, (ev, tr, _))) =
+  ( subst (λ b. StrictlyOrdered (new.in_flight ++ new.pending) b) (sym eq_nid)
+      (subst (λ l. StrictlyOrdered (l ++ new.pending) old.next_id) (sym inf_nil) (tr.1 old.next_id ord))
+  , subst AllReady (sym inf_nil) all-ready-nil
+  , grind (pos, eq_nid)
+  )
+
+pub run-preserves-ordered
+  : (Allowed : Queue → Transition → Type 0) (steps : ℕ) (old new : Queue)
+    → ValidQueue old → Run Allowed steps old new
+    → StrictlyOrdered (new.in_flight ++ new.pending) new.next_id × AllReady new.in_flight × (old.next_id ≤ new.next_id)
+run-preserves-ordered Allowed zero old new (ord, ar, _) same =
+  (subst (λ q. StrictlyOrdered (q.in_flight ++ q.pending) q.next_id) same ord,
+   subst (λ q. AllReady q.in_flight) same ar,
+   grind same)
+run-preserves-ordered Allowed (suc more) old new valid (tr, next, _, _, v_next, step, rest) =
+  let (ord_e, ar_e, le_e) = run-preserves-ordered Allowed more next new v_next rest in
+  (ord_e, ar_e, grind (step-next-id-monotone old next tr step, le_e))
+
+-- 2. Invariant 2: confirmed-never-evicted (persists until CommitFlush while in_flight, never in ev).
+
+abbrev pub NotCommitting : ℕ → ℕ → Queue → Transition → Type 0
+NotCommitting id lid old tr =
+  (ids : List ℕ) → tr ≡ inr (inr (inr (inl (Some ids)))) → HasConfirmed old.in_flight id lid → ⊥
+
+pub push-confirmed-present : (old new : Queue) (lid id : ℕ) (r : Bool)
+    → Pushed old (Confirmed lid r) (Some id) new → HasConfirmed (new.in_flight ++ new.pending) id lid
+push-confirmed-present old new lid id r (inl (_, none, _)) = absurd (grind none)
+push-confirmed-present old new lid id r (inr (_, some_id, _, _, eq_inf, eq_pend)) =
+  let entry : Entry = record { id = id; kind = Confirmed lid r; } in
+  let e_pend : In new.pending entry =
+    subst (λ l. In l entry) (sym eq_pend)
+      (subst (λ v. In (old.pending ++ [ record { id = v; kind = Confirmed lid r; } ]) entry) (grind some_id) (in-end old.pending entry)) in
+  (r, to-back new.in_flight new.pending entry e_pend)
+
+step-keeps-confirmed : (old new : Queue) (tr : Transition) (id lid : ℕ)
+    → NotCommitting id lid old tr
+    → Step old tr new
+    → HasConfirmed (old.in_flight ++ old.pending) id lid
+    → HasConfirmed (new.in_flight ++ new.pending) id lid
+step-keeps-confirmed old new (inl (kind, out)) id lid _ (inl (_, _, same)) hc =
+  subst (λ q. HasConfirmed (q.in_flight ++ q.pending) id lid) (sym same) hc
+step-keeps-confirmed old new (inl (kind, out)) id lid _ (inr (_, _, _, _, eq_inf, eq_pend)) (r, in_all) =
+  let e : Entry = record { id = id; kind = Confirmed lid r; } in
+  elim (in-either old.in_flight old.pending e in_all) [
+    | inl in_f ↦ (r, to-front new.in_flight new.pending e (subst (λ l. In l e) (sym eq_inf) in_f))
+    | inr in_p ↦ (r, to-back new.in_flight new.pending e (subst (λ l. In l e) (sym eq_pend) (to-front old.pending [ record { id = old.next_id; kind = kind; } ] e in_p)))
+  ]
+step-keeps-confirmed old new (inr (inl ids)) id lid _ (_, _, eq_inf, ml) (r, in_all) =
+  let e : Entry = record { id = id; kind = Confirmed lid r; } in
+  elim (in-either old.in_flight old.pending e in_all) [
+    | inl in_f ↦ (r, to-front new.in_flight new.pending e (subst (λ l. In l e) (sym eq_inf) in_f))
+    | inr in_p ↦
+      let (r', in_np) = marked-preserves-confirmed ids old.pending new.pending id lid ml (r, in_p) in
+      (r', to-back new.in_flight new.pending (record { id = id; kind = Confirmed lid r'; }) in_np)
+  ]
+step-keeps-confirmed old new (inr (inr (inl out))) id lid _ (inl (_, _, same)) hc =
+  subst (λ q. HasConfirmed (q.in_flight ++ q.pending) id lid) (sym same) hc
+step-keeps-confirmed old new (inr (inr (inl out))) id lid _
+    (inr (inf_nil, _, _, (rest, ev, (eq_br, _, _), tr, _))) (r, in_all) =
+  let e : Entry = record { id = id; kind = Confirmed lid r; } in
+  let in_p : In old.pending e = subst (λ l. In (l ++ old.pending) e) inf_nil in_all in
+  let in_br : In (new.in_flight ++ rest) e = subst (λ l. In l e) (sym eq_br) in_p in
+  elim (in-either new.in_flight rest e in_br) [
+    | inl in_b ↦ (r, to-front new.in_flight new.pending e in_b)
+    | inr in_r ↦ (r, to-back new.in_flight new.pending e (tr.3 e in_r refl))
+  ]
+step-keeps-confirmed old new (inr (inr (inr (inl out)))) id lid nc (inl (_, _, same)) hc =
+  subst (λ q. HasConfirmed (q.in_flight ++ q.pending) id lid) (sym same) hc
+step-keeps-confirmed old new (inr (inr (inr (inl out)))) id lid nc
+    (inr (_, eq_out, _, _, inf_nil, eq_pend)) (r, in_all) =
+  let e : Entry = record { id = id; kind = Confirmed lid r; } in
+  elim (in-either old.in_flight old.pending e in_all) [
+    | inl in_f ↦ absurd (nc (entry_ids_spec old.in_flight) (ap (λ o. inr (inr (inr (inl o)))) eq_out) (r, in_f))
+    | inr in_p ↦ (r, to-back new.in_flight new.pending e (subst (λ l. In l e) (sym eq_pend) in_p))
+  ]
+step-keeps-confirmed old new (inr (inr (inr (inr out)))) id lid _ (inl (_, _, same)) hc =
+  subst (λ q. HasConfirmed (q.in_flight ++ q.pending) id lid) (sym same) hc
+step-keeps-confirmed old new (inr (inr (inr (inr out)))) id lid _
+    (inr (_, _, _, inf_nil, (ev, tr, _))) (r, in_all) =
+  let e : Entry = record { id = id; kind = Confirmed lid r; } in
+  (r, to-back new.in_flight new.pending e (tr.3 e in_all refl))
+
+pub confirmed-persists-until-commit
+  : (steps : ℕ) (old new : Queue) (id lid : ℕ)
+    → Run (NotCommitting id lid) steps old new
+    → HasConfirmed (old.in_flight ++ old.pending) id lid
+    → HasConfirmed (new.in_flight ++ new.pending) id lid
+confirmed-persists-until-commit zero old new id lid same hc =
+  subst (λ q. HasConfirmed (q.in_flight ++ q.pending) id lid) same hc
+confirmed-persists-until-commit (suc more) old new id lid (tr, next, nc, _, _, step, rest) hc =
+  confirmed-persists-until-commit more next new id lid rest (step-keeps-confirmed old next tr id lid nc step hc)
+
+pub take-ready-never-evicts-confirmed
+  : (old new : Queue) (batch ev : List ℕ) (id lid : ℕ)
+    → ValidQueue old → TookReady old (Some (batch, ev)) new
+    → HasConfirmed (old.in_flight ++ old.pending) id lid
+    → In ev id → ⊥
+take-ready-never-evicts-confirmed old new batch ev id lid _ (inl (_, none, _)) _ _ = absurd (grind none)
+take-ready-never-evicts-confirmed old new batch ev id lid (ord, _, _)
+    (inr (inf_nil, _, _, (rest, ev', (eq_br, _, _), tr, eq_some))) (r, in_all) in_ev =
+  let e_conf : Entry = record { id = id; kind = Confirmed lid r; } in
+  let e_be : Entry = record { id = id; kind = BestEffort; } in
+  let in_rest : In rest e_be = tr.5 id (subst (λ l. In l id) (grind eq_some) in_ev) in
+  let in_old_be : In (old.in_flight ++ old.pending) e_be =
+    subst (λ l. In (l ++ old.pending) e_be) (sym inf_nil)
+      (subst (λ l. In l e_be) eq_br (to-back new.in_flight rest e_be in_rest)) in
+  let eq_e : e_conf ≡ e_be = ordered-unique-id (old.in_flight ++ old.pending) old.next_id e_conf e_be ord in_all in_old_be refl in
+  absurd (grind eq_e)
+
+pub fail-flush-never-evicts-confirmed
+  : (old new : Queue) (ev : List ℕ) (id lid : ℕ)
+    → ValidQueue old → FailedFlush old (Some ev) new
+    → HasConfirmed (old.in_flight ++ old.pending) id lid
+    → In ev id → ⊥
+fail-flush-never-evicts-confirmed old new ev id lid _ (inl (_, none, _)) _ _ = absurd (grind none)
+fail-flush-never-evicts-confirmed old new ev id lid (ord, _, _)
+    (inr (_, _, _, _, (ev', tr, eq_some))) (r, in_all) in_ev =
+  let e_conf : Entry = record { id = id; kind = Confirmed lid r; } in
+  let e_be : Entry = record { id = id; kind = BestEffort; } in
+  let in_old_be : In (old.in_flight ++ old.pending) e_be = tr.5 id (subst (λ l. In l id) (grind eq_some) in_ev) in
+  let eq_e : e_conf ≡ e_be = ordered-unique-id (old.in_flight ++ old.pending) old.next_id e_conf e_be ord in_all in_old_be refl in
+  absurd (grind eq_e)
+
+-- 3. Invariant 3: no-bypass-unready.
+
+trimmed-unready-head : (rest kept : List Entry) (m : ℕ) (ev : List ℕ) (head : Entry)
+    → ((h : Entry) → get_elem? rest 0 ≡ Some h → ready_b h ≡ false)
+    → Trimmed rest m kept ev
+    → get_elem? kept 0 ≡ Some head
+    → (lid : ℕ) × (head.kind ≡ Confirmed lid false)
+trimmed-unready-head [] kept m ev head _ tr at_np =
+  let in_r : In [] head = tr.2 head (0, at_np) in
+  absurd (grind only in_r)
+trimmed-unready-head (r0 ∷ rs) kept m ev head rest_head tr at_np =
+  let unready : ready_b r0 ≡ false = rest_head r0 refl in
+  let (lid, is_cf) = unready-is-confirmed r0 unready in
+  let kept_head : get_elem? kept 0 ≡ Some r0 = tr.7 r0 refl (grind is_cf) in
+  (lid, grind (at_np, kept_head, is_cf))
+
+pub take-ready-stops-at-unready
+  : (old new : Queue) (batch ev : List ℕ) (head : Entry)
+    → TookReady old (Some (batch, ev)) new
+    → get_elem? new.pending 0 ≡ Some head
+    → (lid : ℕ) × (head.kind ≡ Confirmed lid false)
+take-ready-stops-at-unready old new batch ev head (inl (_, none, _)) _ = absurd (grind none)
+take-ready-stops-at-unready old new batch ev head (inr (_, _, _, (rest, ev', (_, _, rest_head), tr, _))) at_np =
+  trimmed-unready-head rest new.pending old.max_pending ev' head rest_head tr at_np
+
+pub take-ready-no-bypass
+  : (old new : Queue) (batch ev : List ℕ) (i j : ℕ) (e1 e2 : Entry)
+    → ValidQueue old → TookReady old (Some (batch, ev)) new
+    → i < j → get_elem? old.pending i ≡ Some e1 → get_elem? old.pending j ≡ Some e2
+    → ready_b e1 ≡ false
+    → In batch e2.id → ⊥
+take-ready-no-bypass old new batch ev i j e1 e2 _ (inl (_, none, _)) _ _ _ _ _ = absurd (grind none)
+take-ready-no-bypass old new batch ev i j e1 e2 (ord, _, _)
+    (inr (inf_nil, _, _, (rest, ev', (eq_br, ar_b, _), _, eq_some))) hij at1 at2 unr in_b =
+  let ord_p : StrictlyOrdered old.pending old.next_id =
+    subst (λ l. StrictlyOrdered (l ++ old.pending) old.next_id) inf_nil ord in
+  let (e_b, (kb, at_kb), eq_id) =
+    in-map-witness (λ e. e.id) new.in_flight e2.id (subst (λ l. In l e2.id) (grind eq_some) in_b) in
+  let kb_lt : kb < length new.in_flight = at_bound new.in_flight kb at_kb in
+  let at_kb_p : get_elem? old.pending kb ≡ Some e_b =
+    subst (λ l. get_elem? l kb ≡ Some e_b) eq_br (at_front new.in_flight rest kb kb_lt ∙ at_kb) in
+  let kb_eq_j : kb ≡ j =
+    let cmp : (kb < j) ⊎ (kb ≡ j) ⊎ (j < kb) = omega in
+    elim cmp [
+      | inl lt ↦ absurd (grind (ord_p.1 kb j e_b e2 lt at_kb_p at2, eq_id))
+      | inr (inl eq) ↦ eq
+      | inr (inr gt) ↦ absurd (grind (ord_p.1 j kb e2 e_b gt at2 at_kb_p, eq_id))
+    ] in
+  let i_lt : i < length new.in_flight = omega (hij, kb_eq_j, kb_lt) in
+  let at1_br : get_elem? (new.in_flight ++ rest) i ≡ Some e1 =
+    subst (λ l. get_elem? l i ≡ Some e1) (sym eq_br) at1 in
+  let at1_b : get_elem? new.in_flight i ≡ Some e1 =
+    sym (at_front new.in_flight rest i i_lt) ∙ at1_br in
+  absurd (grind (ar_b e1 (i, at1_b), unr))
+
+-- 4. Invariant 4: best-effort-bounded.
+
+pub take-ready-bounds-best-effort
+  : (old new : Queue) (batch ev : List ℕ)
+    → TookReady old (Some (batch, ev)) new
+    → count_be new.pending ≤ new.max_pending
+take-ready-bounds-best-effort old new batch ev (inl (_, none, _)) = absurd (grind none)
+take-ready-bounds-best-effort old new batch ev (inr (_, _, eq_mp, (_, _, _, tr, _))) =
+  subst (λ m. count_be new.pending ≤ m) (sym eq_mp) tr.0
+
+pub fail-flush-bounds-best-effort
+  : (old new : Queue) (ev : List ℕ)
+    → FailedFlush old (Some ev) new
+    → count_be new.pending ≤ new.max_pending
+fail-flush-bounds-best-effort old new ev (inl (_, none, _)) = absurd (grind none)
+fail-flush-bounds-best-effort old new ev (inr (_, _, eq_mp, _, (_, tr, _))) =
+  subst (λ m. count_be new.pending ≤ m) (sym eq_mp) tr.0
+
+-- 5. Invariant 5: single-in-flight.
+
+pub take-ready-none-iff-in-flight
+  : (old new : Queue) (out : Option (List ℕ × List ℕ))
+    → TookReady old out new
+    → (out ≡ None → 0 < length old.in_flight) × (0 < length old.in_flight → out ≡ None)
+take-ready-none-iff-in-flight old new out (inl (pos, none, _)) = ((λ _. pos), (λ _. none))
+take-ready-none-iff-in-flight old new out (inr (inf_nil, _, _, (_, _, _, _, some_eq))) =
+  ((λ none. absurd (grind (none, some_eq))), (λ pos. absurd (grind (pos, inf_nil))))
+
+pub commit-flush-none-iff-empty
+  : (old new : Queue) (out : Option (List ℕ))
+    → CommittedFlush old out new
+    → (out ≡ None → old.in_flight ≡ []) × (old.in_flight ≡ [] → out ≡ None)
+commit-flush-none-iff-empty old new out (inl (inf_nil, none, _)) = ((λ _. inf_nil), (λ _. none))
+commit-flush-none-iff-empty old new out (inr (pos, some_eq, _, _, _, _)) =
+  ((λ none. absurd (grind (none, some_eq))), (λ inf_nil. absurd (grind (pos, inf_nil))))
+
+pub fail-flush-none-iff-empty
+  : (old new : Queue) (out : Option (List ℕ))
+    → FailedFlush old out new
+    → (out ≡ None → old.in_flight ≡ []) × (old.in_flight ≡ [] → out ≡ None)
+fail-flush-none-iff-empty old new out (inl (inf_nil, none, _)) = ((λ _. inf_nil), (λ _. none))
+fail-flush-none-iff-empty old new out (inr (pos, _, _, _, (_, _, some_eq))) =
+  ((λ none. absurd (grind (none, some_eq))), (λ inf_nil. absurd (grind (pos, inf_nil))))
+
+-- 6. Evicted IDs are disjoint from live rows (supports row-map deletion invariant).
+
+pub take-ready-evicted-disjoint-from-live
+  : (old new : Queue) (batch ev : List ℕ) (id : ℕ) (e : Entry)
+    → ValidQueue old → TookReady old (Some (batch, ev)) new
+    → In ev id → In (new.in_flight ++ new.pending) e → e.id ≢ id
+take-ready-evicted-disjoint-from-live old new batch ev id e _ (inl (_, none, _)) _ _ _ = absurd (grind none)
+take-ready-evicted-disjoint-from-live old new batch ev id e (ord, _, _)
+    (inr (inf_nil, _, _, (rest, ev', (eq_br, _, _), tr, eq_some))) in_ev in_live eq_id =
+  let ord_p : StrictlyOrdered old.pending old.next_id =
+    subst (λ l. StrictlyOrdered (l ++ old.pending) old.next_id) inf_nil ord in
+  let ord_br : StrictlyOrdered (new.in_flight ++ rest) old.next_id =
+    subst (λ l. StrictlyOrdered l old.next_id) (sym eq_br) ord_p in
+  let ord_r : StrictlyOrdered rest old.next_id = ordered-suffix new.in_flight rest old.next_id ord_br in
+  let in_ev' : In ev' id = subst (λ l. In l id) (grind eq_some) in_ev in
+  elim (in-either new.in_flight new.pending e in_live) [
+    | inl (ib, at_b) ↦
+      let (ir, at_r) = tr.5 id in_ev' in
+      let lt : e.id < id = ord_br.1 ib (length new.in_flight + ir) e (record { id = id; kind = BestEffort; })
+        (grind (at_bound new.in_flight ib at_b))
+        (at_front new.in_flight rest ib (at_bound new.in_flight ib at_b) ∙ at_b)
+        (at_back new.in_flight rest (length new.in_flight + ir) ir refl ∙ at_r) in
+      absurd (grind (lt, eq_id))
+    | inr in_np ↦ tr.6 old.next_id ord_r id in_ev' e in_np eq_id
+  ]
+
+pub fail-flush-evicted-disjoint-from-live
+  : (old new : Queue) (ev : List ℕ) (id : ℕ) (e : Entry)
+    → ValidQueue old → FailedFlush old (Some ev) new
+    → In ev id → In (new.in_flight ++ new.pending) e → e.id ≢ id
+fail-flush-evicted-disjoint-from-live old new ev id e _ (inl (_, none, _)) _ _ _ = absurd (grind none)
+fail-flush-evicted-disjoint-from-live old new ev id e (ord, _, _)
+    (inr (_, _, _, inf_nil, (ev', tr, eq_some))) in_ev in_live eq_id =
+  let in_np : In new.pending e = subst (λ l. In (l ++ new.pending) e) inf_nil in_live in
+  let in_ev' : In ev' id = subst (λ l. In l id) (grind eq_some) in_ev in
+  tr.6 old.next_id ord id in_ev' e in_np eq_id

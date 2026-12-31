@@ -1,0 +1,380 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, Option, Some, None, false, inl, inr, true, ℕ, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.leases.specs use
+    AckedLog, AckedWake, At, Began, Closing, Dead, Ended, Forgotten, FreshWake, Granted, HasWake, Holds, IsRoutine,
+    Logged, LogsKept, Means, Others, Renewed, RoutineBy, Seen, SeqKept, SeqsKept, Served, Steady, Switched, TimesKept,
+    Unlogged, WakeAt, WakesKept
+from Rattle.leases.types use
+    AckLog, AckWake, Answer, Done, End, Event, Forget, Grant, Live, Notice, Offer, Over, Reason, Refused, Renew,
+    Session, Switch, SwitchAsk, Table, Visit
+from Rattle.leases.types use Ended as EndedAns, Switched as SwitchedAns
+from std.Path use refl, subst, sym
+
+-- What `step` promises about one event.
+abbrev pub Step : Table → Event → Answer → Table → Type 0
+Step old event answer new =
+  Steady old new × SeqsKept event old new × TimesKept event answer old new
+    × WakesKept event old new × LogsKept event old new × Means old event answer new
+
+-- `new` is what `old` becomes by this many events, each of them `Allowed`.
+abbrev pub Run : (Event → Type 0) → ℕ → Table → Table → Type 0
+Run Allowed zero old new = old ≡ new
+Run Allowed (suc more) old new =
+  (event : Event) × (answer : Answer) × (next : Table) × Allowed event × Step old event answer next × Run Allowed more next new
+
+no-live : (held : Option Live) → ((live : Live) → held ≡ Some live → ⊥) → held ≡ None
+no-live None _ = refl
+no-live (Some live) never = absurd (never live refl)
+
+-- 1. Revocation permanence across runs and restarts.
+
+pub ended-for-good
+  : (Allowed : Event → Type 0) (steps : ℕ) (old new : Table) (index epoch : ℕ)
+    → Run Allowed steps old new → Dead old index epoch → Dead new index epoch
+ended-for-good Allowed zero old new index epoch same dead = subst (λ t. Dead t index epoch) same dead
+ended-for-good Allowed (suc more) old new index epoch (event, answer, next, _, step, rest) dead =
+  ended-for-good Allowed more next new index epoch rest (step.0.6 index epoch dead)
+
+pub end-is-final
+  : (old new : Table) (index epoch : ℕ) (reason : Option Reason) (answer : Answer)
+    → Step old (End index epoch reason) answer new → Seen old index epoch → Dead new index epoch
+end-is-final old new index epoch reason answer (steady, _, _, _, _, ended) seen =
+  (steady.5 index epoch seen, none)
+  where
+    none : (session : Session) → At new index session → session.epoch ≡ epoch → session.live ≡ None
+    none session at same = no-live session.live λ live is. ended.4 live (session, at, same, is)
+
+pub grant-replaces-old-for-good
+  : (old new : Table) (index old_epoch : ℕ) (offer : Offer) (answer : Answer) (old_s : Session)
+    → At old index old_s → old_s.epoch ≡ old_epoch
+    → Step old (Grant index offer) answer new → answer ≢ Refused
+    → Dead new index old_epoch
+grant-replaces-old-for-good old new index old_epoch offer answer old_s at_old eq_ep (_, _, _, _, _, inr (refused, _, _)) not_ref =
+  absurd (not_ref refused)
+grant-replaces-old-for-good old new index old_epoch offer answer old_s at_old eq_ep
+    (_, _, _, _, _, inl ((_, _, _, _, (known, at_k, _, lt_ep)), _, _, _, _, _, _, at_new, _)) _ =
+  let same_s : known ≡ old_s = grind (at_k, at_old) in
+  let lt : old_epoch < offer.epoch = grind (same_s, eq_ep, lt_ep) in
+  (inr (record { epoch = offer.epoch; seq = offer.seq; live = Some (record { expires = offer.expires; leave_by = None; }); announced = None; }, at_new, grind lt),
+    λ session at eq. absurd (grind (at, at_new, eq, lt)))
+
+pub renew-over-is-final
+  : (old new : Table) (index expires : ℕ) (visit : Visit)
+    → Step old (Renew index visit expires) Over new → Seen old index visit.epoch → Dead new index visit.epoch
+renew-over-is-final old new index expires visit (steady, _, _, _, _, renewed) seen =
+  (steady.5 index visit.epoch seen, none)
+  where
+    none : (session : Session) → At new index session → session.epoch ≡ visit.epoch → session.live ≡ None
+    none session at same = elim renewed.5 [
+      | inl (_, _, free, _) ↦ no-live session.live λ live is. free live (session, at, same, is)
+      | inr (_, _, _, _, _, inl (_, free, _)) ↦ no-live session.live λ live is. free live (session, at, same, is)
+      | inr (_, _, _, _, _, inr (not_over, _, _)) ↦ absurd (not_over refl)
+    ]
+
+pub switch-over-is-final
+  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (dl emitted_id : Option ℕ)
+    → Step old (Switch index visit ask) (SwitchedAns dl emitted_id true) new
+    → Dead new index visit.epoch
+switch-over-is-final old new index visit ask dl emitted_id (_, _, _, _, _, switched) =
+  elim switched.4 [
+    | inl (_, over, _) ↦ absurd (grind over)
+    | inr (inl (_, _, _, over, _, _, _)) ↦ absurd (grind over)
+    | inr (inr (old_s, was, dl', em', ov', at_o, eq_ep, live_o, eq_ans, (_, _, (new_s, at_n, eq_ep_n, _, _, out)))) ↦
+      elim out [
+        | inl (_, _, none_n, _, _) ↦
+          (inr (new_s, at_n, grind eq_ep_n), λ session at same. grind (at, at_n, none_n))
+        | inr (ov_f, _, _, _, _, _, _, _, _, _, _, _, _, _) ↦ absurd (grind (eq_ans, ov_f))
+      ]
+  ]
+
+pub ended-is-over
+  : (table : Table) (index : ℕ) (visit : Visit) (answer : Answer)
+    → Dead table index visit.epoch → Served table index visit answer → answer ≡ Over
+ended-is-over table index visit answer (_, none) (inl (live, (session, at, same, is), _)) =
+  absurd (grind (none session at same, is))
+ended-is-over table index visit answer dead (inr (_, over)) = over
+
+-- 2. Scoped epoch authority and clean slot recycling.
+
+pub scoped-end
+  : (old new : Table) (index epoch : ℕ) (reason : Option Reason) (answer : Answer)
+    → Ended old index epoch reason answer new
+    → Others old new index
+        × ((session : Session) → At old index session → session.epoch ≢ epoch → At new index session)
+scoped-end old new index epoch reason answer ended = (ended.3, ended.5)
+
+pub forget-clears-epoch
+  : (old new : Table) (index : ℕ)
+    → Forgotten old index Done new
+    → (session : Session) × At new index session × (session.epoch ≡ 0) × (session.seq ≡ 0) × (session.live ≡ None)
+forget-clears-epoch old new index (inr (refused, _, _)) = absurd (grind refused)
+forget-clears-epoch old new index (inl (_, _, _, _, _, _, _, _, _, _, _, _, at_new)) =
+  (record { epoch = 0; seq = 0; live = None; announced = None; }, at_new, refl, refl, refl)
+
+-- 3. Request ordering across runs and restarts.
+
+abbrev pub Remembers : ℕ → Event → Type 0
+Remembers index event = event ≢ Forget index
+
+pub request-numbers-last
+  : (steps : ℕ) (old new : Table) (index : ℕ) → Run (Remembers index) steps old new → SeqKept old new index
+request-numbers-last zero old new index same before at = (before, subst (λ t. At t index before) same at, grind)
+request-numbers-last (suc more) old new index (event, answer, next, known, step, rest) before at =
+  let (middle, there, up) = step.1 index known before at in
+  let (after, here, more-up) = request-numbers-last more next new index rest middle there in
+  (after, here, grind only (up, more-up))
+
+pub late-request-refused
+  : (steps : ℕ) (old new after : Table) (index seq : ℕ) (session : Session) (answer : Answer)
+    → At old index session → 0 < session.seq → seq ≤ session.seq
+    → Run (Remembers index) steps old new
+    → Began new index seq answer after
+    → answer ≡ Refused
+late-request-refused steps old new after index seq session answer at some late run (inr (refused, _, _)) = refused
+late-request-refused steps old new after index seq session answer at some late run (inl ((_, _, fresh), _, _, _, _, _, _, _, _, _, _)) =
+  let (now, here, up) = request-numbers-last steps old new index run session at in
+  absurd (elim (fresh now here) [ inl above ↦ grind only (above, up, late) | inr (none, _) ↦ grind only (none, up, some) ])
+
+pub overtaken-request-refused
+  : (steps : ℕ) (old new after : Table) (index : ℕ) (session : Session) (offer : Offer) (answer : Answer)
+    → At old index session → offer.seq < session.seq
+    → Run (Remembers index) steps old new
+    → Granted new index offer answer after
+    → answer ≡ Refused
+overtaken-request-refused steps old new after index session offer answer at older run (inr (refused, _, _)) = refused
+overtaken-request-refused steps old new after index session offer answer at older run
+    (inl ((_, _, _, _, (known, there, same, _)), _, _, _, _, _, _, _, _)) =
+  let (now, here, up) = request-numbers-last steps old new index run session at in
+  absurd (grind (here, there, same, up, older))
+
+-- 4. Admission: Grant succeeds only if fits and has_room.
+
+pub grant-requires-fit-and-room
+  : (old new : Table) (index : ℕ) (offer : Offer) (answer : Answer)
+    → Granted old index offer answer new
+    → ((offer.fits ≡ false) ⊎ (offer.has_room ≡ false))
+    → answer ≡ Refused
+grant-requires-fit-and-room old new index offer answer (inr (refused, _, _)) _ = refused
+grant-requires-fit-and-room old new index offer answer (inl ((fits, room, _, _, _), _, _, _, _, _, _, _, _)) bad =
+  elim bad [ inl nf ↦ absurd (grind (fits, nf)) | inr nr ↦ absurd (grind (room, nr)) ]
+
+-- 5. Monotone switch grace across runs and restarts.
+
+pub deadline-for-good
+  : (Allowed : Event → Type 0) (steps : ℕ) (old new : Table) (index epoch by : ℕ)
+    → Run Allowed steps old new → Closing old index epoch by → Closing new index epoch by
+deadline-for-good Allowed zero old new index epoch by same closing = subst (λ t. Closing t index epoch by) same closing
+deadline-for-good Allowed (suc more) old new index epoch by (event, answer, next, _, step, rest) closing =
+  deadline-for-good Allowed more next new index epoch by rest (step.0.7 index epoch by closing)
+
+pub deadline-holds
+  : (table : Table) (index by : ℕ) (visit : Visit) (answer : Answer)
+    → Closing table index visit.epoch by → by ≤ visit.now
+    → (live : Live) → Holds table index visit.epoch live
+    → Served table index visit answer → answer ≡ Over
+deadline-holds table index by visit answer (_, soon) late live (session, at, same, is) (inl (l2, (s2, at2, same2, is2), stands)) =
+  let (first, left, early) = soon session live at same is in grind (at, at2, is, is2, left, early, late, stands)
+deadline-holds table index by visit answer closing late live held (inr (_, over)) = over
+
+-- Restarts (loading saved sessions with `floor = last`).
+abbrev pub Restarted : Table → ℕ → Table → ℕ → Type 0
+Restarted old index new place =
+  (new.floor ≡ new.last) × ((session : Session) → At new place session → At old index session)
+
+pub ended-after-restart
+  : (old new : Table) (index place epoch : ℕ)
+    → Restarted old index new place → epoch ≤ new.last → Dead old index epoch → Dead new place epoch
+ended-after-restart old new index place epoch (floor, kept) given (_, none) =
+  (inl (subst (λ n. epoch ≤ n) (sym floor) given), λ session at same. none session (kept session at) same)
+
+pub deadline-after-restart
+  : (old new : Table) (index place epoch by : ℕ)
+    → Restarted old index new place → epoch ≤ new.last → Closing old index epoch by → Closing new place epoch by
+deadline-after-restart old new index place epoch by (floor, kept) given (_, soon) =
+  (inl (subst (λ n. epoch ≤ n) (sym floor) given), λ session live at same is. soon session live (kept session at) same is)
+
+pub late-request-refused-after-restart
+  : (old new after : Table) (index place seq : ℕ) (session : Session) (answer : Answer)
+    → Restarted old index new place → At new place session → 0 < session.seq → seq ≤ session.seq
+    → Began new place seq answer after → answer ≡ Refused
+late-request-refused-after-restart old new after index place seq session answer _ at some late (inr (refused, _, _)) = refused
+late-request-refused-after-restart old new after index place seq session answer _ at some late (inl ((_, _, fresh), _, _, _, _, _, _, _, _, _, _)) =
+  absurd (elim (fresh session at) [ inl above ↦ grind only (above, late) | inr (none, _) ↦ grind only (none, some) ])
+
+-- 6. Routine grace vs immediate revocation.
+
+pub routine-gets-grace
+  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (was : Live) (answer : Answer)
+    → Holds old index visit.epoch was → visit.now < was.expires
+    → IsRoutine ask.reason → 0 < ask.grace
+    → ((by : ℕ) → was.leave_by ≡ Some by → visit.now < by)
+    → Switched old index visit ask answer new
+    → (is : Live) × (by : ℕ) × (em : Option ℕ)
+        × Holds new index visit.epoch is
+        × (answer ≡ SwitchedAns (Some by) em false)
+        × (is.leave_by ≡ Some by)
+        × RoutineBy visit ask was by
+routine-gets-grace old new index visit ask was answer held lt_exp rout pos_g lb_fut switched =
+  elim switched.4 [
+    | inl (free, _, _) ↦ absurd (free was held)
+    | inr (inl (w2, h2, le_exp, _, _, _, _)) ↦ absurd (grind (held, h2, lt_exp, le_exp))
+    | inr (inr (old_s, w2, dl, em, ov, at_o, eq_ep, is_o, eq_ans, (_, _, (new_s, at_n, eq_ep_n, _, _, out)))) ↦
+      let same_w : w2 ≡ was = grind (held, at_o, is_o) in
+      elim out [
+        | inl (_, _, _, _, why_over) ↦
+          let (by, eq_lb, le_now) = why_over rout pos_g in
+          absurd (grind (lb_fut by (grind (same_w, eq_lb)), le_now))
+        | inr (ov_f, is, live_n, _, _, _, by, eq_lb, eq_dl, _, _, _, _, rby) ↦
+          (is, by, em, (new_s, at_n, eq_ep_n, live_n), grind (eq_ans, eq_dl, ov_f), eq_lb, subst (λ l. RoutineBy visit ask l by) same_w rby)
+      ]
+  ]
+
+pub immediate-ends-and-wakes-proxy
+  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (was : Live) (answer : Answer)
+    → Holds old index visit.epoch was → visit.now < was.expires
+    → ((IsRoutine ask.reason → ⊥) ⊎ (ask.grace ≡ 0))
+    → Switched old index visit ask answer new
+    → Dead new index visit.epoch × FreshWake old new index visit.epoch
+immediate-ends-and-wakes-proxy old new index visit ask was answer held lt_exp imm switched =
+  elim switched.4 [
+    | inl (free, _, _) ↦ absurd (free was held)
+    | inr (inl (w2, h2, le_exp, _, _, _, _)) ↦ absurd (grind (held, h2, lt_exp, le_exp))
+    | inr (inr (old_s, w2, dl, em, ov, at_o, eq_ep, is_o, _, (_, _, (new_s, at_n, eq_ep_n, _, _, out)))) ↦
+      elim out [
+        | inl (_, _, none_n, fw, _) ↦
+          ((inr (new_s, at_n, grind eq_ep_n), λ session at eq. grind (at, at_n, none_n)), fw)
+        | inr (_, _, _, _, r_ok, g_pos, _, _, _, _, _, _, _, _) ↦
+          elim imm [ inl nr ↦ absurd (nr r_ok) | inr g0 ↦ absurd (grind (g_pos, g0)) ]
+      ]
+  ]
+
+-- 7. Tunnel wake obligation and ABA-freedom.
+
+pub proxy-end-wakes
+  : (old new : Table) (index epoch : ℕ) (reason : Option Reason) (was : Live) (answer : Answer)
+    → Holds old index epoch was
+    → Ended old index epoch reason answer new
+    → FreshWake old new index epoch
+proxy-end-wakes old new index epoch reason was answer held ended =
+  elim ended.6 [
+    | inl (free, _, _) ↦ absurd (free was held)
+    | inr (old_s, w2, _, at_o, _, is_o, _, fw, _) ↦ fw
+  ]
+
+pub proxy-replace-wakes
+  : (old new : Table) (index : ℕ) (offer : Offer) (old_s : Session) (was : Live) (answer : Answer)
+    → At old index old_s → old_s.live ≡ Some was
+    → Granted old index offer answer new → answer ≢ Refused
+    → FreshWake old new index old_s.epoch
+proxy-replace-wakes old new index offer old_s was answer at_o is_o (inr (refused, _, _)) not_ref =
+  absurd (not_ref refused)
+proxy-replace-wakes old new index offer old_s was answer at_o is_o (inl (_, _, _, _, _, _, _, _, fw)) _ =
+  fw old_s was at_o is_o
+
+abbrev pub NotAcking : ℕ → ℕ → Event → Type 0
+NotAcking index epoch event = (v : ℕ) → event ≢ AckWake index epoch v
+
+pub wake-persists-until-ack
+  : (steps : ℕ) (old new : Table) (index epoch ver : ℕ)
+    → Run (NotAcking index epoch) steps old new
+    → WakeAt old index epoch ver
+    → (ver' : ℕ) × WakeAt new index epoch ver' × (ver ≤ ver')
+wake-persists-until-ack zero old new index epoch ver same at =
+  (ver, subst (λ t. WakeAt t index epoch ver) same at, grind)
+wake-persists-until-ack (suc more) old new index epoch ver (event, answer, next, not_ack, step, rest) at =
+  let (mid_v, mid_at, le1) = step.3 index epoch ver (not_ack ver) at in
+  let (end_v, end_at, le2) = wake-persists-until-ack more next new index epoch mid_v rest mid_at in
+  (end_v, end_at, grind only (le1, le2))
+
+-- ABA-freedom: a stale AckWake with ver <= old.wake_seq cannot drop a wake created after old.
+pub stale-ack-cannot-drop-newer-wake
+  : (old mid new : Table) (index epoch stale_ver new_ver : ℕ) (answer : Answer)
+    → stale_ver ≤ old.wake_seq → old.wake_seq < new_ver
+    → WakeAt mid index epoch new_ver
+    → Step mid (AckWake index epoch stale_ver) answer new
+    → WakeAt new index epoch new_ver
+stale-ack-cannot-drop-newer-wake old mid new index epoch stale_ver new_ver answer le_old gt_old at_mid (_, _, _, wakes, _, means) =
+  elim means [
+    | inl (at_stale, _, _, _, _, _, _, _, gone, _) ↦
+      let (v', at_new, le) = wakes index epoch new_ver (λ eq. grind (eq, le_old, gt_old)) at_mid in
+      absurd (gone (v', at_new))
+    | inr (_, _, same) ↦ grind (same, at_mid)
+  ]
+
+pub wake-blocks-forget
+  : (old new : Table) (index epoch ver : ℕ) (answer : Answer)
+    → WakeAt old index epoch ver
+    → Forgotten old index answer new
+    → answer ≡ Refused
+wake-blocks-forget old new index epoch ver answer at_w (inr (refused, _, _)) = refused
+wake-blocks-forget old new index epoch ver answer at_w (inl (_, _, _, no_w, _, _, _, _, _, _, _, _, _)) = absurd (no_w epoch (ver, at_w))
+
+pub ack-wake-clears
+  : (old new : Table) (index epoch ver : ℕ) (answer : Answer)
+    → WakeAt old index epoch ver
+    → AckedWake old index epoch ver answer new
+    → (answer ≡ Done) × (HasWake new index epoch → ⊥)
+ack-wake-clears old new index epoch ver answer at_w (inl (_, done, _, _, _, _, _, _, gone, _)) = (done, gone)
+ack-wake-clears old new index epoch ver answer at_w (inr (no_w, _, _)) = absurd (no_w at_w)
+
+-- 8. Deduplicated reliable switch emission (within one daemon run).
+
+pub dedup-same-switch
+  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (old_s : Session) (dl emitted_id : Option ℕ) (is_over : Bool)
+    → At old index old_s → old_s.announced ≡ Some (record { reason = ask.reason; deadline = dl; })
+    → Switched old index visit ask (SwitchedAns dl emitted_id is_over) new
+    → (emitted_id ≡ None) × (new.emitted ≡ old.emitted)
+dedup-same-switch old new index visit ask old_s dl emitted_id is_over at_o ann switched =
+  elim switched.4 [
+    | inl (_, over, _) ↦ absurd (grind over)
+    | inr (inl (_, _, _, over, _, _, _)) ↦ absurd (grind over)
+    | inr (inr (s2, _, dl2, em2, ov2, at2, _, _, eq_ans, (_, em_branch, _))) ↦
+      elim em_branch [
+        | inl (_, none_em, eq_em) ↦ (grind (eq_ans, none_em), eq_em)
+        | inr (diff, _, _, _) ↦ absurd (diff (grind (at_o, at2, ann, eq_ans)))
+      ]
+  ]
+
+pub notice-starts-unlogged
+  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (dl : Option ℕ) (id : ℕ) (is_over : Bool)
+    → old.logged ≤ old.emitted
+    → Switched old index visit ask (SwitchedAns dl (Some id) is_over) new
+    → Unlogged new id
+notice-starts-unlogged old new index visit ask dl id is_over ord switched =
+  elim switched.4 [
+    | inl (_, over, _) ↦ absurd (grind over)
+    | inr (inl (_, _, _, over, _, _, _)) ↦ absurd (grind over)
+    | inr (inr (_, _, _, _, _, _, _, _, eq_ans, (_, em_branch, _))) ↦
+      elim em_branch [
+        | inl (_, none_em, _) ↦ absurd (grind (eq_ans, none_em))
+        | inr (_, _, eq_em, some_id) ↦ (grind (ord, switched.2, eq_em, eq_ans, some_id), grind (eq_em, eq_ans, some_id))
+      ]
+  ]
+
+abbrev pub NotLogging : ℕ → Event → Type 0
+NotLogging id event = (u : ℕ) → event ≢ AckLog u
+
+pub unlogged-until-ack
+  : (steps : ℕ) (old new : Table) (id : ℕ)
+    → Run (NotLogging id) steps old new → Unlogged old id → Unlogged new id
+unlogged-until-ack zero old new id same unl = subst (λ t. Unlogged t id) same unl
+unlogged-until-ack (suc more) old new id (event, answer, next, not_log, step, rest) (gt, le) =
+  let same_log = step.4 not_log in
+  unlogged-until-ack more next new id rest (grind (gt, same_log), grind (le, step.0.3))
+
+pub ack-log-marks-logged
+  : (old new : Table) (up_to : ℕ) (answer : Answer)
+    → old.logged < up_to → up_to ≤ old.emitted
+    → AckedLog old up_to answer new
+    → (answer ≡ Done) × ((id : ℕ) → id ≤ up_to → Logged new id)
+ack-log-marks-logged old new up_to answer gt le (inl (_, _, done, _, _, _, _, _, _, eq_log)) =
+  (done, λ id le_id. grind (le_id, eq_log))
+ack-log-marks-logged old new up_to answer gt le (inr (bad, _, _)) =
+  absurd (elim bad [ inl l ↦ grind (gt, l) | inr g ↦ grind (le, g) ])
+
+pub logged-is-permanent
+  : (Allowed : Event → Type 0) (steps : ℕ) (old new : Table) (id : ℕ)
+    → Run Allowed steps old new → Logged old id → Logged new id
+logged-is-permanent Allowed zero old new id same log = subst (λ t. Logged t id) same log
+logged-is-permanent Allowed (suc more) old new id (event, answer, next, _, step, rest) log =
+  logged-is-permanent Allowed more next new id rest (grind (log, step.0.4))

@@ -1,0 +1,53 @@
+//! Tells when to ask an account again, from how the questions before went.
+#![targets("x86_64-linux")]
+#![total]
+
+use tickets::Ticket;
+
+/// How questions of one kind went. Only an answer to a question as late as the latest answered one counts.
+#[derive(Copy, Clone)]
+pub struct Tries {
+    latest: u64,
+    heard: u64,
+    fails: u64,
+}
+
+impl Tries {
+    pub fn new(ticket: Ticket) -> Tries
+        ensures { (result.latest ≡ ticket.number) × (result.heard ≡ 0) × (result.fails ≡ 0) }
+    {
+        Tries { latest: ticket.number(), heard: 0, fails: 0 }
+    }
+
+    /// Takes in at `now` whether the question of `ticket` worked.
+    pub fn told(self, ticket: Ticket, worked: bool, now: u64) -> Tries
+        ensures { specs.Told self ticket worked now result }
+    {
+        let number = ticket.number();
+        if number < self.latest {
+            return self;
+        }
+        let fails = if worked { 0 } else { self.fails.saturating_add(1) };
+        Tries { latest: number, heard: now, fails }
+    }
+
+    /// Returns when to ask again: `idle` after a success, and otherwise `first` after one failure, twice as long after each
+    /// further one, and never longer than `most`.
+    pub fn due(self, idle: u64, first: u64, most: u64) -> u64
+        ensures { result ≡ min (self.heard + specs.wait self.fails idle first most) (2 ^ 64 - 1) }
+    {
+        let mut wait = if self.fails == 0 {
+            idle
+        } else if first < most {
+            first
+        } else {
+            most
+        };
+        let mut counted = 1;
+        while counted < self.fails {
+            wait = if wait < most - wait { wait + wait } else { most };
+            counted += 1;
+        }
+        self.heard.saturating_add(wait)
+    }
+}

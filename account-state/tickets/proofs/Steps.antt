@@ -1,0 +1,72 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Steps ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use max
+from RattleGenerated.Prelude use None, List, Option, Some, [], inl, inr, refl, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.lists.specs use In, in-end, in-snoc, to-front
+from Rattle.tickets.specs use Notes, Dates, Heard, Remembers, Sound
+from Rattle.tickets.types use Memory, Reading, Ticket
+from std.Path use subst, sym
+
+pub nothing-new
+  : (memory : Memory) (ticket : Ticket) (read : Option ℕ) (oldest : ℕ)
+    → Sound memory
+    → memory.start ≤ ticket.number
+    → read ≡ None
+    → Heard memory ticket read oldest ticket.number memory
+nothing-new memory ticket read oldest sound later is-none =
+  (sound
+    , refl
+    , later
+    , grind
+    , λ made is. absurd grind
+    , λ made is earlier past after remembers. absurd grind
+    , λ made past after remembers. remembers
+    , subst (λ r. Notes memory ticket r oldest ticket.number memory) (sym is-none) (refl, refl))
+
+pub taken-in
+  : (memory : Memory) (ticket : Ticket) (read : Option ℕ) (oldest made first seen floor : ℕ) (rest : List Reading)
+    → Sound memory
+    → read ≡ Some made
+    → memory.start ≤ first
+    → (first ≤ seen) × (seen ≤ ticket.number)
+    → (made < ticket.asked → seen ≡ first)
+    → ((past : ℕ) → memory.start ≤ past → Remembers memory made past → first ≤ past)
+    → floor ≡ max memory.floor oldest
+    → ((old : Reading) → In rest old → In memory.heard old × (floor ≤ old.read) × (old.read ≡ made → ⊥))
+    → ((old : Reading) → In memory.heard old → In rest old ⊎ (old.read < floor) ⊎ (old.read ≡ made))
+    → Dates memory floor ticket made first
+    → (ticket.asked ≤ made → seen ≡ ticket.number)
+    → Heard memory ticket read oldest seen (record {
+        start = memory.start;
+        floor = floor;
+        heard = rest ++ [ record { read = made; seen = first } ];
+      })
+taken-in memory ticket read oldest made first seen floor rest sound is from-start (reaches, no-later) old-one again rising from kept dates new-one =
+  let new : Reading = record { read = made; seen = first } in
+  (λ old at. elim (in-snoc rest new old at) [
+      | inl there ↦ sound old (from old there).0
+      | inr same ↦ subst (λ r. memory.start ≤ r.seen) (sym same) from-start
+    ]
+    , refl
+    , grind (from-start, reaches)
+    , no-later
+    , λ other is-other. inr (new, in-end rest new, grind, grind)
+    , λ other is-other earlier past after remembers.
+        let same : other ≡ made = grind in
+        subst (λ n. n ≤ past) (sym (old-one (subst (λ m. m < ticket.asked) same earlier))) (again past after (subst (λ m. Remembers memory m past) same remembers))
+    , λ other past after remembers. elim remembers [
+        | inl gone ↦ inl grind
+        | inr (old, at, same, before) ↦ elim (kept old at) [
+            | inr (inl gone) ↦ inl grind
+            | inr (inr is) ↦
+              let told : other ≡ made = grind in
+              inr (new, in-end rest new, grind, again past after (subst (λ m. Remembers memory m past) told (inr (old, at, same, before))))
+            | inl there ↦ inr (old, to-front rest [ new ] old there, same, before)
+          ]
+      ]
+    , subst (λ r. Notes memory ticket r oldest seen (record { start = memory.start; floor = floor; heard = rest ++ [ new ]; })) (sym is)
+        (rising, (first, dates, old-one, new-one, λ old at. elim (in-snoc rest new old at) [
+          | inl there ↦ inl (from old there)
+          | inr same ↦ inr same
+        ])))

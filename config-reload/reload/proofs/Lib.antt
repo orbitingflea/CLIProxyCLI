@@ -1,0 +1,305 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Story
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Some, [], drop, inl, inr, length, refl, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_set_other, at_set_same
+from Rattle.reload.crate.needs use
+    abort-invariant_of-store-goal, abort-loop-slot-preserved-goal,
+    abort-returns-clause-kept-goal, abort-returns-clause-means-goal, abort-returns-clause-safe-goal,
+    add_proxy-invariant_of-store-2-goal, add_proxy-loop-slot-preserved-goal,
+    add_proxy-returns-clause-kept-goal, add_proxy-returns-clause-means-goal, add_proxy-returns-clause-safe-goal,
+    add_proxy-returns-then-gen_id-lt4611686018427387903-clause-kept-goal,
+    add_proxy-returns-then-gen_id-lt4611686018427387903-clause-means-goal,
+    commit-invariant_of-store-goal, commit-loop-slot-preserved-goal,
+    commit-returns-clause-kept-goal, commit-returns-clause-means-goal, commit-returns-clause-safe-goal,
+    prepare_proxy-returns-in-Serving-clause-kept-goal, prepare_proxy-returns-in-Serving-clause-means-goal,
+    prepare_proxy-returns-then-want_proxy-clause-kept-goal, prepare_proxy-returns-then-want_proxy-clause-means-goal,
+    remove_proxy-returns-clause-kept-goal
+from Rattle.reload.crate.proofs.Story use
+    abort-slot-safe, abort-slots-at, abort-slots-back, commit-slot-safe, commit-slots-at, commit-slots-back
+from Rattle.reload.specs use
+    abort-action, abort-actions, abort-slot, abort-slots, commit-action, commit-actions, commit-slot, commit-slots
+from Rattle.reload.types use Detached, ProxySlot, ProxyState, Serving, Stopped, Stopping, Bound
+from native.List use get_elem?
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (auto, at_set_same, at_set_other, at_bound)
+
+pub snoc-at
+  : {A : Type 0} (list : List A) (i : ℕ) (a b : A)
+    → get_elem? (list ++ [ a ]) i ≡ Some b
+    → (get_elem? list i ≡ Some b) ⊎ (b ≡ a)
+snoc-at [] zero a b found = grind
+snoc-at [] (suc i) a b found = grind
+snoc-at (x ∷ list) zero a b found = grind
+snoc-at (x ∷ list) (suc i) a b found = snoc-at list i a b found
+
+pub snoc-at-other
+  : {A : Type 0} (xs : List A) (i : ℕ) (a : A)
+    → i ≢ length xs
+    → get_elem? (xs ++ [ a ]) i ≡ get_elem? xs i
+snoc-at-other [] zero a neq = absurd (neq refl)
+snoc-at-other [] (suc i) a neq = grind_qf
+snoc-at-other (x ∷ xs) zero a neq = grind_qf
+snoc-at-other (x ∷ xs) (suc i) a neq = snoc-at-other xs i a (λ eq. neq (grind (eq)))
+
+pub drop-head
+  : {A : Type 0} (list rest : List A) (n : ℕ) (a : A)
+    → drop n list ≡ a ∷ rest
+    → drop (suc n) list ≡ rest
+drop-head [] rest zero a is = grind_qf
+drop-head [] rest (suc n) a is = grind_qf
+drop-head (x ∷ list) rest zero a is = grind_qf
+drop-head (x ∷ list) rest (suc n) a is = drop-head list rest n a is
+
+pub drop-head-at
+  : {A : Type 0} (list rest : List A) (n : ℕ) (a : A)
+    → drop n list ≡ a ∷ rest
+    → get_elem? list n ≡ Some a
+drop-head-at [] rest zero a is = absurd grind_qf
+drop-head-at [] rest (suc n) a is = absurd grind_qf
+drop-head-at (x ∷ list) rest zero a is = grind_qf
+drop-head-at (x ∷ list) rest (suc n) a is = drop-head-at list rest n a is
+
+pub commit-state-not-detached
+  : (st : ProxyState) (v : ℕ)
+    → st ≢ Detached
+    → (elim st [ | Detached ↦ Detached | Bound _ b ↦ Serving v b | Stopping _ _ ↦ Stopped | Serving _ b ↦ Serving v b | Stopped ↦ Stopped ]) ≢ Detached
+commit-state-not-detached Detached v nd = absurd (nd refl)
+commit-state-not-detached Stopped v nd = grind
+commit-state-not-detached (Bound _ _) v nd = grind
+commit-state-not-detached (Serving _ _) v nd = grind
+commit-state-not-detached (Stopping _ _) v nd = grind
+
+pub add_proxy-loop-slot-preserved {𝓁} : add_proxy-loop-slot-preserved-goal {𝓁}
+add_proxy-loop-slot-preserved known =
+  let left : drop known.loop-slot.i known.args.store.old.proxies
+        ≡ known.in-Some.field-0.now ∷ known.borrow-next.new = grind in
+  ( grind
+  , grind (drop-head known.args.store.old.proxies known.borrow-next.new known.loop-slot.i known.in-Some.field-0.now left) )
+
+pub add_proxy-invariant_of-store-2 {𝓁} : add_proxy-invariant_of-store-2-goal {𝓁}
+add_proxy-invariant_of-store-2 known = grind (snoc-at)
+
+pub add_proxy-returns-clause-safe {𝓁} : add_proxy-returns-clause-safe-goal {𝓁}
+add_proxy-returns-clause-safe known = grind (snoc-at)
+
+pub add_proxy-returns-clause-kept {𝓁} : add_proxy-returns-clause-kept-goal {𝓁}
+add_proxy-returns-clause-kept known =
+  let slot : ProxySlot = record { gen_id = 1; state = Stopped; prepared_tx = 0; } in
+  ( grind, grind, grind, grind, grind, grind
+  , λ idx old_s at_old.
+      let neq : idx ≢ length known.args.store.old.proxies = grind (at_bound known.args.store.old.proxies idx at_old) in
+      (old_s, grind (snoc-at-other known.args.store.old.proxies idx slot neq, at_old), grind) )
+
+pub add_proxy-returns-clause-means {𝓁} : add_proxy-returns-clause-means-goal {𝓁}
+add_proxy-returns-clause-means known =
+  let slot : ProxySlot = record { gen_id = 1; state = Stopped; prepared_tx = 0; } in
+  ( (grind, grind, grind, grind), grind, grind, grind, grind
+  , λ idx g is_res.
+      ( grind, slot
+      , grind (at_end known.args.store.old.proxies slot)
+      , grind, grind, grind
+      , (λ old_s at_old. absurd (grind (at_bound known.args.store.old.proxies idx at_old)))
+      , (λ other neq. grind (snoc-at-other known.args.store.old.proxies other slot (grind (neq)))) ) )
+
+pub add_proxy-returns-then-gen_id-lt4611686018427387903-clause-kept {𝓁}
+  : add_proxy-returns-then-gen_id-lt4611686018427387903-clause-kept-goal {𝓁}
+add_proxy-returns-then-gen_id-lt4611686018427387903-clause-kept known =
+  ( grind, grind, grind, grind, grind, grind
+  , λ idx old_s at_old. grind (at_set_same, at_set_other, at_bound) )
+
+pub add_proxy-returns-then-gen_id-lt4611686018427387903-clause-means {𝓁}
+  : add_proxy-returns-then-gen_id-lt4611686018427387903-clause-means-goal {𝓁}
+add_proxy-returns-then-gen_id-lt4611686018427387903-clause-means known =
+  ( (grind, grind, grind, grind), grind, grind, grind, grind
+  , λ idx g is_res.
+      elim known.after-loop-slot.branch [
+        | inr way ↦ absurd grind
+        | inl way ↦
+          let left : drop known.loop-slot.i known.args.store.old.proxies
+                ≡ way.in-Some.field-0.now ∷ known.borrow-next.new = grind in
+          let at_i = drop-head-at known.args.store.old.proxies known.borrow-next.new
+                known.loop-slot.i way.in-Some.field-0.now left in
+          let det : way.in-Some.field-0.now.state ≡ Detached =
+            elim way.matches!match-state.branch [
+              | inl m ↦ m.matches!in-Detached.is
+              | inr m ↦ absurd grind
+            ] in
+          let new_s : ProxySlot = record {
+            gen_id = known.next_gen.result;
+            state = Stopped;
+            prepared_tx = 0;
+          } in
+          ( grind, new_s
+          , grind (at_set_same, at_bound)
+          , grind, grind, grind
+          , (λ old_s at_old. (grind (at_i, det, at_old), grind))
+          , (λ other neq. grind (at_set_other, at_bound)) )
+      ] )
+
+pub remove_proxy-returns-clause-kept {𝓁} : remove_proxy-returns-clause-kept-goal {𝓁}
+remove_proxy-returns-clause-kept known =
+  ( grind, grind, grind, grind, grind, grind
+  , λ idx old_s at_old. grind (at_set_same, at_set_other, at_bound) )
+
+pub prepare_proxy-returns-then-want_proxy-clause-kept {𝓁}
+  : prepare_proxy-returns-then-want_proxy-clause-kept-goal {𝓁}
+prepare_proxy-returns-then-want_proxy-clause-kept known =
+  ( grind, grind, grind, grind, grind, grind
+  , λ idx old_s at_old. grind (at_set_same, at_set_other, at_bound) )
+
+pub prepare_proxy-returns-in-Serving-clause-kept {𝓁}
+  : prepare_proxy-returns-in-Serving-clause-kept-goal {𝓁}
+prepare_proxy-returns-in-Serving-clause-kept known =
+  ( grind, grind, grind, grind, grind, grind
+  , λ idx old_s at_old. grind (at_set_same, at_set_other, at_bound) )
+
+pub prepare_proxy-returns-in-Serving-clause-means {𝓁}
+  : prepare_proxy-returns-in-Serving-clause-means-goal {𝓁}
+prepare_proxy-returns-in-Serving-clause-means known =
+  let old_s = known.element-value.value in
+  let new_s : ProxySlot = record {
+    gen_id = old_s.gen_id;
+    state = Stopping known.in-Serving.field-0 known.in-Serving.field-1;
+    prepared_tx = known.args.tx_id;
+  } in
+  ( (grind, grind, grind, grind), grind, grind, (λ other neq. grind (at_set_other, at_bound)), grind, grind, grind, grind
+  , (λ b is_stop.
+      ( known.in-Some.field-0, grind, grind, grind
+      , known.in-Serving.field-0, old_s, grind, grind, grind, grind
+      , new_s, grind (at_set_same, at_bound), grind, grind, grind ))
+  , grind, grind )
+
+pub prepare_proxy-returns-then-want_proxy-clause-means {𝓁}
+  : prepare_proxy-returns-then-want_proxy-clause-means-goal {𝓁}
+prepare_proxy-returns-then-want_proxy-clause-means known =
+  let old_s = known.element-value.value in
+  let new_s : ProxySlot = record {
+    gen_id = old_s.gen_id;
+    state = Serving known.in-Serving.field-0 known.in-Serving.field-1;
+    prepared_tx = known.args.tx_id;
+  } in
+  ( (grind, grind, grind, grind), grind, grind, (λ other neq. grind (at_set_other, at_bound)), grind, grind, grind, grind, grind
+  , (λ b is_keep.
+      ( known.in-Some.field-0, grind, grind, grind
+      , known.in-Serving.field-0, old_s, grind, grind, grind, grind
+      , new_s, grind (at_set_same, at_bound), grind, grind, grind ))
+  , grind )
+
+pub commit-loop-slot-preserved {𝓁} : commit-loop-slot-preserved-goal {𝓁}
+unfolding commit-slots commit-slot commit-actions commit-action
+commit-loop-slot-preserved known = (grind (append_assoc), grind (append_assoc), grind (snoc-at))
+
+pub commit-invariant_of-store {𝓁} : commit-invariant_of-store-goal {𝓁}
+unfolding commit-slots commit-slot
+commit-invariant_of-store known =
+  let t = known.in-Some.field-0 in
+  let eq : known.loop-slot.next_proxies ≡ commit-slots known.args.store.old.proxies t.proposed_version =
+    grind (append-nil) in
+  record {
+    proxies_safe = λ idx slot found.
+      let (was, was_at, is_c) =
+        commit-slots-back known.args.store.old.proxies idx t.proposed_version slot (grind (eq, found)) in
+      let safe = commit-slot-safe was known.args.store.old.active_version t.proposed_version known.args.store.old.tx
+        (known.ranges.store-invariant.proxies_safe idx was was_at) grind in
+      grind (safe, is_c);
+    tx_valid = grind;
+    notices_valid = grind;
+  }
+
+pub commit-returns-clause-kept {𝓁} : commit-returns-clause-kept-goal {𝓁}
+unfolding commit-slots commit-slot
+commit-returns-clause-kept known =
+  let t = known.in-Some.field-0 in
+  let eq : known.loop-slot.next_proxies ≡ commit-slots known.args.store.old.proxies t.proposed_version =
+    grind (append-nil) in
+  ( grind, grind, grind, grind, grind, grind
+  , λ idx old_s at_old.
+      let at_new = commit-slots-at known.args.store.old.proxies idx t.proposed_version old_s at_old in
+      (commit-slot old_s t.proposed_version, grind (eq, at_new), grind) )
+
+pub commit-returns-clause-safe {𝓁} : commit-returns-clause-safe-goal {𝓁}
+unfolding commit-slots commit-slot
+commit-returns-clause-safe known =
+  let t = known.in-Some.field-0 in
+  let eq : known.loop-slot.next_proxies ≡ commit-slots known.args.store.old.proxies t.proposed_version =
+    grind (append-nil) in
+  λ idx v b slot found is_srv.
+    let (was, was_at, is_c) =
+      commit-slots-back known.args.store.old.proxies idx t.proposed_version slot (grind (eq, found)) in
+    let safe = commit-slot-safe was known.args.store.old.active_version t.proposed_version known.args.store.old.tx
+      (known.ranges.store-invariant.proxies_safe idx was was_at) grind in
+    grind (safe, is_c, is_srv)
+
+pub commit-returns-clause-means {𝓁} : commit-returns-clause-means-goal {𝓁}
+unfolding commit-slots commit-slot commit-actions commit-action
+commit-returns-clause-means known =
+  let t = known.in-Some.field-0 in
+  let eq_p : known.loop-slot.next_proxies ≡ commit-slots known.args.store.old.proxies t.proposed_version =
+    grind (append-nil) in
+  let eq_a : known.loop-slot.actions ≡ commit-actions known.args.store.old.proxies t.changed =
+    grind (append-nil) in
+  ( grind, grind, grind, grind
+  , (λ idx slot at_old not_det not_prep.
+      let at_new = commit-slots-at known.args.store.old.proxies idx t.proposed_version slot at_old in
+      let is_prep = known.loop-slot.invariant.2 idx (commit-slot slot t.proposed_version) (grind (eq_p, at_new))
+        (commit-state-not-detached slot.state t.proposed_version not_det) in
+      absurd (grind (is_prep, not_prep)))
+  , (λ ver seq actions is_com.
+      ( t, grind, grind, grind
+      , (λ idx slot at_old not_det.
+          let at_new = commit-slots-at known.args.store.old.proxies idx t.proposed_version slot at_old in
+          let is_prep = known.loop-slot.invariant.2 idx (commit-slot slot t.proposed_version) (grind (eq_p, at_new))
+            (commit-state-not-detached slot.state t.proposed_version not_det) in
+          grind (is_prep))
+      , grind, grind, grind, grind, grind, grind (eq_p), grind (eq_a) )) )
+
+pub abort-loop-slot-preserved {𝓁} : abort-loop-slot-preserved-goal {𝓁}
+unfolding abort-slots abort-slot abort-actions abort-action
+abort-loop-slot-preserved known = (grind (append_assoc), grind (append_assoc))
+
+pub abort-invariant_of-store {𝓁} : abort-invariant_of-store-goal {𝓁}
+unfolding abort-slots abort-slot
+abort-invariant_of-store known =
+  let eq : known.loop-slot.next_proxies ≡ abort-slots known.args.store.old.proxies = grind (append-nil) in
+  record {
+    proxies_safe = λ idx slot found.
+      let (was, was_at, is_a) = abort-slots-back known.args.store.old.proxies idx slot (grind (eq, found)) in
+      let safe = abort-slot-safe was known.args.store.old.active_version known.args.store.old.tx
+        (known.ranges.store-invariant.proxies_safe idx was was_at) in
+      grind (safe, is_a);
+    tx_valid = grind;
+    notices_valid = grind;
+  }
+
+pub abort-returns-clause-kept {𝓁} : abort-returns-clause-kept-goal {𝓁}
+unfolding abort-slots abort-slot
+abort-returns-clause-kept known =
+  let eq : known.loop-slot.next_proxies ≡ abort-slots known.args.store.old.proxies = grind (append-nil) in
+  ( grind, grind, grind, grind, grind, grind
+  , λ idx old_s at_old.
+      let at_new = abort-slots-at known.args.store.old.proxies idx old_s at_old in
+      (abort-slot old_s, grind (eq, at_new), grind) )
+
+pub abort-returns-clause-safe {𝓁} : abort-returns-clause-safe-goal {𝓁}
+unfolding abort-slots abort-slot
+abort-returns-clause-safe known =
+  let eq : known.loop-slot.next_proxies ≡ abort-slots known.args.store.old.proxies = grind (append-nil) in
+  λ idx v b slot found is_srv.
+    let (was, was_at, is_a) = abort-slots-back known.args.store.old.proxies idx slot (grind (eq, found)) in
+    let safe = abort-slot-safe was known.args.store.old.active_version known.args.store.old.tx
+      (known.ranges.store-invariant.proxies_safe idx was was_at) in
+    grind (safe, is_a, is_srv)
+
+pub abort-returns-clause-means {𝓁} : abort-returns-clause-means-goal {𝓁}
+unfolding abort-slots abort-slot abort-actions abort-action
+abort-returns-clause-means known =
+  let eq_p : known.loop-slot.next_proxies ≡ abort-slots known.args.store.old.proxies = grind (append-nil) in
+  let eq_r : known.loop-slot.rollbacks ≡ abort-actions known.args.store.old.proxies = grind (append-nil) in
+  ( (grind, grind, grind, grind), grind, grind
+  , λ rbs is_ab. (known.in-Some.field-0, grind, grind, grind, grind (eq_p), grind (eq_r)) )

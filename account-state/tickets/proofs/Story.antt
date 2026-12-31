@@ -1,0 +1,35 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Option, Some, refl, ℕ, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.tickets.specs use Heard, Remembers
+from Rattle.tickets.types use Memory, Ticket
+from std.Path use subst
+
+-- `after` is what `before` becomes by taking in any answers, one after another.
+abbrev pub Follows : ℕ → Memory → Memory → Type 0
+Follows zero before after = before ≡ after
+Follows (suc more) before after =
+  (next : Memory) × (ticket : Ticket) × (read : Option ℕ) × (oldest seen : ℕ) × Heard before ticket read oldest seen next × Follows more next after
+
+still
+  : (steps : ℕ) (before after : Memory) (made past : ℕ)
+    → Follows steps before after
+    → before.start ≤ past
+    → Remembers before made past
+    → (after.start ≤ past) × Remembers after made past
+still zero before after made past same from remembers =
+  (subst (λ m. m.start ≤ past) same from, subst (λ m. Remembers m made past) same remembers)
+still (suc more) before after made past (next, ticket, read, oldest, seen, heard, rest) from remembers =
+  let (sound, start, later, bound, new, again, kept, _) = heard in
+  still more next after made past rest (grind (start, from)) (kept made past from remembers)
+
+-- A reading that is told again for a later question does not become newer, whatever was told in between.
+pub never-newer
+  : (steps : ℕ) (one two three four : Memory) (first again : Ticket) (made oldest oldest' seen later : ℕ)
+    → Heard one first (Some made) oldest seen two
+    → Follows steps two three
+    → made < again.asked
+    → Heard three again (Some made) oldest' later four
+    → later ≤ seen
+never-newer steps one two three four first again made oldest oldest' seen later (_, start, from, _, new, _, _, _) between earlier (_, _, _, _, _, rising, _, _) =
+  let (from-three, remembers) = still steps two three made seen between (grind (start, from)) (new made refl) in
+  rising made refl earlier seen from-three remembers

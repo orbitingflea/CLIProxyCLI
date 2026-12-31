@@ -1,0 +1,40 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, Some, [], inl, inr, length, refl, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.claims.specs use Without
+from native.List use get_elem?
+from std.Path use ap
+
+pub snoc-at
+  : {A : Type 0} (list : List A) (i : ℕ) (a b : A)
+    → get_elem? (list ++ [ a ]) i ≡ Some b
+    → (get_elem? list i ≡ Some b) ⊎ ((i ≡ length list) × (b ≡ a))
+snoc-at [] zero a b found = grind
+snoc-at [] (suc i) a b found = grind
+snoc-at (x ∷ list) zero a b found = grind
+snoc-at (x ∷ list) (suc i) a b found = grind (snoc-at list i a b found)
+
+pub without-at
+  : {A : Type 0} (list : List A) (i k : ℕ) (b : A)
+    → get_elem? (Without list i) k ≡ Some b
+    → ((k < i) × (get_elem? list k ≡ Some b)) ⊎ ((i ≤ k) × (get_elem? list (suc k) ≡ Some b))
+without-at [] zero k b found = grind
+without-at [] (suc i) k b found = grind
+without-at (x ∷ list) zero k b found = grind
+without-at (x ∷ list) (suc i) zero b found = grind
+without-at (x ∷ list) (suc i) (suc k) b found = elim (without-at list i k b found) [
+  | inl (below, at) ↦ inl (grind only below, at)
+  | inr (above, at) ↦ inr (grind only above, at)
+]
+
+pub without-keeps
+  : {A : Type 0} (list : List A) (i j : ℕ) (b : A)
+    → get_elem? list j ≡ Some b
+    → (j ≡ i → ⊥)
+    → (k : ℕ) × (get_elem? (Without list i) k ≡ Some b)
+without-keeps [] i j b found other = absurd (grind only found)
+without-keeps (x ∷ list) zero zero b found other = absurd (other refl)
+without-keeps (x ∷ list) zero (suc j) b found other = (j, grind)
+without-keeps (x ∷ list) (suc i) zero b found other = (zero, grind)
+without-keeps (x ∷ list) (suc i) (suc j) b found other =
+  let (k, at) = without-keeps list i j b found (λ e. other (ap suc e)) in
+  (suc k, at)

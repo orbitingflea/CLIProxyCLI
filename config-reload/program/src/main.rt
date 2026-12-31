@@ -1,0 +1,31 @@
+//! Decides the reloads of one configuration for as long as it runs, and answers every line of input with one line.
+#![dialect(Rust)]
+
+mod requests;
+
+use std::io::{BufRead, Write};
+use std::process::ExitCode;
+
+fn run() -> std::io::Result<()> {
+    let mut store = reload::new_store(1);
+    let mut out = std::io::stdout();
+    for line in std::io::stdin().lock().lines() {
+        let reply = match requests::reply(&mut store, &line?) {
+            Ok(reply) => format!("ok\t{reply}\n"),
+            Err(fault) => format!("no\t{fault}\n"),
+        };
+        out.write_all(reply.as_bytes())?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(fault) => {
+            eprintln!("{fault}");
+            ExitCode::FAILURE
+        }
+    }
+}

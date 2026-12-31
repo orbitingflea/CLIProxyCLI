@@ -1,0 +1,173 @@
+//! What is said about one account, as fields of text. Names of families and details are passed on as they are.
+
+use accounts::{News, Question};
+use keeper::{Answer, Ask, Health, Limit, Look, Usage, When, Window};
+use notes::{Note, Time, Topic};
+
+const HEALTHS: [(&str, Health); 5] = [
+    ("unknown", Health::Unknown),
+    ("healthy", Health::Healthy),
+    ("rate_limited", Health::RateLimited),
+    ("needs_login", Health::NeedsLogin),
+    ("error", Health::Error),
+];
+
+fn health(name: &str) -> Result<Health, String> {
+    for (known, health) in HEALTHS {
+        if known == name {
+            return Ok(health);
+        }
+    }
+    Err(format!("no health {name}"))
+}
+
+fn health_name(health: Health) -> &'static str {
+    for (name, known) in HEALTHS {
+        if known == health {
+            return name;
+        }
+    }
+    unreachable!()
+}
+
+fn window(name: &str) -> Result<Window, String> {
+    match name {
+        "five_hour" => Ok(Window::FiveHour),
+        "seven_day" => Ok(Window::SevenDay),
+        _ => Err(format!("no window {name}")),
+    }
+}
+
+pub fn seconds(text: &str) -> Result<f64, String> {
+    text.parse::<f64>().map_err(|_| format!("no time {text}"))
+}
+
+/// Returns a time in seconds as whole nanoseconds. Times before 1970 become 0.
+pub fn nanos(seconds: f64) -> u64 {
+    (seconds * 1e9) as u64
+}
+
+/// Writes a time in whole nanoseconds as seconds.
+pub fn written(at: u64) -> String {
+    format!("{}", at as f64 / 1e9)
+}
+
+pub fn time(text: &str) -> Result<Time, String> {
+    Ok(Time { at: nanos(seconds(text)?), text: text.to_string() })
+}
+
+fn time_or_none(text: &str) -> Result<Option<Time>, String> {
+    if text.is_empty() { Ok(None) } else { Ok(Some(time(text)?)) }
+}
+
+/// Reads the two numbers of a ticket.
+pub fn ticket(text: &str) -> Result<(u64, u64), String> {
+    let fault = || format!("no ticket {text}");
+    let (number, asked) = text.split_once(' ').ok_or_else(fault)?;
+    Ok((number.parse().map_err(|_| fault())?, asked.parse().map_err(|_| fault())?))
+}
+
+pub fn question(name: &str) -> Result<Question, String> {
+    match name {
+        "poll" => Ok(Question::Poll),
+        "login" => Ok(Question::Login),
+        _ => Err(format!("no question {name}")),
+    }
+}
+
+pub fn worked(outcome: &str) -> Result<bool, String> {
+    match outcome {
+        "worked" => Ok(true),
+        "failed" => Ok(false),
+        _ => Err(format!("no outcome {outcome}")),
+    }
+}
+
+/// A refresh of the login is said to reach `login`.
+pub fn learnt(reach: &str, family: &str, fields: &[&str]) -> Result<News, String> {
+    let answer = answer(fields)?;
+    if reach == "login" && family.is_empty() {
+        return Ok(News::LoggedIn(answer));
+    }
+    Ok(News::Answered(look(reach, family)?, answer))
+}
+
+fn look(reach: &str, family: &str) -> Result<Look, String> {
+    match reach {
+        "nothing" => Ok(Look::Nothing),
+        "windows" => Ok(Look::Windows),
+        "quota" => Ok(Look::Quota(family.to_string())),
+        "account" => Ok(Look::Account),
+        _ => Err(format!("no reach {reach}")),
+    }
+}
+
+pub fn answer(fields: &[&str]) -> Result<Answer, String> {
+    let [state, persistent, detail, read, rest @ ..] = fields else {
+        return Err("an answer is not readable".to_string());
+    };
+    let mut answer = Answer {
+        health: health(state)?,
+        persistent: *persistent == "persistent",
+        detail: detail.to_string(),
+        read: time_or_none(read)?,
+        limits: Vec::new(),
+        usage: Vec::new(),
+    };
+    let mut rest = rest;
+    loop {
+        rest = match rest {
+            [] => return Ok(answer),
+            ["limit", family, until, rest @ ..] => {
+                answer.limits.push(Limit { family: family.to_string(), until: time_or_none(until)? });
+                rest
+            }
+            ["usage", family, name, used, reset, rest @ ..] => {
+                let value = format!("{used}\t{reset}");
+                answer.usage.push(Usage { family: family.to_string(), window: window(name)?, value });
+                rest
+            }
+            _ => return Err("an answer is not readable".to_string()),
+        };
+    }
+}
+
+/// Returns until when requests of the account are turned away, or nothing.
+pub fn cooldown(notes: &[Note], when: When) -> String {
+    match keeper::first(notes, when, Ask::Refused) {
+        None => String::new(),
+        Some(refused) => refused.value.clone(),
+    }
+}
+
+/// Asked in this order, these tell until when the account can not be used at all.
+const STOPPED: [Ask; 2] = [Ask::LimitedOrRefused, Ask::Refused];
+
+/// Writes how the account stands, in the form that `answer` reads. `for_use` counts requests that were turned away as a limit.
+pub fn standing(notes: &[Note], when: When, for_use: bool) -> String {
+    let (health, top) = keeper::health(notes, when);
+    let (persistent, detail) = match top {
+        None => ("", ""),
+        Some(top) => (if top.topic == Topic::Disabled { "persistent" } else { "" }, top.detail.as_str()),
+    };
+    let read = match keeper::latest_read(notes, when) {
+        None => "",
+        Some(read) => read.text.as_str(),
+    };
+    let mut text = format!("{}\t{persistent}\t{detail}\t{read}", health_name(health));
+    let asks: &[Ask] = if for_use { &STOPPED } else { &[Ask::Limited] };
+    let mut ends = asks.iter().filter_map(|ask| keeper::first(notes, when, *ask));
+    if let Some(stop) = ends.find(|fact| !fact.value.is_empty()) {
+        text.push_str(&format!("\tlimit\t\t{}", stop.value));
+    }
+    for fact in keeper::standing(notes, when) {
+        let more = match fact.topic {
+            Topic::Limit if !fact.scope.is_empty() => format!("\tlimit\t{}\t{}", fact.scope, fact.value),
+            Topic::FiveHour => format!("\tusage\t{}\tfive_hour\t{}", fact.scope, fact.value),
+            Topic::SevenDay => format!("\tusage\t{}\tseven_day\t{}", fact.scope, fact.value),
+            _ => continue,
+        };
+        text.push_str(&more);
+    }
+    text
+}

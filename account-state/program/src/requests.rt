@@ -1,0 +1,339 @@
+//! Answers requests about accounts. Each request is one line whose parts are separated by tabs.
+
+use crate::eventlog_requests::{self, EventLogState};
+use crate::lease_requests::{self, LeaseState};
+use crate::text;
+use accounts::{Account, Accounts, News};
+use keeper::When;
+
+pub struct State {
+    pub accounts: Accounts,
+    pub leases: LeaseState,
+    pub eventlog: EventLogState,
+}
+
+impl State {
+    pub fn new() -> State {
+        State {
+            accounts: Accounts::new(),
+            leases: LeaseState::default(),
+            eventlog: EventLogState::default(),
+        }
+    }
+}
+
+/// `line` starts with what is asked, the time, and how long a reading counts, both in seconds.
+pub fn reply(state: &mut State, line: &str) -> Result<String, String> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    let [verb, now, max_age, rest @ ..] = fields.as_slice() else {
+        return Err("a request is not readable".to_string());
+    };
+    let now = text::seconds(now)?;
+    let now_ns = text::nanos(now);
+    if verb.starts_with("lease_") {
+        return lease_requests::reply(&mut state.leases, now_ns, verb, rest);
+    }
+    if verb.starts_with("eventlog_") {
+        return eventlog_requests::reply(&mut state.eventlog, verb, rest);
+    }
+    let accounts = &mut state.accounts;
+    let when = When { now: now_ns, oldest: text::nanos(now - text::seconds(max_age)?) };
+    match (*verb, rest) {
+        ("ticket", []) => {
+            let ticket = accounts.ticket(when.now).ok_or_else(used_up)?;
+            Ok(format!("{} {}", ticket.number(), ticket.asked()))
+        }
+        ("open", [name, answer @ ..]) => {
+            if accounts.open(name.to_string(), when, text::answer(answer)?) { Ok(String::new()) } else { Err(used_up()) }
+        }
+        ("close", [name]) => done(accounts.close(&name.to_string()), name),
+        ("learn", [name, ticket, reach, family, answer @ ..]) => {
+            tell(accounts, when, name, ticket, text::learnt(reach, family, answer)?)
+        }
+        ("token", [name, ticket, kind]) => {
+            let (number, asked) = text::ticket(ticket)?;
+            let same = match *kind {
+                "same" => true,
+                "new" => false,
+                _ => return Err(format!("no token kind {kind}")),
+            };
+            if accounts.offer(&name.to_string(), when, number, asked, same) {
+                Ok(format!("take\t{}", find(accounts, name)?.token_since))
+            } else {
+                Ok("keep".to_string())
+            }
+        }
+        ("holds_token", [name, stamp]) => {
+            let gen_stamp = stamp.parse::<u64>().map_err(|_| format!("no token stamp {stamp}"))?;
+            Ok(if accounts.holds_token_gen(&name.to_string(), when, gen_stamp) { "yes" } else { "no" }.to_string())
+        }
+        ("cool_down", [name, ticket, until]) => tell(accounts, when, name, ticket, News::TurnedAway(text::time(until)?)),
+        ("tried", [name, ticket, question, outcome]) => {
+            tell(accounts, when, name, ticket, News::Tried(text::question(question)?, text::worked(outcome)?))
+        }
+        ("poll_due", [name, ttl]) => {
+            let ttl = text::nanos(text::seconds(ttl)?);
+            Ok(text::written(find(accounts, name)?.poll_due(ttl)))
+        }
+        ("login_due", [name]) => Ok(text::written(find(accounts, name)?.login_due())),
+        ("show", [name]) => Ok(text::standing(&find(accounts, name)?.known.notes, when, false)),
+        ("show_for_use", [name]) => Ok(text::standing(&find(accounts, name)?.known.notes, when, true)),
+        ("cooldown", [name]) => Ok(text::cooldown(&find(accounts, name)?.known.notes, when)),
+        _ => Err("a request is not readable".to_string()),
+    }
+}
+
+fn tell(accounts: &mut Accounts, when: When, name: &str, ticket: &str, news: News) -> Result<String, String> {
+    let (number, asked) = text::ticket(ticket)?;
+    done(accounts.tell(&name.to_string(), when, number, asked, news), name)
+}
+
+fn used_up() -> String {
+    "no numbers are left".to_string()
+}
+
+fn done(done: bool, name: &str) -> Result<String, String> {
+    if done { Ok(String::new()) } else { Err(format!("no such ticket or account {name}")) }
+}
+
+fn find<'a>(accounts: &'a Accounts, name: &str) -> Result<&'a Account, String> {
+    accounts.find(&name.to_string()).ok_or_else(|| format!("no account {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `request` is what is asked, and what follows the times, with bars for tabs.
+    fn told(accounts: &mut State, now: u32, request: &str) -> Result<String, String> {
+        let request = request.replace('|', "\t");
+        let (verb, rest) = match request.split_once('\t') {
+            None => (request.as_str(), String::new()),
+            Some((verb, rest)) => (verb, format!("\t{rest}")),
+        };
+        reply(accounts, &format!("{verb}\t{now}\t1000{rest}")).map(|reply| reply.replace('\t', "|"))
+    }
+
+    fn tell(accounts: &mut State, now: u32, request: &str) -> String {
+        told(accounts, now, request).unwrap()
+    }
+
+    fn opened() -> State {
+        let mut accounts = State::new();
+        tell(&mut accounts, 5000, "open|a|unknown|||");
+        accounts
+    }
+
+    fn learnt(accounts: &mut State, now: u32, look: &str, answer: &str) {
+        let ticket = tell(accounts, now, "ticket");
+        tell(accounts, now, &format!("learn|a|{ticket}|{look}|{answer}"));
+    }
+
+    #[test]
+    fn an_account_stands_as_it_was_told() {
+        for answer in [
+            "unknown|||",
+            "healthy|||5000.25",
+            "rate_limited||\"slow\"|5000.25|limit||6000.5",
+            "rate_limited||\"slow\"|",
+            "needs_login||\"gone\"|",
+            "error||\"down\"|",
+            "error|persistent|\"shut\"|5000.25|limit|\"f\"|6e3|usage||five_hour|0.10||usage|\"f\"|seven_day|1.0|7e3",
+        ] {
+            let mut accounts = opened();
+            learnt(&mut accounts, 5001, "nothing|", answer);
+            assert!(tell(&mut accounts, 5002, "show|a") == answer);
+        }
+    }
+
+    #[test]
+    fn a_late_answer_changes_nothing_newer() {
+        let mut accounts = opened();
+        let old = tell(&mut accounts, 5001, "ticket");
+        learnt(&mut accounts, 5002, "nothing|", "needs_login|||");
+        tell(&mut accounts, 5003, &format!("learn|a|{old}|account||healthy|||5003"));
+        assert!(tell(&mut accounts, 5003, "show|a") == "needs_login|||5003");
+        learnt(&mut accounts, 5004, "account|", "healthy|||5004");
+        assert!(tell(&mut accounts, 5004, "show|a") == "healthy|||5004");
+    }
+
+    #[test]
+    fn a_late_older_token_is_not_taken() {
+        let mut accounts = opened();
+        let old = tell(&mut accounts, 5001, "ticket");
+        let new = tell(&mut accounts, 5002, "ticket");
+        let mid_rejected = tell(&mut accounts, 5002, "ticket");
+        let same_later = tell(&mut accounts, 5003, "ticket");
+        let replaced = tell(&mut accounts, 5004, "ticket");
+        let take1 = tell(&mut accounts, 5003, &format!("token|a|{new}|new"));
+        let gen1 = take1.strip_prefix("take|").unwrap();
+        assert!(tell(&mut accounts, 5003, &format!("holds_token|a|{gen1}")) == "yes");
+        let old_num = old.split_once(' ').unwrap().0;
+        let mid_num = mid_rejected.split_once(' ').unwrap().0;
+        assert!(tell(&mut accounts, 5003, &format!("holds_token|a|{old_num}")) == "no");
+        let take_same = tell(&mut accounts, 5003, &format!("token|a|{same_later}|same"));
+        assert!(take_same == format!("take|{gen1}"));
+        assert!(tell(&mut accounts, 5003, &format!("holds_token|a|{gen1}")) == "yes");
+        assert!(tell(&mut accounts, 5003, &format!("token|a|{mid_rejected}|new")) == "keep");
+        assert!(tell(&mut accounts, 5003, &format!("holds_token|a|{mid_num}")) == "no");
+        assert!(tell(&mut accounts, 5004, &format!("token|a|{old}|new")) == "keep");
+        let take2 = tell(&mut accounts, 5004, &format!("token|a|{replaced}|new"));
+        let gen2 = take2.strip_prefix("take|").unwrap();
+        assert!(gen2 != gen1);
+        assert!(tell(&mut accounts, 5004, &format!("holds_token|a|{gen1}")) == "no");
+        assert!(tell(&mut accounts, 5004, &format!("holds_token|a|{gen2}")) == "yes");
+        learnt(&mut accounts, 5004, "nothing|", "needs_login|||");
+        assert!(tell(&mut accounts, 5004, &format!("holds_token|a|{gen2}")) == "no");
+        learnt(&mut accounts, 5005, "account|", "healthy|||");
+        assert!(tell(&mut accounts, 5005, &format!("holds_token|a|{gen2}")) == "yes");
+        assert!(tell(&mut accounts, 5005, "close|a").is_empty());
+        assert!(tell(&mut accounts, 5005, &format!("holds_token|a|{gen2}")) == "no");
+        assert!(tell(&mut accounts, 5005, &format!("token|a|{replaced}|new")) == "keep");
+        tell(&mut accounts, 5006, "open|a|unknown|||");
+        assert!(tell(&mut accounts, 5007, &format!("holds_token|a|{gen2}")) == "no");
+        assert!(tell(&mut accounts, 5007, &format!("token|a|{replaced}|new")) == "keep");
+    }
+
+    #[test]
+    fn a_check_clears_only_what_it_looks_at() {
+        for (look, left) in [
+            ("nothing|", "|limit|\"f\"|6000|usage||five_hour|0.4|"),
+            ("quota|\"g\"", "|limit|\"f\"|6000|usage||five_hour|0.4|"),
+            ("quota|\"f\"", "|usage||five_hour|0.4|"),
+            ("windows|", "|limit|\"f\"|6000"),
+            ("account|", ""),
+        ] {
+            let mut accounts = opened();
+            learnt(&mut accounts, 5001, "nothing|", "healthy||||limit|\"f\"|6000|usage||five_hour|0.4|");
+            learnt(&mut accounts, 5002, look, "healthy|||");
+            assert!(tell(&mut accounts, 5003, "show|a") == format!("healthy|||{left}"));
+        }
+    }
+
+    #[test]
+    fn a_verified_login_lets_the_account_in() {
+        let mut accounts = opened();
+        learnt(&mut accounts, 5001, "nothing|", "healthy||||limit||6000");
+        let ticket = tell(&mut accounts, 5002, "ticket");
+        tell(&mut accounts, 5002, &format!("cool_down|a|{ticket}|5900"));
+        assert!(tell(&mut accounts, 5002, "cooldown|a") == "5900");
+        let ticket = tell(&mut accounts, 5003, "ticket");
+        tell(&mut accounts, 5004, &format!("learn|a|{ticket}|login||unknown|||"));
+        assert!(tell(&mut accounts, 5004, "cooldown|a") == "");
+        assert!(tell(&mut accounts, 5004, "show|a") == "rate_limited||||limit||6000");
+    }
+
+    #[test]
+    fn a_request_that_was_turned_away_limits_only_use() {
+        for (answer, until, shown, for_use) in [
+            ("healthy|||", "5900", "healthy|||", "healthy||||limit||5900"),
+            ("healthy||||limit||6000", "5900", "rate_limited||||limit||6000", "rate_limited||||limit||6000"),
+            ("healthy||||limit||5800", "5900", "rate_limited||||limit||5800", "rate_limited||||limit||5900"),
+            ("rate_limited|||", "5900", "rate_limited|||", "rate_limited||||limit||5900"),
+        ] {
+            let mut accounts = opened();
+            learnt(&mut accounts, 5001, "nothing|", answer);
+            let ticket = tell(&mut accounts, 5002, "ticket");
+            tell(&mut accounts, 5002, &format!("cool_down|a|{ticket}|{until}"));
+            assert!(tell(&mut accounts, 5003, "show|a") == shown);
+            assert!(tell(&mut accounts, 5003, "show_for_use|a") == for_use);
+        }
+    }
+
+    #[test]
+    fn a_shorter_limit_does_not_end_a_longer_one() {
+        let mut accounts = opened();
+        learnt(&mut accounts, 5001, "nothing|", "healthy||||limit||6000");
+        learnt(&mut accounts, 5002, "nothing|", "healthy||||limit||5500");
+        assert!(tell(&mut accounts, 5003, "show|a") == "rate_limited||||limit||6000");
+    }
+
+    #[test]
+    fn what_ends_is_forgotten() {
+        let mut accounts = opened();
+        for now in 0..5 {
+            let now = 5001 + 2 * now;
+            learnt(&mut accounts, now, "nothing|", &format!("unknown||||limit|{now}|{}", now + 1));
+            assert!(accounts.accounts.find(&"a".to_string()).unwrap().known.notes.len() == 2);
+        }
+        learnt(&mut accounts, 6000, "nothing|", "healthy|||0");
+        assert!(tell(&mut accounts, 6000, "show|a") == "unknown|||");
+    }
+
+    #[test]
+    fn answers_of_one_moment_count_in_the_order_of_their_questions() {
+        for early in [5001, 4000] {
+            let mut accounts = opened();
+            let first = tell(&mut accounts, early, "ticket");
+            let second = tell(&mut accounts, early, "ticket");
+            for (ticket, used) in [(second, "0.7"), (first, "0.2")] {
+                let answer = format!("healthy|||{early}|usage||five_hour|{used}|9000");
+                tell(&mut accounts, early, &format!("learn|a|{ticket}|nothing||{answer}"));
+            }
+            assert!(tell(&mut accounts, early, "show|a").contains("0.7"));
+        }
+    }
+
+    #[test]
+    fn the_wait_doubles_with_each_failure_up_to_a_limit() {
+        for (question, first, most) in [("poll", 300, 3600), ("login", 30, 600)] {
+            let mut accounts = opened();
+            let due = if question == "poll" { "poll_due|a|300" } else { "login_due|a" };
+            let mut wait = first;
+            for now in 5001..5010 {
+                let ticket = tell(&mut accounts, now, "ticket");
+                tell(&mut accounts, now, &format!("tried|a|{ticket}|{question}|failed"));
+                assert!(tell(&mut accounts, now, due) == format!("{}", now + wait));
+                wait = (2 * wait).min(most);
+            }
+            tell(&mut accounts, 5010, "open|a|unknown|||");
+            assert!(tell(&mut accounts, 5010, due).parse::<f64>().unwrap() <= 5010.0);
+        }
+    }
+
+    #[test]
+    fn a_late_answer_does_not_change_when_to_ask_again() {
+        for (outcome, late, due) in [("failed", "worked", "5302"), ("worked", "failed", "5302")] {
+            let mut accounts = opened();
+            let old = tell(&mut accounts, 5001, "ticket");
+            let new = tell(&mut accounts, 5002, "ticket");
+            tell(&mut accounts, 5002, &format!("tried|a|{new}|poll|{outcome}"));
+            tell(&mut accounts, 5003, &format!("tried|a|{old}|poll|{late}"));
+            assert!(tell(&mut accounts, 5003, "poll_due|a|300") == due);
+            let next = tell(&mut accounts, 5004, "ticket");
+            tell(&mut accounts, 5004, &format!("tried|a|{next}|poll|worked"));
+            assert!(tell(&mut accounts, 5004, "poll_due|a|300") == "5304");
+        }
+    }
+
+    #[test]
+    fn a_damaged_request_is_refused_and_changes_nothing() {
+        let mut accounts = opened();
+        let ticket = tell(&mut accounts, 5001, "ticket");
+        for request in [
+            "",
+            "none",
+            "show",
+            "show|b",
+            "close|b",
+            "open|a|unknown||",
+            &format!("learn|a|{ticket}|sign_in||healthy|||"),
+            &format!("learn|a|{ticket}|nothing||well|||"),
+            &format!("learn|a|{ticket}|nothing||healthy|||soon"),
+            &format!("learn|a|{ticket}|nothing||healthy||||limit|f"),
+            &format!("learn|a|{ticket}|nothing||healthy||||usage||day|0|0"),
+            &format!("learn|b|{ticket}|nothing||healthy|||"),
+            &format!("cool_down|a|{ticket}|"),
+            &format!("tried|a|{ticket}|poll|well"),
+            &format!("tried|a|{ticket}|probe|worked"),
+            &format!("tried|b|{ticket}|poll|worked"),
+            "poll_due|a|soon",
+            "login_due|b",
+        ] {
+            assert!(told(&mut accounts, 5001, request).is_err());
+        }
+        assert!(tell(&mut accounts, 5001, "show|a") == "unknown|||");
+        assert!(reply(&mut accounts, "show\t5001").is_err());
+        assert!(reply(&mut accounts, "show\tnow\t1000\ta").is_err());
+    }
+}

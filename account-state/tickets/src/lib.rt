@@ -1,0 +1,161 @@
+//! Numbers questions in the order in which they are asked, and tells which moment an answer speaks for.
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Rattle.lists.specs use In };
+
+/// Permission to ask one question at `asked`. Only a `Counter` makes one.
+#[derive(Copy, Clone)]
+pub struct Ticket {
+    number: u64,
+    asked: u64,
+}
+
+impl Ticket {
+    pub fn number(self) -> u64
+        ensures { result ≡ self.number }
+    {
+        self.number
+    }
+
+    pub fn asked(self) -> u64
+        ensures { result ≡ self.asked }
+    {
+        self.asked
+    }
+}
+
+/// Numbers are nanoseconds where the clock allows it, so that they compare with the times of readings.
+#[derive(Drop)]
+pub struct Counter {
+    last: u64,
+}
+
+impl Counter {
+    pub fn new() -> Counter
+        ensures { result.last ≡ 0 }
+    {
+        Counter { last: 0 }
+    }
+
+    /// Returns a ticket with a number above all earlier ones, or `None` when the numbers are used up.
+    pub fn ticket(&mut self, now: u64) -> Option<Ticket>
+        ensures above { (ticket : types.Ticket) → result ≡ Some ticket → (self.old.last < ticket.number) × (ticket.asked ≡ now) × (now ≤ ticket.number) }
+        ensures last { (ticket : types.Ticket) → result ≡ Some ticket → self.new.last ≡ ticket.number }
+        ensures kept { self.old.last ≤ self.new.last }
+        ensures none { result ≡ None → (self.old.last ≡ 2 ^ 64 - 1) × (self.new.last ≡ self.old.last) }
+    {
+        match self.last.checked_add(1) {
+            None => None,
+            Some(next) => {
+                let number = if next < now { now } else { next };
+                self.last = number;
+                Some(Ticket { number, asked: now })
+            }
+        }
+    }
+
+    /// Returns the ticket written as these two numbers, or `None` if the counter cannot have made it. A lower number that
+    /// was never given out is not noticed; an answer with it only counts as older.
+    pub fn recall(&self, number: u64, asked: u64) -> Option<Ticket>
+        ensures none { result ≡ None → (self.now.last < number) ⊎ (number < asked) }
+        ensures some {
+            (ticket : types.Ticket) → result ≡ Some ticket
+                → (ticket.number ≡ number) × (ticket.asked ≡ asked) × (number ≤ self.now.last) × (asked ≤ number)
+        }
+    {
+        if number <= self.last && asked <= number {
+            Some(Ticket { number, asked })
+        } else {
+            None
+        }
+    }
+}
+
+/// A provider's reading, made at `read`, and the moment for which it was first taken in.
+#[derive(Copy, Clone)]
+pub struct Reading {
+    pub read: u64,
+    pub seen: u64,
+}
+
+/// The readings taken in since `start`. Those made before `floor` no longer count.
+#[derive(Drop)]
+pub struct Memory {
+    pub start: u64,
+    pub floor: u64,
+    pub heard: Vec<Reading>,
+}
+
+fn dated(memory: &Memory, floor: u64, ticket: Ticket, read: u64) -> u64
+    requires { specs.Sound memory.now × (memory.now.start ≤ ticket.number) × (memory.now.floor ≤ floor) }
+    ensures bounds { (memory.now.start ≤ result) × (result ≤ ticket.number) }
+    ensures again { (seen : ℕ) → memory.now.start ≤ seen → specs.Remembers memory.now read seen → result ≤ seen }
+    ensures exact { specs.Dates memory.now floor ticket read result }
+{
+    if read < floor {
+        return memory.start;
+    }
+    let mut seen = if ticket.number < read { ticket.number } else { memory.start.max(read) };
+    for i in 0..memory.heard.len() {
+        let old = memory.heard[i];
+        if old.read == read && old.seen < seen {
+            seen = old.seen;
+        }
+    }
+    seen
+}
+
+/// Leaves out the readings made before `floor` and the one made at `read`.
+fn without(mut heard: Vec<Reading>, floor: u64, read: u64) -> Vec<Reading>
+    ensures {
+        ((old : types.Reading) → In result old → In heard old × (floor ≤ old.read) × (old.read ≡ read → ⊥))
+            × ((old : types.Reading) → In heard old → In result old ⊎ (old.read < floor) ⊎ (old.read ≡ read))
+    }
+{
+    heard.retain(|old: &Reading| -> bool
+        ensures { result ≡ true ↔ (floor.now ≤ old.now.read) × (old.now.read ≢ read.now) }
+    {
+        floor <= old.read && old.read != read
+    });
+    heard
+}
+
+/// Returns the ticket's number for a reading made for this question, and `first` for one made before it.
+fn spoken(ticket: Ticket, read: u64, first: u64) -> u64
+    requires { first ≤ ticket.number }
+    ensures bounds { (first ≤ result) × (result ≤ ticket.number) }
+    ensures old { read < ticket.asked → result ≡ first }
+    ensures new { ticket.asked ≤ read → result ≡ ticket.number }
+{
+    if ticket.asked <= read { ticket.number } else { first }
+}
+
+impl Memory {
+    pub fn open(ticket: Ticket) -> Memory
+        ensures sound { specs.Sound result }
+        ensures start { result.start ≡ ticket.number }
+        ensures empty { (result.floor ≡ 0) × (result.heard ≡ []) }
+    {
+        Memory { start: ticket.number, floor: 0, heard: Vec::new() }
+    }
+
+    /// Returns the moment that an answer speaks for, and the memory with its reading. `read` is when the provider made it.
+    /// Readings from before `oldest` are forgotten, so such a reading speaks only for the start, unless it was made after the
+    /// question.
+    pub fn hear(self, ticket: Ticket, read: Option<u64>, oldest: u64) -> (u64, Memory)
+        requires { specs.Sound self × (self.start ≤ ticket.number) }
+        ensures { specs.Heard self ticket read oldest result.0 result.1 }
+    {
+        match read {
+            None => (ticket.number, self),
+            Some(read) => {
+                let floor = self.floor.max(oldest);
+                let first = dated(&self, floor, ticket, read);
+                let mut heard = without(self.heard, floor, read);
+                heard.push(Reading { read, seen: first });
+                (spoken(ticket, read, first), Memory { start: self.start, floor, heard })
+            }
+        }
+    }
+}

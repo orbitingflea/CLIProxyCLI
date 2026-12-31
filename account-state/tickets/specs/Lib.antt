@@ -1,0 +1,51 @@
+from RattleGenerated.Prelude use None, min, max, Option, Some, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.lists.specs use In
+from Rattle.tickets.types use Memory, Reading, Ticket
+
+abbrev pub Sound : Memory → Type 0
+Sound memory = (old : Reading) → In memory.heard old → memory.start ≤ old.seen
+
+-- The reading made at `read` was taken in for `seen` or an earlier moment, or it is so old that it is forgotten.
+abbrev pub Remembers : Memory → ℕ → ℕ → Type 0
+Remembers memory read seen =
+  (read < memory.floor) ⊎ ((old : Reading) × In memory.heard old × (old.read ≡ read) × (old.seen ≤ seen))
+
+abbrev pub Reached : Memory → Ticket → ℕ → ℕ → Type 0
+Reached memory ticket made first =
+  (first ≡ min ticket.number (max memory.start made))
+    ⊎ ((old : Reading) × In memory.heard old × (old.read ≡ made) × (old.seen ≡ first))
+
+-- The moment for which a reading made at `made` is taken in: the earliest one known, or the start if it is too old to know.
+abbrev pub Dates : Memory → ℕ → Ticket → ℕ → ℕ → Type 0
+Dates memory floor ticket made first =
+  (made < floor → first ≡ memory.start)
+    × (floor ≤ made → (first ≤ min ticket.number (max memory.start made))
+      × ((old : Reading) → In memory.heard old → old.read ≡ made → first ≤ old.seen)
+      × Reached memory ticket made first)
+
+-- What an answer speaks for, and what is remembered of it.
+abbrev pub Notes : Memory → Ticket → Option ℕ → ℕ → ℕ → Memory → Type 0
+Notes before ticket None oldest seen after = (seen ≡ ticket.number) × (after ≡ before)
+Notes before ticket (Some made) oldest seen after =
+  (after.floor ≡ max before.floor oldest)
+    × ((first : ℕ) × Dates before after.floor ticket made first
+      × (made < ticket.asked → seen ≡ first)
+      × (ticket.asked ≤ made → seen ≡ ticket.number)
+      × ((old : Reading) → In after.heard old
+        → (In before.heard old × (after.floor ≤ old.read) × (old.read ≡ made → ⊥)) ⊎ (old ≡ record { read = made; seen = first; })))
+
+-- Duty of the caller, which nothing here can check: it takes the ticket before it sends the question.
+-- Outside assumption: `read` is when the provider made the reading, by the clock that numbers the tickets.
+--
+-- An answer never speaks for a moment after its question. If its reading was made before the question, it speaks for no
+-- later moment than the reading did before. What was remembered stays remembered.
+abbrev pub Heard : Memory → Ticket → Option ℕ → ℕ → ℕ → Memory → Type 0
+Heard before ticket read oldest seen after =
+  Sound after
+    × (after.start ≡ before.start)
+    × (before.start ≤ seen)
+    × (seen ≤ ticket.number)
+    × ((made : ℕ) → read ≡ Some made → Remembers after made seen)
+    × ((made : ℕ) → read ≡ Some made → made < ticket.asked → (past : ℕ) → before.start ≤ past → Remembers before made past → seen ≤ past)
+    × ((made past : ℕ) → before.start ≤ past → Remembers before made past → Remembers after made past)
+    × Notes before ticket read oldest seen after

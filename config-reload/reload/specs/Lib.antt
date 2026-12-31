@@ -1,0 +1,351 @@
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, true, ℕ, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.reload.types use
+    Abort, Aborted, Activate, AddProxy, Answer, ApplyPolicy, Begin, Begun, Bind, BootProxy, Booted, Bound,
+    CloseBound, Commit, Committed, Deactivated, Deliver, Detached, Done, Event, FinishNotice, Keep, NoChange,
+    NoNotice, NoProxyChange, PrepareProxy, Prepared, ProxyAdded, ProxyCommit, ProxyRollback, ProxySlot,
+    PublishNotice, Refused, RegisterPool, Registered, RemoveProxy, RestoreServing, Serving, Stop, Stopped,
+    Stopping, Store, TakeNotice, Tx
+from native.List use get_elem?
+
+-- Proven rules: `Means` gives the safety contracts of each event (and progress for `RegisterPool`,
+-- `Begin`, `PublishNotice`, `TakeNotice`, and `FinishNotice`), `Steady` what no event can undo,
+-- `DeliveringKept` what survives until `FinishNotice`, and `proofs/Story.antt` multi-step theorems
+-- over arbitrary sequences of events.
+--
+-- Internal duties (our Python wrapper `src/cliproxycli/config_store.py`,
+-- `src/cliproxycli/daemon/server.py`, `src/cliproxycli/daemon/cli.py`, and `config-reload/program/`):
+-- - Serialize reload transactions and pool/proxy registration under `ConfigStore.reload_lock` and
+--   route every hot reload through `ConfigStore`.
+-- - Finish all fallible checks (parsing, adapter setup, binding new proxy listeners without
+--   accepting connections) before calling `commit`.
+-- - Store `_pending_notices[seq]` and apply proxy commit orders before calling `publish_notice(seq)`,
+--   and deliver notices via `take_notice` / `finish_notice` (calling `finish_notice` in `finally`)
+--   after releasing `reload_lock`.
+-- - Strictly obey every proxy directive (`bind`, `activate`, `apply`, `close`/`deactivated`,
+--   `restore`), never accepting connections before `commit`, and never re-entering `ConfigStore`
+--   from commit callbacks or proxy directives.
+-- - Exit the daemon non-zero if the resident `cliproxycli-config-reload` process exits unexpectedly.
+--
+-- Outside assumptions: one daemon uses a state directory at a time, what the disk reported as saved is
+-- still there after a restart, and reload counters stay below `MAX_ID = 2^62 - 1`.
+
+abbrev pub At : Store → ℕ → ProxySlot → Type 0
+At store idx slot = get_elem? store.proxies idx ≡ Some slot
+
+-- Every slot other than `idx` stays identical between `old` and `new`.
+abbrev pub OtherSlotsSame : Store → Store → ℕ → Type 0
+OtherSlotsSame old new idx =
+  (other : ℕ) → other ≢ idx → get_elem? new.proxies other ≡ get_elem? old.proxies other
+
+-- Notification state is unchanged between `old` and `new`.
+abbrev pub NoticesSame : Store → Store → Type 0
+NoticesSame old new =
+  (new.committed_seq ≡ old.committed_seq)
+    × (new.ready_seq ≡ old.ready_seq)
+    × (new.delivered_seq ≡ old.delivered_seq)
+    × (new.delivering_seq ≡ old.delivering_seq)
+
+-- Core reload and proxy state is unchanged between `old` and `new`.
+abbrev pub ReloadCoreSame : Store → Store → Type 0
+ReloadCoreSame old new =
+  (new.active_version ≡ old.active_version)
+    × (new.next_tx_id ≡ old.next_tx_id)
+    × (new.next_bound_id ≡ old.next_bound_id)
+    × (new.proxies ≡ old.proxies)
+    × (new.tx ≡ old.tx)
+
+-- Monotonic progress of version, ids, notification counters, and every existing slot's generation.
+abbrev pub Steady : Store → Store → Type 0
+Steady old new =
+  (old.active_version ≤ new.active_version)
+    × (old.next_tx_id ≤ new.next_tx_id)
+    × (old.next_bound_id ≤ new.next_bound_id)
+    × (old.committed_seq ≤ new.committed_seq)
+    × (old.ready_seq ≤ new.ready_seq)
+    × (old.delivered_seq ≤ new.delivered_seq)
+    × ((idx : ℕ) (old_s : ProxySlot) → At old idx old_s →
+        (new_s : ProxySlot) × At new idx new_s × (old_s.gen_id ≤ new_s.gen_id))
+
+-- Every proxy slot satisfies positive generation and committed-version safety.
+abbrev pub SlotSafe : ProxySlot → ℕ → Option Tx → Type 0
+SlotSafe slot active_ver tx =
+  (0 < slot.gen_id)
+    × ((v b : ℕ) → slot.state ≡ Serving v b → v ≤ active_ver)
+    × ((v b : ℕ) → slot.state ≡ Stopping v b → (v ≤ active_ver) × (tx ≢ None))
+    × ((v b : ℕ) → slot.state ≡ Bound v b → tx ≢ None)
+
+-- Every proxy in the store never serves an uncommitted configuration version.
+abbrev pub NeverPremature : Store → Type 0
+NeverPremature store =
+  (idx v b : ℕ) (slot : ProxySlot)
+    → At store idx slot
+    → slot.state ≡ Serving v b
+    → v ≤ store.active_version
+
+-- No proxy slot is in a transient half-committed state (`Bound` or `Stopping`).
+abbrev pub NoTransientSlots : Store → Type 0
+NoTransientSlots store =
+  (idx v b : ℕ) (slot : ProxySlot)
+    → At store idx slot
+    → (slot.state ≢ Bound v b) × (slot.state ≢ Stopping v b)
+
+-- Notification cursor safety invariant.
+abbrev pub NoticesSafe : Store → Type 0
+NoticesSafe store =
+  (store.delivered_seq ≤ store.ready_seq)
+    × (store.ready_seq ≤ store.committed_seq)
+    × (store.committed_seq ≤ 4611686018427387903)
+    × ((s : ℕ) → store.delivering_seq ≡ Some s →
+        (s ≡ store.delivered_seq + 1) × (s ≤ store.ready_seq))
+
+-- An in-flight notification delivery stays in flight until `FinishNotice s`.
+abbrev pub DeliveringKept : Event → Store → Store → Type 0
+DeliveringKept event old new =
+  (s : ℕ) → event ≢ FinishNotice s → old.delivering_seq ≡ Some s → new.delivering_seq ≡ Some s
+
+-- Pure specification of committing one proxy slot and its emitted directive.
+unfoldable pub commit-slot : ProxySlot → ℕ → ProxySlot
+commit-slot slot new_ver = record {
+  gen_id = slot.gen_id;
+  state = elim slot.state [
+    | Detached ↦ Detached
+    | Bound _ b ↦ Serving new_ver b
+    | Stopping _ _ ↦ Stopped
+    | Serving _ b ↦ Serving new_ver b
+    | Stopped ↦ Stopped
+  ];
+  prepared_tx = slot.prepared_tx;
+}
+
+unfoldable pub commit-action : ProxySlot → Bool → ProxyCommit
+commit-action slot changed = elim slot.state [
+  | Detached ↦ NoChange
+  | Bound _ b ↦ Activate b
+  | Stopping _ _ ↦ Deactivated
+  | Serving _ b ↦ elim changed [ | true ↦ ApplyPolicy b | false ↦ NoChange ]
+  | Stopped ↦ NoChange
+]
+
+unfoldable pub commit-slots : List ProxySlot → ℕ → List ProxySlot
+commit-slots [] _ = []
+commit-slots (s ∷ rest) new_ver = commit-slot s new_ver ∷ commit-slots rest new_ver
+
+unfoldable pub commit-actions : List ProxySlot → Bool → List ProxyCommit
+commit-actions [] _ = []
+commit-actions (s ∷ rest) changed = commit-action s changed ∷ commit-actions rest changed
+
+-- Pure specification of aborting one proxy slot and its emitted rollback directive.
+unfoldable pub abort-slot : ProxySlot → ProxySlot
+abort-slot slot = record {
+  gen_id = slot.gen_id;
+  state = elim slot.state [
+    | Detached ↦ Detached
+    | Bound _ _ ↦ Stopped
+    | Stopping v b ↦ Serving v b
+    | Serving v b ↦ Serving v b
+    | Stopped ↦ Stopped
+  ];
+  prepared_tx = slot.prepared_tx;
+}
+
+unfoldable pub abort-action : ProxySlot → ProxyRollback
+abort-action slot = elim slot.state [
+  | Detached ↦ NoChange
+  | Bound _ b ↦ CloseBound b
+  | Stopping _ b ↦ RestoreServing b
+  | Serving _ _ ↦ NoChange
+  | Stopped ↦ NoChange
+]
+
+unfoldable pub abort-slots : List ProxySlot → List ProxySlot
+abort-slots [] = []
+abort-slots (s ∷ rest) = abort-slot s ∷ abort-slots rest
+
+unfoldable pub abort-actions : List ProxySlot → List ProxyRollback
+abort-actions [] = []
+abort-actions (s ∷ rest) = abort-action s ∷ abort-actions rest
+
+-- Per-event behavioral specifications.
+abbrev pub RegisterPoolMeans : Store → Answer → Store → Type 0
+RegisterPoolMeans old ans new =
+  (new ≡ old)
+    × (old.tx ≡ None → ans ≡ Registered old.active_version)
+    × (old.tx ≢ None → ans ≡ Refused)
+
+abbrev pub AddProxyMeans : Store → Answer → Store → Type 0
+AddProxyMeans old ans new =
+  NoticesSame old new
+    × (new.active_version ≡ old.active_version)
+    × (new.tx ≡ old.tx)
+    × (old.tx ≢ None → (ans ≡ Refused) × (new ≡ old))
+    × (ans ≡ Refused → new ≡ old)
+    × ((idx g : ℕ) → ans ≡ ProxyAdded idx g →
+        (old.tx ≡ None)
+          × (slot : ProxySlot) × At new idx slot
+          × (slot.gen_id ≡ g) × (0 < g) × (slot.state ≡ Stopped)
+          × ((old_s : ProxySlot) → At old idx old_s → (old_s.state ≡ Detached) × (old_s.gen_id < g))
+          × OtherSlotsSame old new idx)
+
+abbrev pub RemoveProxyMeans : Store → ℕ → ℕ → Answer → Store → Type 0
+RemoveProxyMeans old idx gen_id ans new =
+  NoticesSame old new
+    × (new.active_version ≡ old.active_version)
+    × (new.tx ≡ old.tx)
+    × OtherSlotsSame old new idx
+    × (old.tx ≢ None → (ans ≡ Refused) × (new ≡ old))
+    × (ans ≡ Refused → new ≡ old)
+    × ((slot : ProxySlot) → At old idx slot → slot.gen_id ≢ gen_id → (ans ≡ Refused) × (new ≡ old))
+    × (ans ≡ Done →
+        (old.tx ≡ None)
+          × (old_s : ProxySlot) × At old idx old_s × (old_s.gen_id ≡ gen_id) × (old_s.state ≢ Detached)
+          × (slot : ProxySlot) × At new idx slot × (slot.state ≡ Detached) × (slot.gen_id ≡ gen_id))
+
+abbrev pub BootProxyMeans : Store → ℕ → ℕ → Answer → Store → Type 0
+BootProxyMeans old idx gen_id ans new =
+  NoticesSame old new
+    × (new.active_version ≡ old.active_version)
+    × (new.tx ≡ old.tx)
+    × OtherSlotsSame old new idx
+    × (old.tx ≢ None → (ans ≡ Refused) × (new ≡ old))
+    × (ans ≡ Refused → new ≡ old)
+    × ((slot : ProxySlot) → At old idx slot → slot.gen_id ≢ gen_id → (ans ≡ Refused) × (new ≡ old))
+    × ((b : ℕ) → ans ≡ Booted b →
+        (old.tx ≡ None)
+          × (old_s : ProxySlot) × At old idx old_s × (old_s.gen_id ≡ gen_id) × (old_s.state ≡ Stopped)
+          × (slot : ProxySlot) × At new idx slot × (slot.state ≡ Serving new.active_version b) × (slot.gen_id ≡ gen_id))
+
+abbrev pub BeginMeans : Store → ℕ → Bool → Answer → Store → Type 0
+BeginMeans old base_version changed ans new =
+  NoticesSame old new
+    × (new.active_version ≡ old.active_version)
+    × (new.proxies ≡ old.proxies)
+    × (old.tx ≢ None → (ans ≡ Refused) × (new ≡ old))
+    × (base_version ≢ old.active_version → (ans ≡ Refused) × (new ≡ old))
+    × (old.ready_seq ≢ old.committed_seq → (ans ≡ Refused) × (new ≡ old))
+    × (ans ≡ Refused → new ≡ old)
+    × (old.tx ≡ None → base_version ≡ old.active_version
+        → old.ready_seq ≡ old.committed_seq
+        → old.next_tx_id < 4611686018427387903
+        → old.active_version < 4611686018427387903
+        → old.committed_seq < 4611686018427387903
+        → (prop : ℕ) × (ans ≡ Begun (old.next_tx_id + 1) prop)
+            × (t : Tx) × (new.tx ≡ Some t) × (t.id ≡ old.next_tx_id + 1)
+            × (t.changed ≡ changed) × (t.proposed_version ≡ prop)
+            × (changed ≡ true → prop ≡ base_version + 1)
+            × (changed ≡ false → prop ≡ base_version))
+    × ((tid prop : ℕ) → ans ≡ Begun tid prop →
+        (old.tx ≡ None) × (base_version ≡ old.active_version)
+          × (old.ready_seq ≡ old.committed_seq)
+          × (t : Tx) × (new.tx ≡ Some t) × (t.id ≡ tid)
+          × (t.changed ≡ changed) × (t.proposed_version ≡ prop)
+          × (changed ≡ true → prop ≡ base_version + 1)
+          × (changed ≡ false → prop ≡ base_version))
+
+abbrev pub PrepareProxyMeans : Store → ℕ → ℕ → ℕ → Bool → Answer → Store → Type 0
+PrepareProxyMeans old tx_id idx gen_id want_proxy ans new =
+  NoticesSame old new
+    × (new.active_version ≡ old.active_version)
+    × (new.tx ≡ old.tx)
+    × OtherSlotsSame old new idx
+    × (ans ≡ Refused → new ≡ old)
+    × ((slot : ProxySlot) → At old idx slot → slot.gen_id ≢ gen_id → (ans ≡ Refused) × (new ≡ old))
+    × ((slot : ProxySlot) → At old idx slot → slot.state ≡ Detached → (ans ≡ Refused) × (new ≡ old))
+    × ((b : ℕ) → ans ≡ Prepared (Bind b) →
+        (t : Tx) × (new.tx ≡ Some t) × (t.id ≡ tx_id) × (want_proxy ≡ true)
+          × (old_s : ProxySlot) × At old idx old_s × (old_s.state ≡ Stopped) × (old_s.gen_id ≡ gen_id) × (old_s.prepared_tx ≢ tx_id)
+          × (slot : ProxySlot) × At new idx slot × (slot.state ≡ Bound t.proposed_version b) × (slot.gen_id ≡ gen_id) × (slot.prepared_tx ≡ tx_id))
+    × ((b : ℕ) → ans ≡ Prepared (Stop b) →
+        (t : Tx) × (new.tx ≡ Some t) × (t.id ≡ tx_id) × (want_proxy ≡ false)
+          × (v : ℕ) × (old_s : ProxySlot) × At old idx old_s × (old_s.state ≡ Serving v b) × (old_s.gen_id ≡ gen_id) × (old_s.prepared_tx ≢ tx_id)
+          × (new_s : ProxySlot) × At new idx new_s × (new_s.state ≡ Stopping v b) × (new_s.gen_id ≡ gen_id) × (new_s.prepared_tx ≡ tx_id))
+    × ((b : ℕ) → ans ≡ Prepared (Keep b) →
+        (t : Tx) × (new.tx ≡ Some t) × (t.id ≡ tx_id) × (want_proxy ≡ true)
+          × (v : ℕ) × (old_s : ProxySlot) × At old idx old_s × (old_s.state ≡ Serving v b) × (old_s.gen_id ≡ gen_id) × (old_s.prepared_tx ≢ tx_id)
+          × (new_s : ProxySlot) × At new idx new_s × (new_s.state ≡ Serving v b) × (new_s.gen_id ≡ gen_id) × (new_s.prepared_tx ≡ tx_id))
+    × (ans ≡ Prepared NoProxyChange →
+        (t : Tx) × (new.tx ≡ Some t) × (t.id ≡ tx_id) × (want_proxy ≡ false)
+          × (old_s : ProxySlot) × At old idx old_s × (old_s.state ≡ Stopped) × (old_s.gen_id ≡ gen_id) × (old_s.prepared_tx ≢ tx_id)
+          × (new_s : ProxySlot) × At new idx new_s × (new_s.state ≡ Stopped) × (new_s.gen_id ≡ gen_id) × (new_s.prepared_tx ≡ tx_id))
+
+abbrev pub CommitMeans : Store → ℕ → Answer → Store → Type 0
+CommitMeans old tx_id ans new =
+  (new.ready_seq ≡ old.ready_seq)
+    × (new.delivered_seq ≡ old.delivered_seq)
+    × (new.delivering_seq ≡ old.delivering_seq)
+    × (ans ≡ Refused → new ≡ old)
+    × ((idx : ℕ) (slot : ProxySlot) → At old idx slot → slot.state ≢ Detached → slot.prepared_tx ≢ tx_id → (ans ≡ Refused) × (new ≡ old))
+    × ((ver seq : ℕ) (actions : List ProxyCommit) → ans ≡ Committed ver seq actions →
+        (t : Tx) × (old.tx ≡ Some t) × (t.id ≡ tx_id) × (t.base_version ≡ old.active_version)
+          × ((idx : ℕ) (slot : ProxySlot) → At old idx slot → slot.state ≢ Detached → slot.prepared_tx ≡ tx_id)
+          × (new.tx ≡ None) × (new.active_version ≡ ver) × (ver ≡ t.proposed_version)
+          × (new.committed_seq ≡ seq) × (seq ≡ old.committed_seq + 1)
+          × (new.proxies ≡ commit-slots old.proxies ver)
+          × (actions ≡ commit-actions old.proxies t.changed))
+
+abbrev pub AbortMeans : Store → ℕ → Answer → Store → Type 0
+AbortMeans old tx_id ans new =
+  NoticesSame old new
+    × (new.active_version ≡ old.active_version)
+    × (ans ≡ Refused → new ≡ old)
+    × ((rbs : List ProxyRollback) → ans ≡ Aborted rbs →
+        (t : Tx) × (old.tx ≡ Some t) × (t.id ≡ tx_id)
+          × (new.tx ≡ None)
+          × (new.proxies ≡ abort-slots old.proxies)
+          × (rbs ≡ abort-actions old.proxies))
+
+abbrev pub PublishNoticeMeans : Store → ℕ → Answer → Store → Type 0
+PublishNoticeMeans old seq ans new =
+  ReloadCoreSame old new
+    × (new.committed_seq ≡ old.committed_seq)
+    × (new.delivered_seq ≡ old.delivered_seq)
+    × (new.delivering_seq ≡ old.delivering_seq)
+    × (ans ≡ Refused → new ≡ old)
+    × (old.tx ≢ None → (ans ≡ Refused) × (new ≡ old))
+    × (old.committed_seq ≤ old.ready_seq → (ans ≡ Refused) × (new ≡ old))
+    × (seq ≢ old.ready_seq + 1 → (ans ≡ Refused) × (new ≡ old))
+    × (old.tx ≡ None → old.ready_seq < old.committed_seq → seq ≡ old.ready_seq + 1 →
+        (ans ≡ Done) × (new.ready_seq ≡ seq))
+    × (ans ≡ Done →
+        (old.tx ≡ None) × (old.ready_seq < old.committed_seq)
+          × (seq ≡ old.ready_seq + 1) × (new.ready_seq ≡ seq))
+
+abbrev pub TakeNoticeMeans : Store → Answer → Store → Type 0
+TakeNoticeMeans old ans new =
+  ReloadCoreSame old new
+    × (new.committed_seq ≡ old.committed_seq)
+    × (new.ready_seq ≡ old.ready_seq)
+    × (new.delivered_seq ≡ old.delivered_seq)
+    × (old.delivering_seq ≢ None → (ans ≡ NoNotice) × (new ≡ old))
+    × (old.ready_seq ≤ old.delivered_seq → (ans ≡ NoNotice) × (new ≡ old))
+    × (old.delivering_seq ≡ None → old.delivered_seq < old.ready_seq →
+        (ans ≡ Deliver (old.delivered_seq + 1)) × (new.delivering_seq ≡ Some (old.delivered_seq + 1)))
+    × ((s : ℕ) → ans ≡ Deliver s →
+        (old.delivering_seq ≡ None) × (old.delivered_seq < old.ready_seq)
+          × (s ≡ old.delivered_seq + 1) × (0 < s) × (s ≤ old.ready_seq) × (s ≤ old.committed_seq)
+          × (new.delivering_seq ≡ Some s))
+
+abbrev pub FinishNoticeMeans : Store → ℕ → Answer → Store → Type 0
+FinishNoticeMeans old seq ans new =
+  ReloadCoreSame old new
+    × (new.committed_seq ≡ old.committed_seq)
+    × (new.ready_seq ≡ old.ready_seq)
+    × (old.delivering_seq ≢ Some seq → (ans ≡ Refused) × (new ≡ old))
+    × (old.delivering_seq ≡ Some seq →
+        (ans ≡ Done) × (new.delivered_seq ≡ seq) × (new.delivering_seq ≡ None))
+    × (ans ≡ Done →
+        (old.delivering_seq ≡ Some seq) × (new.delivered_seq ≡ seq) × (new.delivering_seq ≡ None))
+
+abbrev pub Means : Store → Event → Answer → Store → Type 0
+Means old event ans new = elim event [
+  | RegisterPool ↦ RegisterPoolMeans old ans new
+  | AddProxy ↦ AddProxyMeans old ans new
+  | RemoveProxy idx g ↦ RemoveProxyMeans old idx g ans new
+  | BootProxy idx g ↦ BootProxyMeans old idx g ans new
+  | Begin base chg ↦ BeginMeans old base chg ans new
+  | PrepareProxy tx idx g want ↦ PrepareProxyMeans old tx idx g want ans new
+  | Commit tx ↦ CommitMeans old tx ans new
+  | Abort tx ↦ AbortMeans old tx ans new
+  | PublishNotice seq ↦ PublishNoticeMeans old seq ans new
+  | TakeNotice ↦ TakeNoticeMeans old ans new
+  | FinishNotice seq ↦ FinishNoticeMeans old seq ans new
+]

@@ -1,0 +1,19 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use min, max, Some, length, ℕ, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.tickets.crate.given use dated-given
+from Rattle.tickets.specs use Reached
+from Rattle.tickets.types use Reading
+from native.List use get_elem?
+
+abbrev pub dated {𝓁} : dated-given {𝓁, _}
+dated = record {
+  loop-i = λ now.
+    (now.args.memory.now.start ≤ now.seen)
+      × (now.seen ≤ now.args.ticket.number)
+      × (now.i ≤ length now.args.memory.now.heard)
+      × ((j : ℕ) (old : Reading) → j < now.i → get_elem? now.args.memory.now.heard j ≡ Some old → old.read ≡ now.args.read → now.seen ≤ old.seen)
+      × (now.seen ≤ min now.args.ticket.number (max now.args.memory.now.start now.args.read))
+      × Reached now.args.memory.now now.args.ticket now.args.read now.seen;
+}

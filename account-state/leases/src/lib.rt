@@ -1,0 +1,597 @@
+//! The lease table: active leases, switch grace, tunnel wakes, and deduplicated switch emission.
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from RattleGenerated.Prelude use length };
+ghost { from native.List use get_elem? as item_at };
+ghost { from Rattle.lists.specs use In };
+ghost { from Rattle.leases.types use Done, Goes, Refused };
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Reason {
+    ClientRevoked,
+    AccountRemoved,
+    AccountDisabled,
+    ScopeChanged,
+    NeedsLogin,
+    AccountError,
+    RateLimited,
+    CutoffReached,
+    CredentialExpiring,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub reason: Reason,
+    pub deadline: Option<u64>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Live {
+    pub expires: u64,
+    pub leave_by: Option<u64>,
+}
+
+#[derive(Copy, Clone)]
+pub struct Session {
+    pub epoch: u64,
+    pub seq: u64,
+    pub live: Option<Live>,
+    pub announced: Option<Notice>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Wake {
+    pub index: usize,
+    pub epoch: u64,
+    pub ver: u64,
+}
+
+#[derive(Drop)]
+pub struct Table {
+    pub sessions: Vec<Session>,
+    pub last: u64,
+    pub floor: u64,
+    pub wake_seq: u64,
+    pub wakes: Vec<Wake>,
+    pub emitted: u64,
+    pub logged: u64,
+    ghost counted: { (i : ℕ) (session : types.Session) → item_at sessions i ≡ Some session → session.epoch ≤ last },
+    ghost wakes_counted: { (w : types.Wake) → In wakes w → (1 ≤ w.ver) × (w.ver ≤ wake_seq) },
+    ghost wakes_unique: {
+        (wa wb : types.Wake) → In wakes wa → In wakes wb
+            → wa.index ≡ wb.index → wa.epoch ≡ wb.epoch → wa.ver ≡ wb.ver
+    },
+    ghost logs_ordered: { logged ≤ emitted },
+}
+
+#[derive(Copy, Clone)]
+pub struct Offer {
+    pub epoch: u64,
+    pub seq: u64,
+    pub expires: u64,
+    pub fits: bool,
+    pub has_room: bool,
+}
+
+#[derive(Copy, Clone)]
+pub struct Visit {
+    pub epoch: u64,
+    pub now: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct SwitchAsk {
+    pub reason: Reason,
+    pub grace: u64,
+}
+
+#[derive(Copy, Clone)]
+pub enum Event {
+    Begin(usize, u64),
+    Grant(usize, Offer),
+    Renew(usize, Visit, u64),
+    Serve(usize, Visit),
+    Switch(usize, Visit, SwitchAsk),
+    End(usize, u64, Option<Reason>),
+    Forget(usize),
+    AckWake(usize, u64, u64),
+    AckLog(u64),
+}
+
+#[derive(Copy, Clone)]
+pub enum Answer {
+    Begun(u64),
+    Goes(u64),
+    Leaves(u64),
+    Switched(Option<u64>, Option<u64>, bool),
+    Ended(Option<u64>),
+    Over,
+    Done,
+    Refused,
+}
+
+pub fn start(sessions: Vec<Session>, last: u64) -> Option<Table>
+    ensures started {
+        (table : types.Table) → result ≡ Some table
+            → (table.sessions ≡ sessions) × (table.last ≡ last) × (table.floor ≡ last)
+                × (table.wake_seq ≡ 0) × (table.wakes ≡ []) × (table.emitted ≡ 0) × (table.logged ≡ 0)
+    }
+    ensures loads {
+        ((i : ℕ) (session : types.Session) → item_at sessions i ≡ Some session → session.epoch ≤ last)
+            → result ≢ None
+    }
+{
+    let mut i = 0;
+    while i < sessions.len() {
+        if sessions[i].epoch > last {
+            return None;
+        }
+        i += 1;
+    }
+    Some(Table {
+        sessions,
+        last,
+        floor: last,
+        wake_seq: 0,
+        wakes: Vec::new(),
+        emitted: 0,
+        logged: 0,
+    })
+}
+
+pub fn step(table: &mut Table, event: Event) -> Answer
+    ensures steady { specs.Steady table.old table.new }
+    ensures seqs { specs.SeqsKept event table.old table.new }
+    ensures times { specs.TimesKept event result table.old table.new }
+    ensures wakes { specs.WakesKept event table.old table.new }
+    ensures logs { specs.LogsKept event table.old table.new }
+    ensures means { specs.Means table.old event result table.new }
+{
+    match event {
+        Event::Begin(index, seq) => begin(table, index, seq),
+        Event::Grant(index, offer) => grant(table, index, offer),
+        Event::Renew(index, visit, expires) => renew(table, index, visit, expires),
+        Event::Serve(index, visit) => serve(table, index, visit),
+        Event::Switch(index, visit, ask) => switch_lease(table, index, visit, ask),
+        Event::End(index, epoch, reason) => end(table, index, epoch, reason),
+        Event::Forget(index) => forget(table, index),
+        Event::AckWake(index, epoch, ver) => ack_wake(table, index, epoch, ver),
+        Event::AckLog(up_to) => ack_log(table, up_to),
+    }
+}
+
+fn is_routine(reason: Reason) -> bool
+    ensures { result ≡ true ↔ specs.IsRoutine reason }
+{
+    matches!(reason, Reason::CutoffReached | Reason::AccountDisabled | Reason::ScopeChanged)
+}
+
+fn min_u64(a: u64, b: u64) -> u64
+    ensures { (result ≤ a) × (result ≤ b) × ((result ≡ a) ⊎ (result ≡ b)) }
+{
+    if a < b { a } else { b }
+}
+
+fn min_opt(a: u64, b: Option<u64>) -> u64
+    ensures {
+        (result ≤ a)
+            × ((v : ℕ) → b ≡ Some v → result ≤ v)
+            × ((result ≡ a) ⊎ (b ≡ Some result))
+    }
+{
+    match b {
+        None => a,
+        Some(v) => min_u64(a, v),
+    }
+}
+
+fn sat_add(a: u64, b: u64) -> u64
+    ensures {
+        (a ≤ result)
+            × (result ≤ a + b)
+            × (0 < b → a < 18446744073709551615 → a < result)
+            × ((result ≡ a + b) ⊎ ((18446744073709551615 < a + b) × (result ≡ 18446744073709551615)))
+    }
+{
+    if u64::MAX - a < b { u64::MAX } else { a + b }
+}
+
+fn remove_wake_pair(mut wakes: Vec<Wake>, index: usize, epoch: u64) -> Vec<Wake>
+    ensures {
+        ((w : types.Wake) → In result w → In wakes w × ((w.index ≡ index → w.epoch ≡ epoch → ⊥)))
+            × ((w : types.Wake) → In wakes w → In result w ⊎ ((w.index ≡ index) × (w.epoch ≡ epoch)))
+    }
+{
+    wakes.retain(move |w: &Wake| -> bool
+        ensures { result ≡ false ↔ (w.now.index ≡ index) × (w.now.epoch ≡ epoch) }
+    {
+        !(w.index == index && w.epoch == epoch)
+    });
+    wakes
+}
+
+fn remove_exact_wake(mut wakes: Vec<Wake>, index: usize, epoch: u64, ver: u64) -> Vec<Wake>
+    ensures {
+        ((w : types.Wake) → In result w → In wakes w × (w ≡ record { index = index; epoch = epoch; ver = ver; } → ⊥))
+            × ((w : types.Wake) → In wakes w → In result w ⊎ (w ≡ record { index = index; epoch = epoch; ver = ver; }))
+    }
+{
+    wakes.retain(move |w: &Wake| -> bool
+        ensures { result ≡ false ↔ w.now ≡ record { index = index; epoch = epoch; ver = ver; } }
+    {
+        !(w.index == index && w.epoch == epoch && w.ver == ver)
+    });
+    wakes
+}
+
+fn has_wake_for_index(wakes: &[Wake], index: usize) -> bool
+    ensures found { result ≡ true → (w : types.Wake) × In wakes.now w × (w.index ≡ index) }
+    ensures none { result ≡ false → (w : types.Wake) → In wakes.now w → w.index ≢ index }
+{
+    for i in 0..wakes.len() {
+        if wakes[i].index == index {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_exact_wake(wakes: &[Wake], index: usize, epoch: u64, ver: u64) -> bool
+    ensures found { result ≡ true → In wakes.now (record { index = index; epoch = epoch; ver = ver; }) }
+    ensures none { result ≡ false → In wakes.now (record { index = index; epoch = epoch; ver = ver; }) → ⊥ }
+{
+    for i in 0..wakes.len() {
+        let w = wakes[i];
+        if w.index == index && w.epoch == epoch && w.ver == ver {
+            return true;
+        }
+    }
+    false
+}
+
+fn mark_wake(table: &mut Table, index: usize, epoch: u64)
+    ensures sessions_same { table.new.sessions ≡ table.old.sessions }
+    ensures scalars_same {
+        (table.new.last ≡ table.old.last) × (table.new.floor ≡ table.old.floor)
+            × (table.new.emitted ≡ table.old.emitted) × (table.new.logged ≡ table.old.logged)
+    }
+    ensures wakes { specs.AllWakesKept table.old table.new }
+    ensures marked { specs.WakeMarked table.old index epoch table.new }
+{
+    if table.wake_seq == u64::MAX {
+        return;
+    }
+    table.wake_seq += 1;
+    let ver = table.wake_seq;
+    let mut wakes = Vec::new();
+    std::mem::swap(&mut table.wakes, &mut wakes);
+    wakes = remove_wake_pair(wakes, index, epoch);
+    wakes.push(Wake { index, epoch, ver });
+    table.wakes = wakes;
+}
+
+fn emit_notice(table: &mut Table, index: usize, notice: Notice) -> Option<u64>
+    requires bound { index < length table.old.sessions }
+    ensures steady { specs.Steady table.old table.new }
+    ensures scalars_same {
+        (table.new.last ≡ table.old.last) × (table.new.floor ≡ table.old.floor)
+            × (table.new.wake_seq ≡ table.old.wake_seq) × (table.new.wakes ≡ table.old.wakes)
+            × (table.new.logged ≡ table.old.logged)
+    }
+    ensures others { specs.Others table.old table.new index }
+    ensures emitted { specs.NoticeEmitted table.old index notice result table.new }
+{
+    let known = table.sessions[index];
+    if known.announced == Some(notice) || table.emitted == u64::MAX {
+        return None;
+    }
+    table.emitted += 1;
+    table.sessions[index] = Session {
+        epoch: known.epoch,
+        seq: known.seq,
+        live: known.live,
+        announced: Some(notice),
+    };
+    Some(table.emitted)
+}
+
+fn fresh(table: &Table, index: usize, seq: u64) -> bool
+    ensures { result ≡ true → specs.Fresh table.now index seq }
+    ensures { specs.Fresh table.now index seq → result ≡ true }
+{
+    if index >= table.sessions.len() {
+        return true;
+    }
+    let known = table.sessions[index].seq;
+    known < seq || (known == 0 && seq == 0)
+}
+
+fn begin(table: &mut Table, index: usize, seq: u64) -> Answer
+    ensures steady { specs.Steady table.old table.new }
+    ensures seqs { specs.AllSeqsKept table.old table.new }
+    ensures times { specs.AllTimesKept table.old table.new }
+    ensures wakes { specs.AllWakesKept table.old table.new }
+    ensures logs { table.new.logged ≡ table.old.logged }
+    ensures means { specs.Began table.old index seq result table.new }
+{
+    if table.last == u64::MAX || index > table.sessions.len() || !fresh(table, index, seq) {
+        return Answer::Refused;
+    }
+    table.last += 1;
+    if index == table.sessions.len() {
+        table.sessions.push(Session { epoch: 0, seq, live: None, announced: None });
+    } else {
+        let known = table.sessions[index];
+        table.sessions[index] = Session { epoch: known.epoch, seq, live: known.live, announced: known.announced };
+    }
+    Answer::Begun(table.last)
+}
+
+fn grant(table: &mut Table, index: usize, offer: Offer) -> Answer
+    ensures steady { specs.Steady table.old table.new }
+    ensures seqs { specs.AllSeqsKept table.old table.new }
+    ensures times { specs.AllTimesKept table.old table.new }
+    ensures wakes { specs.AllWakesKept table.old table.new }
+    ensures logs { table.new.logged ≡ table.old.logged }
+    ensures means { specs.Granted table.old index offer result table.new }
+{
+    if !offer.fits || !offer.has_room || offer.epoch > table.last || offer.epoch <= table.floor {
+        return Answer::Refused;
+    }
+    if index >= table.sessions.len() {
+        return Answer::Refused;
+    }
+    let known = table.sessions[index];
+    if offer.seq != known.seq || offer.epoch <= known.epoch {
+        return Answer::Refused;
+    }
+    if known.live.is_some() {
+        mark_wake(table, index, known.epoch);
+    }
+    let live = Some(Live { expires: offer.expires, leave_by: None });
+    table.sessions[index] = Session { epoch: offer.epoch, seq: offer.seq, live, announced: None };
+    Answer::Goes(offer.expires)
+}
+
+fn stand(live: Live, now: u64) -> Answer
+    ensures { specs.Stands live now result }
+{
+    if live.expires <= now {
+        return Answer::Over;
+    }
+    match live.leave_by {
+        None => Answer::Goes(live.expires),
+        Some(by) => if by <= now { Answer::Over } else { Answer::Leaves(by) },
+    }
+}
+
+fn serve(table: &Table, index: usize, visit: Visit) -> Answer
+    ensures means { specs.Served table.now index visit result }
+{
+    if index >= table.sessions.len() {
+        return Answer::Over;
+    }
+    let session = table.sessions[index];
+    if session.epoch != visit.epoch {
+        return Answer::Over;
+    }
+    match session.live {
+        None => Answer::Over,
+        Some(live) => stand(live, visit.now),
+    }
+}
+
+fn renew(table: &mut Table, index: usize, visit: Visit, expires: u64) -> Answer
+    ensures steady { specs.Steady table.old table.new }
+    ensures seqs { specs.AllSeqsKept table.old table.new }
+    ensures times { ((t : ℕ) → result ≢ Goes t) → specs.AllTimesKept table.old table.new }
+    ensures wakes { specs.AllWakesKept table.old table.new }
+    ensures logs { table.new.logged ≡ table.old.logged }
+    ensures means { specs.Renewed table.old index visit expires result table.new }
+{
+    if index >= table.sessions.len() {
+        return Answer::Over;
+    }
+    let session = table.sessions[index];
+    if session.epoch != visit.epoch {
+        return Answer::Over;
+    }
+    let Some(live) = session.live else { return Answer::Over };
+    match stand(live, visit.now) {
+        Answer::Over => {
+            mark_wake(table, index, visit.epoch);
+            table.sessions[index] = Session {
+                epoch: session.epoch,
+                seq: session.seq,
+                live: None,
+                announced: session.announced,
+            };
+            return Answer::Over;
+        }
+        _ => {}
+    }
+    let next_live = match live.leave_by {
+        None => Live { expires, leave_by: None },
+        Some(by) => Live { expires: live.expires, leave_by: Some(min_u64(by, live.expires)) },
+    };
+    let answer = stand(next_live, visit.now);
+    match answer {
+        Answer::Over => {
+            mark_wake(table, index, visit.epoch);
+            table.sessions[index] = Session {
+                epoch: session.epoch,
+                seq: session.seq,
+                live: None,
+                announced: session.announced,
+            };
+            Answer::Over
+        }
+        _ => {
+            if next_live.expires < live.expires {
+                mark_wake(table, index, visit.epoch);
+            }
+            table.sessions[index] = Session {
+                epoch: session.epoch,
+                seq: session.seq,
+                live: Some(next_live),
+                announced: session.announced,
+            };
+            answer
+        }
+    }
+}
+
+fn switch_lease(table: &mut Table, index: usize, visit: Visit, ask: SwitchAsk) -> Answer
+    ensures steady { specs.Steady table.old table.new }
+    ensures seqs { specs.AllSeqsKept table.old table.new }
+    ensures times { specs.AllTimesKept table.old table.new }
+    ensures wakes { specs.AllWakesKept table.old table.new }
+    ensures logs { table.new.logged ≡ table.old.logged }
+    ensures means { specs.Switched table.old index visit ask result table.new }
+{
+    if index >= table.sessions.len() {
+        return Answer::Over;
+    }
+    let session = table.sessions[index];
+    if session.epoch != visit.epoch {
+        return Answer::Over;
+    }
+    let Some(live) = session.live else { return Answer::Over };
+    if live.expires <= visit.now {
+        mark_wake(table, index, visit.epoch);
+        table.sessions[index] = Session {
+            epoch: session.epoch,
+            seq: session.seq,
+            live: None,
+            announced: session.announced,
+        };
+        return Answer::Over;
+    }
+    let routine = is_routine(ask.reason);
+    if routine && ask.grace > 0 {
+        let cand = min_u64(sat_add(visit.now, ask.grace), live.expires);
+        let by = min_opt(cand, live.leave_by);
+        if by <= visit.now {
+            mark_wake(table, index, visit.epoch);
+            table.sessions[index] = Session {
+                epoch: session.epoch,
+                seq: session.seq,
+                live: None,
+                announced: session.announced,
+            };
+            let id = emit_notice(table, index, Notice { reason: ask.reason, deadline: None });
+            return Answer::Switched(None, id, true);
+        }
+        let changed = match live.leave_by {
+            None => true,
+            Some(old_by) => old_by != by,
+        };
+        if changed {
+            mark_wake(table, index, visit.epoch);
+        }
+        let next_live = Live { expires: live.expires, leave_by: Some(by) };
+        table.sessions[index] = Session {
+            epoch: session.epoch,
+            seq: session.seq,
+            live: Some(next_live),
+            announced: session.announced,
+        };
+        let id = emit_notice(table, index, Notice { reason: ask.reason, deadline: Some(by) });
+        return Answer::Switched(Some(by), id, false);
+    }
+    mark_wake(table, index, visit.epoch);
+    table.sessions[index] = Session {
+        epoch: session.epoch,
+        seq: session.seq,
+        live: None,
+        announced: session.announced,
+    };
+    let id = emit_notice(table, index, Notice { reason: ask.reason, deadline: None });
+    Answer::Switched(None, id, true)
+}
+
+fn end(table: &mut Table, index: usize, epoch: u64, reason: Option<Reason>) -> Answer
+    ensures steady { specs.Steady table.old table.new }
+    ensures seqs { specs.AllSeqsKept table.old table.new }
+    ensures times { specs.AllTimesKept table.old table.new }
+    ensures wakes { specs.AllWakesKept table.old table.new }
+    ensures logs { table.new.logged ≡ table.old.logged }
+    ensures means { specs.Ended table.old index epoch reason result table.new }
+{
+    if index >= table.sessions.len() {
+        return Answer::Ended(None);
+    }
+    let session = table.sessions[index];
+    if session.epoch != epoch {
+        return Answer::Ended(None);
+    }
+    if session.live.is_none() {
+        return Answer::Ended(None);
+    }
+    mark_wake(table, index, epoch);
+    table.sessions[index] = Session {
+        epoch,
+        seq: session.seq,
+        live: None,
+        announced: session.announced,
+    };
+    let id = match reason {
+        None => None,
+        Some(r) => emit_notice(table, index, Notice { reason: r, deadline: None }),
+    };
+    Answer::Ended(id)
+}
+
+fn forget(table: &mut Table, index: usize) -> Answer
+    ensures steady { specs.Steady table.old table.new }
+    ensures times { specs.AllTimesKept table.old table.new }
+    ensures wakes { specs.AllWakesKept table.old table.new }
+    ensures logs { table.new.logged ≡ table.old.logged }
+    ensures means { specs.Forgotten table.old index result table.new }
+{
+    if index >= table.sessions.len() {
+        return Answer::Refused;
+    }
+    let session = table.sessions[index];
+    if session.live.is_some() || has_wake_for_index(&table.wakes, index) {
+        return Answer::Refused;
+    }
+    if table.floor < session.epoch {
+        table.floor = session.epoch;
+    }
+    table.sessions[index] = Session { epoch: 0, seq: 0, live: None, announced: None };
+    Answer::Done
+}
+
+fn ack_wake(table: &mut Table, index: usize, epoch: u64, ver: u64) -> Answer
+    ensures steady { specs.Steady table.old table.new }
+    ensures seqs { specs.AllSeqsKept table.old table.new }
+    ensures times { specs.AllTimesKept table.old table.new }
+    ensures wakes { specs.WakesKept (types.AckWake index epoch ver) table.old table.new }
+    ensures logs { table.new.logged ≡ table.old.logged }
+    ensures means { specs.AckedWake table.old index epoch ver result table.new }
+{
+    if !has_exact_wake(&table.wakes, index, epoch, ver) {
+        return Answer::Refused;
+    }
+    let mut wakes = Vec::new();
+    std::mem::swap(&mut table.wakes, &mut wakes);
+    table.wakes = remove_exact_wake(wakes, index, epoch, ver);
+    Answer::Done
+}
+
+fn ack_log(table: &mut Table, up_to: u64) -> Answer
+    ensures steady { specs.Steady table.old table.new }
+    ensures seqs { specs.AllSeqsKept table.old table.new }
+    ensures times { specs.AllTimesKept table.old table.new }
+    ensures wakes { specs.AllWakesKept table.old table.new }
+    ensures logs { specs.LogsKept (types.AckLog up_to) table.old table.new }
+    ensures means { specs.AckedLog table.old up_to result table.new }
+{
+    if up_to <= table.logged || up_to > table.emitted {
+        return Answer::Refused;
+    }
+    table.logged = up_to;
+    Answer::Done
+}

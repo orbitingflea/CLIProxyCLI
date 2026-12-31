@@ -1,0 +1,67 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Steps
+pub mod Story
+
+from RattleGenerated.Prelude use [], inl, inr, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.lists.specs use In, retained
+from Rattle.notes.crate.closures use without_overruled-closure-1-FnMut-members
+from Rattle.notes.crate.needs use
+    covers-returns-goal, current-loop-note-preserved-goal, current-returns-goal, is_overruled-returns-clause-news-goal,
+    overrules-returns-goal, without_overruled-returns-goal
+from Rattle.notes.crate.proofs.Steps use kept-as-is, taken-in
+from Rattle.notes.specs use Current, Overrules
+from Rattle.notes.types use Note
+from std.List use append-nil, append_assoc
+from std.Path use subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub covers-returns {𝓁} : covers-returns-goal {𝓁}
+covers-returns known = grind (text_eq-eq known.args.fact.now.scope known.args.check.now.scope)
+
+pub overrules-returns {𝓁} : overrules-returns-goal {𝓁}
+overrules-returns known = grind (text_eq-eq)
+
+pub is_overruled-returns-clause-news {𝓁} : is_overruled-returns-clause-news-goal {𝓁}
+is_overruled-returns-clause-news known _ by (i, at) =
+  known.loop-i.invariant i by (grind (at_bound known.args.held.now i at)) at
+
+pub without_overruled-returns {𝓁} : without_overruled-returns-goal {𝓁}
+without_overruled-returns known =
+  let overrules = Overrules known.args.note.now in
+  retained (without_overruled-closure-1-FnMut-members {𝓁} (record {})).post (record { note = known.args.note }) (λ old. overrules old → ⊥) overrules
+    _ _ known.retain.ensures.value (λ next old is_kept gave. grind gave)
+
+pub current-loop-note-preserved {𝓁} : current-loop-note-preserved-goal {𝓁}
+current-loop-note-preserved known =
+  let now = known.args.now in
+  let held = known.loop-note.held in
+  let rest = known.borrow-next.new in
+  let x = known.in-Some.field-0 in
+  let ahead : known.loop-note.note-iterator ≡ x ∷ rest = grind in
+  let (before, parts, current) = known.loop-note.invariant in
+  let whole : (before ++ [ x ]) ++ rest ≡ known.args.told = grind (append_assoc before [ x ] rest) in
+  elim known.if-lasts.branch [
+    | inl there ↦
+      let lasts = known.lasts.ensures.value.0 there.if-lasts.is in
+      let same : there.deref.result.now ≡ held = grind in
+      elim there.if-not-is_overruled.branch [
+        | inl way ↦ (before ++ [ x ], whole, subst (Current now (before ++ [ x ])) (sym (there.held-is ∙ way.held-is ∙ way.push.ensures.value))
+            (taken-in now before held way.without_overruled-held.result x current lasts
+              (subst (λ l. (by : Note) → In l by → Overrules by x → ⊥) same (there.is_overruled.ensures.news way.if-not-is_overruled.is))
+              way.without_overruled-held.ensures.value.0 way.without_overruled-held.ensures.value.1))
+        | inr way ↦ (before ++ [ x ], whole, subst (Current now (before ++ [ x ])) (sym (there.held-is ∙ way.held-is))
+            (kept-as-is now before held x current
+              (λ _. subst (λ l. (by : Note) × In l by × Overrules by x) same (there.is_overruled.ensures.overruled way.if-not-is_overruled.is))))
+      ]
+    | inr gone ↦ (before ++ [ x ], whole, subst (Current now (before ++ [ x ])) (sym gone.held-is)
+        (kept-as-is now before held x current (λ lasts. absurd (grind (known.lasts.ensures.value.1 lasts, gone.if-lasts.is)))))
+  ]
+
+pub current-returns {𝓁} : current-returns-goal {𝓁}
+current-returns known =
+  let (before, parts, now) = known.loop-note.invariant in
+  subst (λ l. Current known.args.now l known.loop-note.held) (grind (append-nil before)) now

@@ -1,0 +1,88 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Steps
+pub mod Story
+
+from Rattle.claims.crate.needs use
+    begin-in_bounds-value-2-goal, begin-in_bounds-value-3-goal, begin-in_bounds-value-goal, blocks-returns-clause-missing-goal,
+    blocks-returns-then-eq-clause-found-goal, contains_owner-loop-i-preserved-goal, contains_owner-returns-clause-missing-goal,
+    contains_owner-returns-then-eq-clause-found-goal, find_blocking-returns-clause-missing-goal, find_open_blocking-returns-clause-missing-goal,
+    find_same_login-returns-clause-missing-goal, locate-loop-i-preserved-goal, locate-returns-clause-missing-goal,
+    locate-returns-then-eq-clause-found-goal, tell-in_bounds-value-2-goal, tell-in_bounds-value-goal, tell-remove-allowed-goal
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub contains_owner-returns-then-eq-clause-found {𝓁} : contains_owner-returns-then-eq-clause-found-goal {𝓁}
+contains_owner-returns-then-eq-clause-found known _ =
+  (known.loop-i.i, grind (text_eq-eq known.element-owners.value known.args.owner.now))
+
+pub contains_owner-loop-i-preserved {𝓁} : contains_owner-loop-i-preserved-goal {𝓁}
+contains_owner-loop-i-preserved known =
+  grind (text_eq-eq known.element-owners.value known.args.owner.now)
+
+pub contains_owner-returns-clause-missing {𝓁} : contains_owner-returns-clause-missing-goal {𝓁}
+contains_owner-returns-clause-missing known _ (i, at) =
+  known.loop-i.invariant i (grind (at_bound known.args.owners.now i at)) at
+
+pub blocks-returns-then-eq-clause-found {𝓁} : blocks-returns-then-eq-clause-found-goal {𝓁}
+blocks-returns-then-eq-clause-found known _ =
+  grind (text_eq-eq known.args.owner.now known.args.target.now.owner)
+
+pub blocks-returns-clause-missing {𝓁} : blocks-returns-clause-missing-goal {𝓁}
+blocks-returns-clause-missing known =
+  grind (text_eq-eq known.args.owner.now known.args.target.now.owner)
+
+pub find_open_blocking-returns-clause-missing {𝓁} : find_open_blocking-returns-clause-missing-goal {𝓁}
+find_open_blocking-returns-clause-missing known _ i claim at blocked unused =
+  known.loop-i.invariant i claim (grind (at_bound known.args.claims.now i at)) at blocked unused
+
+pub find_same_login-returns-clause-missing {𝓁} : find_same_login-returns-clause-missing-goal {𝓁}
+find_same_login-returns-clause-missing known _ i claim at same =
+  known.loop-i.invariant i claim (grind (at_bound known.args.claims.now i at)) at same
+
+pub find_blocking-returns-clause-missing {𝓁} : find_blocking-returns-clause-missing-goal {𝓁}
+find_blocking-returns-clause-missing known _ i claim at blocked =
+  known.loop-i.invariant i claim (grind (at_bound known.args.claims.now i at)) at blocked
+
+pub locate-returns-then-eq-clause-found {𝓁} : locate-returns-then-eq-clause-found-goal {𝓁}
+locate-returns-then-eq-clause-found known i is =
+  (known.element-claims.value, grind, grind (text_eq-eq known.element-claims.value.request known.args.request.now))
+
+pub locate-loop-i-preserved {𝓁} : locate-loop-i-preserved-goal {𝓁}
+locate-loop-i-preserved known = grind (text_eq-eq known.element-claims.value.request known.args.request.now)
+
+pub locate-returns-clause-missing {𝓁} : locate-returns-clause-missing-goal {𝓁}
+locate-returns-clause-missing known _ i claim at same =
+  known.loop-i.invariant i claim (grind (at_bound known.args.claims.now i at)) at same
+
+pub begin-in_bounds-value {𝓁} : begin-in_bounds-value-goal {𝓁}
+begin-in_bounds-value known =
+  let (claim, at, _, _) = known.find_open_blocking.ensures.found known.in-Some.field-0 known.in-Some.is in
+  grind (at_bound known.deref.result.now known.in-Some.field-0 at)
+
+pub begin-in_bounds-value-2 {𝓁} : begin-in_bounds-value-2-goal {𝓁}
+begin-in_bounds-value-2 known =
+  let (claim, at, _) = known.find_same_login.ensures.found known.in-Some-find_same_login.field-0 known.in-Some-find_same_login.is in
+  grind (at_bound known.deref-2.result.now known.in-Some-find_same_login.field-0 at)
+
+pub begin-in_bounds-value-3 {𝓁} : begin-in_bounds-value-3-goal {𝓁}
+begin-in_bounds-value-3 known =
+  let (claim, at, _) = known.find_blocking.ensures.found known.in-Some-find_blocking.field-0 known.in-Some-find_blocking.is in
+  grind (at_bound known.deref-3.result.now known.in-Some-find_blocking.field-0 at)
+
+pub tell-in_bounds-value {𝓁} : tell-in_bounds-value-goal {𝓁}
+tell-in_bounds-value known =
+  let (claim, at, _) = known.locate-i.ensures.found known.in_ok-i.field-0 known.in_ok-i.is in
+  grind (at_bound known.deref.result.now known.in_ok-i.field-0 at)
+
+pub tell-in_bounds-value-2 {𝓁} : tell-in_bounds-value-2-goal {𝓁}
+tell-in_bounds-value-2 known =
+  let (claim, at, _) = known.locate-i.ensures.found known.in_ok-i.field-0 known.in_ok-i.is in
+  grind (at_bound known.deref.result.now known.in_ok-i.field-0 at)
+
+pub tell-remove-allowed {𝓁} : tell-remove-allowed-goal {𝓁}
+tell-remove-allowed known out =
+  let (claim, at, _) = known.locate-i.ensures.found known.in_ok-i.field-0 known.in_ok-i.is in
+  absurd (grind (at_bound known.deref.result.now known.in_ok-i.field-0 at, out))

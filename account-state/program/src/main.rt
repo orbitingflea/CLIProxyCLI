@@ -1,0 +1,35 @@
+//! Keeps what is known about each account for as long as it runs, and answers every line of input with one line.
+#![dialect(Rust)]
+
+mod eventlog_requests;
+mod lease_requests;
+mod requests;
+mod text;
+
+use requests::State;
+use std::io::{BufRead, Write};
+use std::process::ExitCode;
+
+fn run() -> std::io::Result<()> {
+    let mut state = State::new();
+    let mut out = std::io::stdout();
+    for line in std::io::stdin().lock().lines() {
+        let reply = match requests::reply(&mut state, &line?) {
+            Ok(reply) => format!("ok\t{reply}\n"),
+            Err(fault) => format!("no\t{fault}\n"),
+        };
+        out.write_all(reply.as_bytes())?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(fault) => {
+            eprintln!("{fault}");
+            ExitCode::FAILURE
+        }
+    }
+}

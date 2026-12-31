@@ -1,0 +1,21 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Some, List, [], inl, inr, length, refl, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?
+
+mod _ {A : Type 0} where
+  pub at_kept : (list : List A) (i : ℕ) (v : A) {x : A}
+      → get_elem? list i ≡ Some x → get_elem? (list ++ [ v ]) i ≡ Some x
+  at_kept [] _ _ found = absurd (grind only found)
+  at_kept (_ ∷ _) zero _ found = found
+  at_kept (_ ∷ rest) (suc i) v found = at_kept rest i v found
+
+  pub at_pushed : (list : List A) (i : ℕ) (v : A) {x : A}
+      → get_elem? (list ++ [ v ]) i ≡ Some x
+      → ((i ≡ length list) × (x ≡ v)) ⊎ ((i ≢ length list) × (get_elem? list i ≡ Some x))
+  at_pushed [] zero _ found = inl (refl, grind only found)
+  at_pushed [] (suc _) _ found = absurd (grind only found)
+  at_pushed (_ ∷ _) zero _ found = inr ((λ e. omega only e), found)
+  at_pushed (_ ∷ rest) (suc i) v found = elim (at_pushed rest i v found) [
+      inl (here, same) ↦ inl (omega only here, same)
+    | inr (away, there) ↦ inr ((λ e. away (omega only e)), there)
+    ]

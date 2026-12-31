@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Add a Claude account</title><link rel="stylesheet" href="/add-account/form.css">
+<script src="/add-account/form.js" defer></script>
+<main data-nonce="{{nonce}}">
+<h1>Add a Claude account</h1>
+<button id="start" type="button">Get login link</button>
+<p id="login" hidden><a id="authorize" target="_blank" rel="noopener noreferrer">Log in with Claude</a></p>
+<form id="submit" hidden><label for="code">Login code</label>
+<input id="code" name="code" type="password" autocomplete="off" spellcheck="false" required maxlength="4600">
+<button type="submit">Add</button></form>
+<p id="message" role="status" aria-live="polite"></p>
+<button id="again" type="button" hidden>Start again</button>
+</main></html>

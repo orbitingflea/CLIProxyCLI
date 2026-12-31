@@ -1,0 +1,13 @@
+:root { color-scheme: light dark; font: 17px/1.6 system-ui, sans-serif; }
+body { margin: 0; padding: 2rem 1rem; }
+main { max-width: 42rem; margin: auto; }
+h1 { line-height: 1.2; font-size: 2rem; }
+label, input { display: block; }
+input { box-sizing: border-box; width: 100%; padding: .7rem; margin: .5rem 0 1rem; }
+button { padding: .7rem 1rem; font: inherit; cursor: pointer; }
+button:disabled { cursor: wait; }
+a { text-underline-offset: .2em; }
+.actions { display: flex; flex-wrap: wrap; gap: .75rem; }
+.code-row { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin: .5rem 0 1rem; }
+.device-code { font: 700 1.6rem/1.2 ui-monospace, monospace; letter-spacing: .12em; white-space: nowrap; padding: .45rem .75rem; border: 1px solid currentColor; border-radius: 6px; }
+:focus-visible { outline: 3px solid #7171ef; outline-offset: 3px; }

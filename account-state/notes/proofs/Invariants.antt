@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, Some, ℕ, ◌++◌, ◌<◌, ◌≡◌
+from Rattle.notes.crate.given use current-given, is_overruled-given
+from Rattle.notes.specs use Current, Overrules
+from Rattle.notes.types use Note
+from native.List use get_elem?
+
+abbrev pub is_overruled {𝓁} : is_overruled-given {𝓁, _}
+is_overruled = record {
+  loop-i = λ now. (i : ℕ) (by : Note) → i < now.i → get_elem? now.args.held.now i ≡ Some by → Overrules by now.args.note.now → ⊥;
+}
+
+abbrev pub current {𝓁} : current-given {𝓁, _}
+current = record {
+  loop-note = λ now. (before : List Note) × (before ++ now.note-iterator ≡ now.args.told) × Current now.args.now before now.held;
+}

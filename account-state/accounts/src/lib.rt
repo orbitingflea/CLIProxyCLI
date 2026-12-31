@@ -1,0 +1,227 @@
+//! Keeps every account, and lets what is said about one account change only that account.
+#![targets("x86_64-linux")]
+#![total]
+
+use keeper::{health, Answer, Health, Known, Look, When};
+use notes::Time;
+use std::mem;
+use tickets::{Counter, Ticket};
+use waits::Tries;
+
+ghost { from Rattle.lists.specs use In };
+
+const SECOND: u64 = 1_000_000_000;
+
+#[derive(Copy, Clone)]
+pub enum Question {
+    Poll,
+    Login,
+}
+
+/// What came of the question that was asked with a ticket. `Issued` tells that it brought an access token, `Tried` only whether
+/// it worked.
+#[derive(Drop)]
+pub enum News {
+    Answered(Look, Answer),
+    LoggedIn(Answer),
+    TurnedAway(Time),
+    Issued(bool),
+    Tried(Question, bool),
+}
+
+/// What is kept for one login of an account.
+#[derive(Drop)]
+pub struct Account {
+    pub name: String,
+    pub known: Known,
+    pub polls: Tries,
+    pub logins: Tries,
+    /// The newest question that brought an access token, or the opening.
+    pub token: u64,
+    /// The earliest question that brought the currently held access token, or the opening.
+    pub token_since: u64,
+}
+
+impl Account {
+    fn open(name: String, when: When, ticket: Ticket, answer: Answer) -> Account
+        ensures { specs.Opened name when ticket answer result }
+    {
+        let tries = Tries::new(ticket);
+        let known = Known::open(ticket).learn(when, ticket, Look::Nothing, answer);
+        Account {
+            name,
+            known,
+            polls: tries,
+            logins: tries,
+            token: ticket.number(),
+            token_since: ticket.number(),
+        }
+    }
+
+    fn hear(self, when: When, ticket: Ticket, news: News) -> Account
+        ensures name { result.name ≡ self.name }
+        ensures news { specs.Hears when ticket news self result }
+    {
+        let Account { name, known, polls, logins, token, token_since } = self;
+        match news {
+            News::Answered(look, answer) => {
+                Account { name, known: known.learn(when, ticket, look, answer), polls, logins, token, token_since }
+            }
+            News::LoggedIn(answer) => {
+                Account { name, known: known.refresh(when, ticket, answer), polls, logins, token, token_since }
+            }
+            News::TurnedAway(until) => {
+                Account { name, known: known.cool_down(when, ticket, until), polls, logins, token, token_since }
+            }
+            News::Issued(same) => {
+                if token < ticket.number() {
+                    let token_since = if same && known.memory.start < token {
+                        token_since
+                    } else {
+                        ticket.number()
+                    };
+                    Account { name, known, polls, logins, token: ticket.number(), token_since }
+                } else {
+                    Account { name, known, polls, logins, token, token_since }
+                }
+            }
+            News::Tried(Question::Poll, worked) => {
+                Account { name, known, polls: polls.told(ticket, worked, when.now), logins, token, token_since }
+            }
+            News::Tried(Question::Login, worked) => {
+                Account { name, known, polls, logins: logins.told(ticket, worked, when.now), token, token_since }
+            }
+        }
+    }
+
+    /// Returns when to poll next. An answer is good for `ttl`.
+    pub fn poll_due(&self, ttl: u64) -> u64
+        ensures { result ≡ specs.due self.now.polls ttl ttl (max ttl 3600000000000) }
+    {
+        let most = if ttl < 3600 * SECOND { 3600 * SECOND } else { ttl };
+        self.polls.due(ttl, ttl, most)
+    }
+
+    /// Returns when to refresh the login next.
+    pub fn login_due(&self) -> u64
+        ensures { result ≡ specs.due self.now.logins 0 30000000000 600000000000 }
+    {
+        self.logins.due(0, 30 * SECOND, 600 * SECOND)
+    }
+}
+
+/// Takes the account called `name` out of the others.
+fn parted(held: Vec<Account>, name: &String) -> (Option<Account>, Vec<Account>)
+    ensures { specs.Parted name.now held result.0 result.1 }
+{
+    let mut found = None;
+    let mut others = Vec::new();
+    for account in held {
+        if account.name == *name {
+            found = Some(account);
+        } else {
+            others.push(account);
+        }
+    }
+    (found, others)
+}
+
+#[derive(Drop)]
+pub struct Accounts {
+    counter: Counter,
+    held: Vec<Account>,
+    ghost alone: { specs.Alone held },
+}
+
+impl Accounts {
+    pub fn new() -> Accounts
+        ensures { result.held ≡ [] }
+    {
+        Accounts { counter: Counter::new(), held: Vec::new() }
+    }
+
+    pub fn ticket(&mut self, now: u64) -> Option<Ticket>
+        ensures { specs.Numbers now self.old self.new result }
+    {
+        self.counter.ticket(now)
+    }
+
+    /// Starts `name` from nothing but `answer`. Returns whether that was possible.
+    pub fn open(&mut self, name: String, when: When, answer: Answer) -> bool
+        ensures { specs.Opens name when answer self.old self.new result }
+    {
+        let Some(ticket) = self.counter.ticket(when.now) else {
+            return false;
+        };
+        let (_, mut held) = parted(mem::take(&mut self.held), &name);
+        held.push(Account::open(name, when, ticket, answer));
+        self.held = held;
+        true
+    }
+
+    /// Forgets `name`. Returns whether it was there.
+    pub fn close(&mut self, name: &String) -> bool
+        ensures { specs.Closes name.now self.old self.new result }
+    {
+        let (found, held) = parted(mem::take(&mut self.held), name);
+        self.held = held;
+        found.is_some()
+    }
+
+    /// Takes in what came of the question about `name` whose ticket has these two numbers. Returns false, and changes nothing,
+    /// if there is no such ticket or account.
+    pub fn tell(&mut self, name: &String, when: When, number: u64, asked: u64, news: News) -> bool
+        ensures { specs.Tells name.now when number asked news self.old self.new result }
+    {
+        let Some(ticket) = self.counter.recall(number, asked) else {
+            return false;
+        };
+        let (found, mut held) = parted(mem::take(&mut self.held), name);
+        let told = match found {
+            None => false,
+            Some(account) => {
+                held.push(account.hear(when, ticket, news));
+                true
+            }
+        };
+        self.held = held;
+        told
+    }
+
+    /// Tells whether to hold the access token that the question about `name` brought: no newer question has brought one.
+    pub fn offer(&mut self, name: &String, when: When, number: u64, asked: u64, same: bool) -> bool
+        ensures { specs.Offers name.now when number asked same self.old self.new result }
+    {
+        let told = self.tell(name, when, number, asked, News::Issued(same));
+        match self.find(name) {
+            Some(account) => told && account.token == number,
+            None => false,
+        }
+    }
+
+    /// Tells whether `name` still holds the access token generation `stamp` and does not need login.
+    pub fn holds_token_gen(&self, name: &String, when: When, stamp: u64) -> bool
+        ensures { specs.HoldsTokenGen name.now when stamp self.now result }
+    {
+        let Some(account) = self.find(name) else {
+            return false;
+        };
+        if account.token_since <= account.known.memory.start || account.token_since != stamp {
+            return false;
+        }
+        let (standing, _) = health(&account.known.notes, when);
+        standing != Health::NeedsLogin
+    }
+
+    pub fn find(&self, name: &String) -> Option<&Account>
+        ensures none { result ≡ None → (account : _) → In self.now.held account → account.name ≡ name.now → ⊥ }
+        ensures some { (account : _) → result ≡ Some account → In self.now.held account.now × (account.now.name ≡ name.now) }
+    {
+        for account in &self.held {
+            if account.name == *name {
+                return Some(account);
+            }
+        }
+        None
+    }
+}

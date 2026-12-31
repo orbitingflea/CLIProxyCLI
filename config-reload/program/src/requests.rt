@@ -1,0 +1,175 @@
+//! Turns one request line into an event of the `reload` state machine. The parts of a line are separated by tabs.
+
+use reload::{Answer, Event, ProxyCommit, ProxyPrepare, ProxyRollback, Store};
+
+fn number(text: &str) -> Result<u64, String> {
+    text.parse::<u64>().map_err(|_| format!("no number {text}"))
+}
+
+fn slot(text: &str) -> Result<usize, String> {
+    text.parse::<usize>().map_err(|_| format!("no slot {text}"))
+}
+
+fn flag(text: &str) -> Result<bool, String> {
+    match text {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        _ => Err(format!("no flag {text}")),
+    }
+}
+
+fn event(line: &str) -> Result<Event, String> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    match fields.as_slice() {
+        ["register_pool"] => Ok(Event::RegisterPool),
+        ["add_proxy"] => Ok(Event::AddProxy),
+        ["remove_proxy", idx, gen_id] => Ok(Event::RemoveProxy(slot(idx)?, number(gen_id)?)),
+        ["boot_proxy", idx, gen_id] => Ok(Event::BootProxy(slot(idx)?, number(gen_id)?)),
+        ["begin", version, changed] => Ok(Event::Begin(number(version)?, flag(changed)?)),
+        ["prepare_proxy", tx, idx, gen_id, want] => {
+            Ok(Event::PrepareProxy(number(tx)?, slot(idx)?, number(gen_id)?, flag(want)?))
+        }
+        ["commit", tx] => Ok(Event::Commit(number(tx)?)),
+        ["abort", tx] => Ok(Event::Abort(number(tx)?)),
+        ["publish_notice", seq] => Ok(Event::PublishNotice(number(seq)?)),
+        ["take_notice"] => Ok(Event::TakeNotice),
+        ["finish_notice", seq] => Ok(Event::FinishNotice(number(seq)?)),
+        _ => Err("a request is not readable".to_string()),
+    }
+}
+
+fn prepared(order: ProxyPrepare) -> &'static str {
+    match order {
+        ProxyPrepare::NoProxyChange => "none",
+        ProxyPrepare::Bind(_) => "bind",
+        ProxyPrepare::Stop(_) => "stop",
+        ProxyPrepare::Keep(_) => "keep",
+    }
+}
+
+fn committed(order: ProxyCommit) -> &'static str {
+    match order {
+        ProxyCommit::NoChange => "none",
+        ProxyCommit::Activate(_) => "activate",
+        ProxyCommit::ApplyPolicy(_) => "apply",
+        ProxyCommit::Deactivated => "deactivated",
+    }
+}
+
+fn aborted(order: ProxyRollback) -> &'static str {
+    match order {
+        ProxyRollback::NoChange => "none",
+        ProxyRollback::CloseBound(_) => "close",
+        ProxyRollback::RestoreServing(_) => "restore",
+    }
+}
+
+/// Orders for the listeners are given by slot, and the first order is for slot 0.
+pub fn reply(store: &mut Store, line: &str) -> Result<String, String> {
+    let ev = event(line)?;
+    match reload::step(store, ev) {
+        Answer::Registered(version) => Ok(format!("{version}")),
+        Answer::ProxyAdded(idx, gen_id) => Ok(format!("{idx}\t{gen_id}")),
+        Answer::Begun(tx, _) => Ok(format!("{tx}")),
+        Answer::Prepared(order) => Ok(prepared(order).to_string()),
+        Answer::Committed(version, seq, orders) => {
+            let orders = orders.into_iter().map(committed).collect::<Vec<_>>().join("\t");
+            Ok(format!("{version}\t{seq}\t{orders}"))
+        }
+        Answer::Aborted(orders) => {
+            Ok(orders.into_iter().map(aborted).collect::<Vec<_>>().join("\t"))
+        }
+        Answer::Deliver(seq) => Ok(format!("{seq}")),
+        Answer::NoNotice => Ok("none".to_string()),
+        Answer::Booted(_) | Answer::Done => Ok(String::new()),
+        Answer::Refused => Err(if store.tx.is_some() && !matches!(ev, Event::FinishNotice(_)) {
+            "another reload is in progress".to_string()
+        } else {
+            format!("the reload state does not allow {line}")
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(store: &mut Store, request: &str) -> String {
+        match reply(store, &request.replace(' ', "\t")) {
+            Ok(answer) => answer.replace('\t', " "),
+            Err(fault) => fault,
+        }
+    }
+
+    #[test]
+    fn a_listener_follows_commits_and_aborts() {
+        let mut store = reload::new_store(1);
+        assert_eq!(ask(&mut store, "register_pool"), "1");
+        assert_eq!(ask(&mut store, "add_proxy"), "0 1");
+        assert_eq!(ask(&mut store, "begin 1 yes"), "1");
+        assert_eq!(ask(&mut store, "register_pool"), "another reload is in progress");
+        assert_eq!(ask(&mut store, "begin 1 yes"), "another reload is in progress");
+        assert_eq!(ask(&mut store, "commit 1"), "another reload is in progress");
+        assert_eq!(ask(&mut store, "prepare_proxy 1 0 1 yes"), "bind");
+        assert_eq!(ask(&mut store, "commit 1"), "2 1 activate");
+        assert_eq!(ask(&mut store, "publish_notice 1"), "");
+
+        assert_eq!(ask(&mut store, "begin 2 yes"), "2");
+        assert_eq!(ask(&mut store, "prepare_proxy 2 0 1 no"), "stop");
+        assert_eq!(ask(&mut store, "abort 2"), "restore");
+        assert_eq!(ask(&mut store, "begin 2 yes"), "3");
+        assert_eq!(ask(&mut store, "prepare_proxy 3 0 1 yes"), "keep");
+        assert_eq!(ask(&mut store, "commit 3"), "3 2 apply");
+        assert_eq!(ask(&mut store, "publish_notice 2"), "");
+        assert_eq!(ask(&mut store, "begin 3 no"), "4");
+        assert_eq!(ask(&mut store, "prepare_proxy 4 0 1 no"), "stop");
+        assert_eq!(ask(&mut store, "commit 4"), "3 3 deactivated");
+        assert_eq!(ask(&mut store, "publish_notice 3"), "");
+        assert_eq!(ask(&mut store, "begin 3 yes"), "5");
+        assert_eq!(ask(&mut store, "prepare_proxy 5 0 1 yes"), "bind");
+        assert_eq!(ask(&mut store, "abort 5"), "close");
+    }
+
+    #[test]
+    fn a_removed_slot_is_used_again_under_a_new_number() {
+        let mut store = reload::new_store(1);
+        assert_eq!(ask(&mut store, "add_proxy"), "0 1");
+        assert_eq!(ask(&mut store, "boot_proxy 0 1"), "");
+        assert_eq!(ask(&mut store, "remove_proxy 0 1"), "");
+        assert_eq!(ask(&mut store, "begin 1 yes"), "1");
+        assert_eq!(ask(&mut store, "commit 1"), "2 1 none");
+        assert_eq!(ask(&mut store, "publish_notice 1"), "");
+        assert_eq!(ask(&mut store, "add_proxy"), "0 2");
+        assert_ne!(ask(&mut store, "boot_proxy 0 1"), "");
+        assert_eq!(ask(&mut store, "boot_proxy 0 2"), "");
+    }
+
+    #[test]
+    fn post_commit_notices_deliver_in_commit_order_without_blocking_reloads() {
+        let mut store = reload::new_store(1);
+        assert_eq!(ask(&mut store, "take_notice"), "none");
+        assert_eq!(ask(&mut store, "begin 1 yes"), "1");
+        assert_eq!(ask(&mut store, "commit 1"), "2 1 ");
+        // Not deliverable until published; next reload waits for publish too.
+        assert_eq!(ask(&mut store, "take_notice"), "none");
+        assert_ne!(ask(&mut store, "begin 2 yes"), "2");
+        assert_eq!(ask(&mut store, "publish_notice 1"), "");
+        assert_eq!(ask(&mut store, "take_notice"), "1");
+        assert_eq!(ask(&mut store, "take_notice"), "none");
+        assert_ne!(ask(&mut store, "finish_notice 2"), "");
+
+        // Reloads continue while notice 1 is in flight.
+        assert_eq!(ask(&mut store, "begin 2 yes"), "2");
+        assert_eq!(ask(&mut store, "abort 2"), "");
+        assert_eq!(ask(&mut store, "begin 2 yes"), "3");
+        assert_eq!(ask(&mut store, "commit 3"), "3 2 ");
+        assert_eq!(ask(&mut store, "publish_notice 2"), "");
+        assert_eq!(ask(&mut store, "take_notice"), "none");
+
+        assert_eq!(ask(&mut store, "finish_notice 1"), "");
+        assert_ne!(ask(&mut store, "finish_notice 1"), "");
+        assert_eq!(ask(&mut store, "take_notice"), "2");
+        assert_eq!(ask(&mut store, "finish_notice 2"), "");
+        assert_eq!(ask(&mut store, "take_notice"), "none");
+    }
+}

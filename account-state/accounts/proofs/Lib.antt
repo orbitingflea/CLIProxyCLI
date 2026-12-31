@@ -1,0 +1,196 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Steps
+pub mod Story
+
+from Rattle.accounts.crate.needs use
+    impl-Accounts-find-loop-account-preserved-goal, impl-Accounts-find-returns-clause-none-goal,
+    impl-Accounts-find-returns-then-eq-clause-some-goal, impl-Accounts-open-invariant_of-self-2-goal,
+    impl-Accounts-open-returns-goal, impl-Accounts-offer-returns-goal, impl-Accounts-tell-invariant_of-self-goal, impl-Accounts-tell-returns-goal,
+    parted-loop-account-preserved-goal, parted-returns-goal
+from Rattle.accounts.crate.proofs.Steps use alone-added, alone-rest, judged, meets, others-added, passes, same-held, unheard
+from Rattle.accounts.specs use Alone, Named, Offers, Others, Parted, Tells
+from Rattle.accounts.types use Account
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.lists.specs use In, in-end, in-snoc, to-front
+from RattleGenerated.Prelude use [], Some, inl, inr, ◌++◌, ◌∷◌, ◌≡◌
+from RattleOwnership.References use RefValue
+from std.List use append-nil, append_assoc
+from std.Path use subst, sym, ◌∙◌
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+pub parted-loop-account-preserved {𝓁} : parted-loop-account-preserved-goal {𝓁}
+parted-loop-account-preserved known =
+  let name = known.args.name.now in
+  let found = known.loop-account.found in
+  let others = known.loop-account.others in
+  let rest = known.borrow-next.new in
+  let x = known.in-Some.field-0 in
+  let ahead : known.loop-account.account-iterator ≡ x ∷ rest = grind in
+  let (seen, parts, so-far) = known.loop-account.invariant in
+  let whole : (seen ++ [ x ]) ++ rest ≡ known.args.held = grind (append_assoc seen [ x ] rest) in
+  (seen ++ [ x ], whole, elim known.if-eq.branch [
+      | inl way ↦ subst (λ f. Parted name (seen ++ [ x ]) f known.if-eq.others) (sym way.found-is)
+          (subst (Parted name (seen ++ [ x ]) (Some x)) (sym way.others-is)
+            (meets name seen others found x so-far (grind (text_eq-eq x.name name))))
+      | inr way ↦ subst (λ f. Parted name (seen ++ [ x ]) f known.if-eq.others) (sym way.found-is)
+          (subst (Parted name (seen ++ [ x ]) found) (sym (way.others-is ∙ way.push.ensures.value))
+            (passes name seen others found x so-far (grind (text_eq-eq x.name name))))
+    ])
+
+pub parted-returns {𝓁} : parted-returns-goal {𝓁}
+parted-returns known =
+  let (seen, parts, so-far) = known.loop-account.invariant in
+  subst (λ l. Parted known.args.name.now l known.loop-account.found known.loop-account.others) (grind (append-nil seen)) so-far
+
+pub impl-Accounts-open-invariant_of-self-2 {𝓁} : impl-Accounts-open-invariant_of-self-2-goal {𝓁}
+impl-Accounts-open-invariant_of-self-2 known =
+  let name = known.args.name in
+  let others = known.parted-held.result.1 in
+  let parts = known.parted-held.ensures.value in
+  record {
+    alone = subst Alone (sym known.push.ensures.value)
+      (alone-added name others known.open.result
+        (alone-rest name known.take.result others known.parted-held.result.0
+          (subst Alone (sym known.take.ensures.taken) known.ranges.self-invariant.alone) parts)
+        parts.1 known.open.ensures.value.0);
+  }
+
+pub impl-Accounts-open-returns {𝓁} : impl-Accounts-open-returns-goal {𝓁}
+impl-Accounts-open-returns known =
+  let name = known.args.name in
+  let others = known.parted-held.result.1 in
+  let account = known.open.result in
+  let parts = known.parted-held.ensures.value in
+  let opened = known.open.ensures.value in
+  let held : known.args.self.new.held ≡ others ++ [ account ] = grind (known.end-self, known.push.ensures.value) in
+  ( subst (Others name known.args.self.old.held) (sym held)
+      (others-added name known.args.self.old.held others account
+        (subst (λ l. Others name l others) known.take.ensures.taken parts.0) opened.0)
+  , ( known.in-Some.field-0
+    , grind
+    , grind
+    , account
+    , subst (λ l. In l account) (sym held) (in-end others account)
+    , opened ) )
+
+pub impl-Accounts-tell-invariant_of-self {𝓁} : impl-Accounts-tell-invariant_of-self-goal {𝓁}
+impl-Accounts-tell-invariant_of-self known =
+  let name = known.args.name.now in
+  let others = known.parted-found.result.1 in
+  let parts = known.parted-found.ensures.value in
+  let alone = alone-rest name known.take.result others known.parted-found.result.0
+    (subst Alone (sym known.take.ensures.taken) known.ranges.self-invariant.alone) parts in
+  record {
+    alone = elim known.match-found.branch [
+      | inl way ↦ subst Alone (sym way.held-is) alone
+      | inr way ↦ subst Alone (sym (way.held-is ∙ way.push.ensures.value))
+          (alone-added name others way.hear.result alone parts.1
+            (way.hear.ensures.name ∙ (parts.3 way.in-Some-found.field-0 way.in-Some-found.is).1))
+    ];
+  }
+
+pub impl-Accounts-tell-returns {𝓁} : impl-Accounts-tell-returns-goal {𝓁}
+impl-Accounts-tell-returns known =
+  let name = known.args.name.now in
+  let before = known.args.self.old in
+  let after = known.args.self.new in
+  let others = known.parted-found.result.1 in
+  let parts = subst (λ l. Parted name l known.parted-found.result.0 others) known.take.ensures.taken known.parted-found.ensures.value in
+  let Told = Tells name known.args.when known.args.number known.args.asked known.args.news before after in
+  let same : after.held ≡ known.match-found.held = grind known.end-self in
+  elim known.match-found.branch [
+    | inl way ↦
+      let held : after.held ≡ others = same ∙ way.held-is in
+      let kept = same-held name before.held others (subst (λ f. Parted name before.held f others) way.in-None-found.is parts) in
+      subst Told (sym way.told-is)
+        ( grind known.end-self
+        , λ account at. subst (λ l. In l account) (sym held) (kept.0 account at)
+        , (λ account at. kept.1 account (subst (λ l. In l account) held at))
+        , inr (inr (parts.2 way.in-None-found.is)) )
+    | inr way ↦
+      let old = way.in-Some-found.field-0 in
+      let new = way.hear.result in
+      let held : after.held ≡ others ++ [ new ] = same ∙ way.held-is ∙ way.push.ensures.value in
+      let (at, named) = parts.3 old way.in-Some-found.is in
+      let still = way.hear.ensures.name ∙ named in
+      subst Told (sym way.told-is)
+        ( grind known.end-self
+        , subst (Others name before.held) (sym held) (others-added name before.held others new parts.0 still)
+        , ( known.in-Some.field-0
+          , grind
+          , grind
+          , grind
+          , old
+          , new
+          , at
+          , named
+          , subst (λ l. In l new) (sym held) (in-end others new)
+          , still
+          , way.hear.ensures.news ) )
+  ]
+
+pub impl-Accounts-offer-returns {𝓁} : impl-Accounts-offer-returns-goal {𝓁}
+impl-Accounts-offer-returns known =
+  let name = known.args.name.now in
+  let when = known.args.when in
+  let number = known.args.number in
+  let asked = known.args.asked in
+  let same-tok = known.args.same in
+  let before = known.args.self.old in
+  let after = known.borrow-tell.new in
+  let told = known.tell-told.result in
+  let taken = known.match-find.value in
+  let tells = known.tell-told.ensures.value in
+  subst (λ a. Offers name when number asked same-tok before a taken) (sym known.end-self) (elim known.match-find.branch [
+    | inl way ↦
+      let (at, named) = known.find.ensures.some way.in-Some.field-0 way.in-Some.is in
+      judged name when number asked same-tok before after told taken way.in-Some.field-0.now
+        known.ranges.self-invariant.alone known.ranges-returned-self.self-invariant.alone at named tells
+        (λ is. elim way.after-if-told.branch [
+          | inl same ↦ (same.if-told.is, same.if-token-number.is)
+          | inr other ↦ absurd (grind (sym is ∙ way.value-is ∙ other.value-is))
+        ])
+        (λ is. elim way.after-if-told.branch [
+          | inl same ↦ absurd (grind (sym is ∙ way.value-is ∙ same.value-is))
+          | inr other ↦ elim other.not-then-told.branch [
+              | inl a ↦ inl a.if-told.is
+              | inr a ↦ inr a.if-token-number.is
+            ]
+        ])
+    | inr way ↦ subst (Offers name when number asked same-tok before after) (sym way.value-is)
+        (unheard name when number asked same-tok before after told (known.find.ensures.none way.in-None.is) tells)
+  ])
+
+pub impl-Accounts-find-loop-account-preserved {𝓁} : impl-Accounts-find-loop-account-preserved-goal {𝓁}
+impl-Accounts-find-loop-account-preserved known =
+  let name = known.args.name.now in
+  let rest = known.borrow-next.new in
+  let x = known.in-Some.field-0.now in
+  let ahead : known.loop-account.account-iterator ≡ x ∷ rest = grind in
+  let (seen, parts, none) = known.loop-account.invariant in
+  let whole : (seen ++ [ x ]) ++ rest ≡ known.args.self.now.held = grind (append_assoc seen [ x ] rest) in
+  let not-x : Named name x → ⊥ = grind (text_eq-eq x.name name) in
+  (seen ++ [ x ], whole, λ account at. elim (in-snoc seen x account at) [
+      | inl old ↦ none account old
+      | inr is ↦ subst (λ a. Named name a → ⊥) (sym is) not-x
+    ])
+
+pub impl-Accounts-find-returns-clause-none {𝓁} : impl-Accounts-find-returns-clause-none-goal {𝓁}
+impl-Accounts-find-returns-clause-none known is account at =
+  let (seen, parts, none) = known.loop-account.invariant in
+  let same : seen ≡ known.args.self.now.held = grind (append-nil seen) in
+  none account (subst (λ l. In l account) (sym same) at)
+
+pub impl-Accounts-find-returns-then-eq-clause-some {𝓁} : impl-Accounts-find-returns-then-eq-clause-some-goal {𝓁}
+impl-Accounts-find-returns-then-eq-clause-some known account is =
+  let name = known.args.name.now in
+  let rest = known.borrow-next.new in
+  let x = known.in-Some.field-0.now in
+  let ahead : known.loop-account.account-iterator ≡ x ∷ rest = grind in
+  let (seen, parts, none) = known.loop-account.invariant in
+  let whole : (seen ++ [ x ]) ++ rest ≡ known.args.self.now.held = grind (append_assoc seen [ x ] rest) in
+  let named : Named name x = grind (text_eq-eq x.name name) in
+  subst (λ (a : RefValue Account). In known.args.self.now.held a.now × Named name a.now) grind
+    (subst (λ l. In l x) whole (to-front (seen ++ [ x ]) rest x (in-end seen x)), named)

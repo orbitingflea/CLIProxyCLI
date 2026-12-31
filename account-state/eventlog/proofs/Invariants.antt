@@ -1,0 +1,73 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, Some, [], false, length, min, true, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.eventlog.crate.given use
+    concat_entries-given, contains_u64-given, count_be_entries-given, entry_ids-given,
+    mark_pending-given, split_ready-given, trim_entries-given
+from Rattle.eventlog.specs use AllReady, MarkedList, StrictlyOrdered, count_be, entry_ids_spec, is_be, ready_b
+from Rattle.eventlog.types use BestEffort, Entry
+from Rattle.lists.specs use In
+from native.List use get_elem?, take
+
+abbrev pub contains_u64 {𝓁} : contains_u64-given {𝓁, _}
+contains_u64 = record {
+  loop-i = λ now. (j : ℕ) → j < now.i → get_elem? now.args.ids.now j ≡ Some now.args.target → ⊥;
+}
+
+abbrev pub count_be_entries {𝓁} : count_be_entries-given {𝓁, _}
+count_be_entries = record {
+  loop-i = λ now.
+    (now.i ≤ length now.args.xs.now)
+      × (now.count ≡ count_be (take now.i now.args.xs.now))
+      × (now.count ≤ now.i);
+}
+
+abbrev pub entry_ids {𝓁} : entry_ids-given {𝓁, _}
+entry_ids = record {
+  loop-i = λ now.
+    (now.i ≤ length now.args.xs.now)
+      × (now.out ≡ entry_ids_spec (take now.i now.args.xs.now));
+}
+
+abbrev pub concat_entries {𝓁} : concat_entries-given {𝓁, _}
+concat_entries = record {
+  loop-e = λ now. now.front ++ now.e-iterator ≡ now.args.front ++ now.args.back;
+}
+
+abbrev pub split_ready {𝓁} : split_ready-given {𝓁, _}
+split_ready = record {
+  loop-e = λ now.
+    (before : List Entry)
+      × (before ++ now.e-iterator ≡ now.args.pending)
+      × (now.batch ++ now.rest ≡ before)
+      × AllReady now.batch
+      × (now.blocked ≡ false → now.rest ≡ [])
+      × (now.blocked ≡ true → (h : Entry) × (get_elem? now.rest 0 ≡ Some h) × (ready_b h ≡ false));
+}
+
+abbrev pub trim_entries {𝓁} : trim_entries-given {𝓁, _}
+trim_entries = record {
+  loop-e = λ now.
+    (before : List Entry)
+      × (before ++ now.e-iterator ≡ now.args.xs)
+      × (now.dropped ≤ now.to_drop)
+      × (now.dropped ≡ min (count_be before) now.to_drop)
+      × (count_be now.kept + now.dropped ≡ count_be before)
+      × (before ≡ [] → now.kept ≡ [])
+      × ((bound : ℕ) → StrictlyOrdered now.args.xs bound → StrictlyOrdered now.kept bound)
+      × ((e : Entry) → In now.kept e → In before e)
+      × ((e : Entry) → In before e → is_be e ≡ false → In now.kept e)
+      × ((e : Entry) → In before e → In now.kept e ⊎ ((is_be e ≡ true) × In now.evicted e.id))
+      × ((id : ℕ) → In now.evicted id → In before (record { id = id; kind = BestEffort; }))
+      × ((bound : ℕ) → StrictlyOrdered now.args.xs bound → (id : ℕ) → In now.evicted id → (e : Entry) → In now.kept e → e.id ≢ id)
+      × ((h : Entry) → get_elem? before 0 ≡ Some h → is_be h ≡ false → get_elem? now.kept 0 ≡ Some h);
+}
+
+abbrev pub mark_pending {𝓁} : mark_pending-given {𝓁, _}
+mark_pending = record {
+  loop-e = λ now.
+    (before : List Entry)
+      × (before ++ now.e-iterator ≡ now.args.pending)
+      × MarkedList now.args.ids.now before now.out;
+}

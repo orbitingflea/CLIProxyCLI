@@ -1,0 +1,167 @@
+//! Routes tab-separated `eventlog_*` IPC requests to the proven `eventlog` queue crate.
+
+use std::collections::HashMap;
+
+use eventlog::{Kind, Queue};
+
+#[derive(Default)]
+pub struct EventLogState {
+    next_qid: u64,
+    queues: HashMap<u64, Queue>,
+}
+
+fn number(text: &str) -> Result<u64, String> {
+    text.parse().map_err(|_| format!("no number {text}"))
+}
+
+fn size(text: &str) -> Result<usize, String> {
+    text.parse().map_err(|_| format!("no size {text}"))
+}
+
+fn flag(text: &str) -> Result<bool, String> {
+    match text {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        _ => Err(format!("no flag {text}")),
+    }
+}
+
+fn join_u64(values: &[u64]) -> String {
+    let mut out = String::new();
+    for (idx, value) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&value.to_string());
+    }
+    out
+}
+
+fn queue_mut<'a>(state: &'a mut EventLogState, qid_text: &str) -> Result<&'a mut Queue, String> {
+    let qid = number(qid_text)?;
+    state.queues.get_mut(&qid).ok_or_else(|| format!("no eventlog {qid}"))
+}
+
+pub fn reply(state: &mut EventLogState, verb: &str, rest: &[&str]) -> Result<String, String> {
+    match (verb, rest) {
+        ("eventlog_open", [max_pending]) => {
+            let cap = size(max_pending)?;
+            if state.next_qid == u64::MAX {
+                return Err("no numbers are left".to_string());
+            }
+            state.next_qid += 1;
+            let qid = state.next_qid;
+            state.queues.insert(qid, eventlog::new(cap));
+            Ok(qid.to_string())
+        }
+        ("eventlog_close", [qid_text]) => {
+            let qid = number(qid_text)?;
+            if state.queues.remove(&qid).is_some() {
+                Ok(String::new())
+            } else {
+                Err(format!("no eventlog {qid}"))
+            }
+        }
+        ("eventlog_push", [qid_text, "best_effort"]) => {
+            let q = queue_mut(state, qid_text)?;
+            let id = eventlog::push(q, Kind::BestEffort)
+                .ok_or_else(|| "no numbers are left".to_string())?;
+            Ok(id.to_string())
+        }
+        ("eventlog_push", [qid_text, "confirmed", log_id, ready]) => {
+            let lid = number(log_id)?;
+            let is_ready = flag(ready)?;
+            let q = queue_mut(state, qid_text)?;
+            let id = eventlog::push(q, Kind::Confirmed(lid, is_ready))
+                .ok_or_else(|| "no numbers are left".to_string())?;
+            Ok(id.to_string())
+        }
+        ("eventlog_mark_ready", [qid_text, id_texts @ ..]) => {
+            let mut ids = Vec::with_capacity(id_texts.len());
+            for raw in id_texts {
+                ids.push(number(raw)?);
+            }
+            let q = queue_mut(state, qid_text)?;
+            eventlog::mark_ready(q, &ids);
+            Ok(String::new())
+        }
+        ("eventlog_take_ready", [qid_text]) => {
+            let q = queue_mut(state, qid_text)?;
+            match eventlog::take_ready(q) {
+                None => Ok("none".to_string()),
+                Some((batch, evicted)) => {
+                    Ok(format!("some\t{}\t{}", join_u64(&batch), join_u64(&evicted)))
+                }
+            }
+        }
+        ("eventlog_commit_flush", [qid_text]) => {
+            let q = queue_mut(state, qid_text)?;
+            match eventlog::commit_flush(q) {
+                None => Ok("none".to_string()),
+                Some(committed) => Ok(format!("some\t{}", join_u64(&committed))),
+            }
+        }
+        ("eventlog_fail_flush", [qid_text]) => {
+            let q = queue_mut(state, qid_text)?;
+            match eventlog::fail_flush(q) {
+                None => Ok("none".to_string()),
+                Some(evicted) => Ok(format!("some\t{}", join_u64(&evicted))),
+            }
+        }
+        _ => Err("a request is not readable".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(state: &mut EventLogState, request: &str) -> Result<String, String> {
+        let parts: Vec<&str> = request.split('|').collect();
+        reply(state, parts[0], &parts[1..]).map(|out| out.replace('\t', "|"))
+    }
+
+    #[test]
+    fn ready_prefix_gating_eviction_and_requeue_follow_protocol() {
+        let mut state = EventLogState::default();
+        let qid = ask(&mut state, "eventlog_open|2").unwrap();
+        assert_eq!(qid, "1");
+        assert_eq!(ask(&mut state, "eventlog_commit_flush|1").unwrap(), "none");
+        assert_eq!(ask(&mut state, "eventlog_fail_flush|1").unwrap(), "none");
+
+        assert_eq!(ask(&mut state, "eventlog_push|1|best_effort").unwrap(), "1");
+        assert_eq!(ask(&mut state, "eventlog_push|1|confirmed|10|0").unwrap(), "2");
+        assert_eq!(ask(&mut state, "eventlog_push|1|best_effort").unwrap(), "3");
+        assert_eq!(ask(&mut state, "eventlog_push|1|best_effort").unwrap(), "4");
+        assert_eq!(ask(&mut state, "eventlog_push|1|best_effort").unwrap(), "5");
+
+        assert_eq!(ask(&mut state, "eventlog_take_ready|1").unwrap(), "some|1|3");
+        assert_eq!(ask(&mut state, "eventlog_take_ready|1").unwrap(), "none");
+
+        // Concurrent push while row 1 is in flight; then fail_flush prepends row 1 and trims oldest best-effort (row 1).
+        assert_eq!(ask(&mut state, "eventlog_push|1|best_effort").unwrap(), "6");
+        assert_eq!(ask(&mut state, "eventlog_fail_flush|1").unwrap(), "some|1,4");
+
+        // Head is now unready confirmed row 2; take_ready returns empty batch and does not enter in-flight.
+        assert_eq!(ask(&mut state, "eventlog_take_ready|1").unwrap(), "some||");
+        assert_eq!(ask(&mut state, "eventlog_commit_flush|1").unwrap(), "none");
+
+        assert_eq!(ask(&mut state, "eventlog_mark_ready|1|10").unwrap(), "");
+        assert_eq!(ask(&mut state, "eventlog_take_ready|1").unwrap(), "some|2,5,6|");
+        assert_eq!(ask(&mut state, "eventlog_commit_flush|1").unwrap(), "some|2,5,6");
+        assert_eq!(ask(&mut state, "eventlog_commit_flush|1").unwrap(), "none");
+        assert_eq!(ask(&mut state, "eventlog_close|1").unwrap(), "");
+        assert!(ask(&mut state, "eventlog_take_ready|1").is_err());
+    }
+
+    #[test]
+    fn malformed_requests_are_refused() {
+        let mut state = EventLogState::default();
+        assert!(ask(&mut state, "eventlog_open|-1").is_err());
+        assert!(ask(&mut state, "eventlog_push|99|best_effort").is_err());
+        let _ = ask(&mut state, "eventlog_open|1").unwrap();
+        assert!(ask(&mut state, "eventlog_push|1|confirmed|1|2").is_err());
+        assert!(ask(&mut state, "eventlog_mark_ready|1|nope").is_err());
+        assert!(ask(&mut state, "eventlog_unknown|1").is_err());
+    }
+}

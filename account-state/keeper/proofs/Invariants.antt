@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.keeper.crate.given use facts-given, first-given, is_led-given, latest_read-given, standing-given
+from Rattle.keeper.specs use Best, Gathered, Latest, Leads, fact-notes, limit-note, limits-of, source-of, state-notes, usage-note
+from Rattle.notes.types use Fact, Note
+from RattleGenerated.Prelude use List, ◌++◌, ◌≡◌
+from std.List use map
+
+abbrev pub facts {𝓁} : facts-given {𝓁, _}
+facts = record {
+  loop-limit = λ now. let source = source-of now.args.answer now.args.seen in
+    now.notes ++ map (limit-note source) now.limit-iterator
+      ≡ state-notes now.args.answer.health now.args.answer.persistent source
+        ++ map (limit-note source) (limits-of now.args.answer.health now.args.answer.limits);
+  loop-usage = λ now. now.notes ++ map (usage-note (source-of now.args.answer now.args.seen)) now.usage-iterator
+    ≡ fact-notes now.args.answer now.args.seen;
+}
+
+abbrev pub first {𝓁} : first-given {𝓁, _}
+first = record {
+  loop-note = λ now. (before : List Note) × (before ++ now.note-iterator ≡ now.args.notes.now)
+    × Best now.args.ask now.args.when before now.best;
+}
+
+abbrev pub is_led {𝓁} : is_led-given {𝓁, _}
+is_led = record {
+  loop-note = λ now. (before : List Note) × (before ++ now.note-iterator ≡ now.args.notes.now)
+    × ((by : Fact) → Leads now.args.when before by now.args.fact.now → ⊥);
+}
+
+abbrev pub standing {𝓁} : standing-given {𝓁, _}
+standing = record {
+  loop-note = λ now. (before : List Note) × (before ++ now.note-iterator ≡ now.args.notes.now)
+    × Gathered now.args.when now.args.notes.now before now.found;
+}
+
+abbrev pub latest_read {𝓁} : latest_read-given {𝓁, _}
+latest_read = record {
+  loop-note = λ now. (before : List Note) × (before ++ now.note-iterator ≡ now.args.notes.now)
+    × Latest now.args.when before now.latest;
+}

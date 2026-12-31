@@ -1,0 +1,127 @@
+from RattleGenerated.Prelude use List, inl, inr, ℕ, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.lists.specs use In, in-either, to-back, to-front
+from Rattle.notes.crate.proofs.Steps use onward
+from Rattle.notes.specs use Covers, Current, Lasts, Looks, Numbered, Overrules
+from Rattle.notes.types use Account, Check, Checked, Fact, Found, Note
+from std.Path use subst, sym
+
+abbrev pub Newer : List Note → Fact → Type 0
+Newer held fact = (new : Fact) × In held (Found new) × Overrules (Found new) (Found fact)
+
+abbrev pub Checked-after : List Note → Fact → Type 0
+Checked-after told fact = (check : Check) × In told (Checked check) × (fact.seen < check.began) × Covers check fact
+
+why-gone
+  : (told held : List Note) (fact : Fact)
+    → ((a : Note) → In held a → In told a)
+    → (by : Note)
+    → In held by
+    → Overrules by (Found fact)
+    → Newer held fact ⊎ Checked-after told fact
+why-gone told held fact known (Found new) there over = inl (new, there, over)
+why-gone told held fact known (Checked check) there (later, covers) =
+  inr (check, known (Checked check) there, later, covers)
+
+-- A late old answer pushes nothing out. What was seen is held until it ends, until something no older on the same topic
+-- lasts as long, or until a check that covers it began after it was seen.
+pub not-lost
+  : (now : ℕ) (told held : List Note) (fact : Fact)
+    → Current now told held
+    → In told (Found fact)
+    → now < fact.until
+    → Newer held fact ⊎ Checked-after told fact
+not-lost now told held fact (known, covered, apart) at lasts =
+  let (by, there, over) = covered (Found fact) at lasts in
+  why-gone told held fact (λ a there. (known a there).0) by there over
+
+none-left
+  : (held : List Note) (check : Check) (fact : Fact)
+    → ((note by : Note) → In held note → In held by → Overrules by note → by ≡ note)
+    → In held (Found fact)
+    → Overrules (Checked check) (Found fact)
+    → (by : Note)
+    → In held by
+    → Overrules by (Checked check)
+    → ⊥
+none-left held check fact apart at over (Found new) there above = above
+none-left held check fact apart at over (Checked new) there above =
+  let is : Checked new ≡ Found fact =
+    apart (Found fact) (Checked new) at there
+      (onward (Checked new) (Checked check) (Found fact) above over) in
+  grind
+
+-- A check clears everything that it covers and that was seen before it began.
+pub cleared
+  : (now : ℕ) (told held : List Note) (check : Check) (fact : Fact)
+    → Current now told held
+    → In told (Checked check)
+    → In held (Found fact)
+    → Covers check fact
+    → fact.seen < check.began
+    → ⊥
+cleared now told held check fact (known, covered, apart) at there covers before =
+  let (by, stands, above) = covered (Checked check) at tt in
+  none-left held check fact apart there (before, covers) by stands above
+
+-- Nothing that was seen before a new login is left.
+pub new-login
+  : (now : ℕ) (told held : List Note) (check : Check) (fact : Fact)
+    → Current now told held
+    → In told (Checked check)
+    → check.reach ≡ Account
+    → In held (Found fact)
+    → fact.seen < check.began
+    → ⊥
+new-login now told held check fact current at whole there before =
+  cleared now told held check fact current at there (subst (λ r. Looks r check fact) (sym whole) grind) before
+
+-- It makes no difference in which order things are told.
+pub any-order
+  : (now : ℕ) (told other held kept : List Note) (note : Note)
+    → Numbered told
+    → ((a : Note) → In told a → In other a)
+    → ((a : Note) → In other a → In told a)
+    → Current now told held
+    → Current now other kept
+    → In held note
+    → In kept note
+any-order now told other held kept note numbered there back (known, covered, apart) (known', covered', apart') at =
+  let (told-note, lasts) = known note at in
+  let (twin, stands, over) = covered' note (there note told-note) lasts in
+  let (other-twin, lasts-twin) = known' twin stands in
+  let told-twin = back twin other-twin in
+  let (by, holds, above) = covered twin told-twin lasts-twin in
+  let is : by ≡ note = apart note by at holds (onward by twin note above over) in
+  let same : twin ≡ note =
+    numbered twin note told-twin told-note over (subst (λ n. Overrules n twin) is above) in
+  subst (λ n. In kept n) same stands
+
+lasted : (now later : ℕ) (note : Note) → now ≤ later → Lasts later note → Lasts now note
+lasted now later (Found fact) after lasts = grind
+lasted now later (Checked check) after lasts = tt
+
+outlasts : (now : ℕ) (by note : Note) → Overrules by note → Lasts now note → Lasts now by
+outlasts now (Found new) (Found old) over lasts = grind
+outlasts now (Checked check) note over lasts = tt
+outlasts now (Found fact) (Checked check) over lasts = absurd over
+
+-- What is held is enough to go on from. Told again later together with more, it gives what the whole history gives.
+pub carries-on
+  : (now later : ℕ) (told held more next : List Note)
+    → now ≤ later
+    → Current now told held
+    → Current later (held ++ more) next
+    → Current later (told ++ more) next
+carries-on now later told held more next after (known, covered, apart) (known', covered', apart') =
+  (λ a at. let (from, lasts) = known' a at in elim (in-either held more a from) [
+      | inl old ↦ (to-front told more a (known a old).0, lasts)
+      | inr new ↦ (to-back told more a new, lasts)
+    ]
+    , λ a at lasts. elim (in-either told more a at) [
+        | inl old ↦
+          let (by, there, over) = covered a old (lasted now later a after lasts) in
+          let (top, stands, above) = covered' by (to-front held more by there) (outlasts later by a over lasts) in
+          (top, stands, onward top by a above over)
+        | inr new ↦ covered' a (to-back held more a new) lasts
+      ]
+    , apart')

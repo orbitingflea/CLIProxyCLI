@@ -1,0 +1,67 @@
+from RattleGenerated.Prelude use List, [], inl, inr, ℕ, ◌++◌, ◌∷◌, ◌⊎◌
+from Rattle.lists.specs use In, in-end, in-snoc, to-front
+from Rattle.notes.specs use Current, Lasts, Overrules
+from Rattle.notes.types use Checked, Found, Note
+from std.Path use subst, sym, ◌∙◌
+
+pub itself : (note : Note) → Overrules note note
+itself (Found fact) = grind
+itself (Checked check) = grind
+
+pub onward : (a b c : Note) → Overrules a b → Overrules b c → Overrules a c
+onward (Found a) (Found b) (Found c) ab bc = grind
+onward (Checked a) (Found b) (Found c) ab bc = grind
+onward (Checked a) (Checked b) (Found c) ab bc = grind
+onward (Checked a) (Checked b) (Checked c) ab bc = grind
+onward (Found a) (Checked b) c ab bc = absurd ab
+onward a (Found b) (Checked c) ab bc = absurd bc
+
+pub kept-as-is
+  : (now : ℕ) (told held : List Note) (note : Note)
+    → Current now told held
+    → (Lasts now note → (by : Note) × In held by × Overrules by note)
+    → Current now (told ++ [ note ]) held
+kept-as-is now told held note (known, covered, apart) gone =
+  (λ a at. (to-front told [ note ] a (known a at).0, (known a at).1)
+    , λ a at lasts. elim (in-snoc told note a at) [
+        | inl before ↦ covered a before lasts
+        | inr is ↦
+          let (by, there, over) = gone (subst (Lasts now) is lasts) in
+          (by, there, subst (Overrules by) (sym is) over)
+      ]
+    , apart)
+
+pub taken-in
+  : (now : ℕ) (told held rest : List Note) (note : Note)
+    → Current now told held
+    → Lasts now note
+    → ((by : Note) → In held by → Overrules by note → ⊥)
+    → ((old : Note) → In rest old → In held old × (Overrules note old → ⊥))
+    → ((old : Note) → In held old → In rest old ⊎ Overrules note old)
+    → Current now (told ++ [ note ]) (rest ++ [ note ])
+taken-in now told held rest note (known, covered, apart) lasts news left kept =
+  (λ a at. elim (in-snoc rest note a at) [
+      | inl old ↦
+        let (told-a, lasts-a) = known a (left a old).0 in
+        (to-front told [ note ] a told-a, lasts-a)
+      | inr is ↦ subst (λ n. In (told ++ [ note ]) n × Lasts now n) (sym is) (in-end told note, lasts)
+    ]
+    , λ a at lasts-a. elim (in-snoc told note a at) [
+        | inl before ↦
+          let (by, there, over) = covered a before lasts-a in
+          elim (kept by there) [
+            | inl still ↦ (by, to-front rest [ note ] by still, over)
+            | inr gone ↦ (note, in-end rest note, onward note by a gone over)
+          ]
+        | inr is ↦ (note, in-end rest note, subst (Overrules note) (sym is) (itself note))
+      ]
+    , λ a by at there over. elim (in-snoc rest note a at) [
+        | inl a-old ↦ elim (in-snoc rest note by there) [
+            | inl by-old ↦ apart a by (left a a-old).0 (left by by-old).0 over
+            | inr is ↦ absurd ((left a a-old).1 (subst (λ n. Overrules n a) is over))
+          ]
+        | inr a-is ↦ elim (in-snoc rest note by there) [
+            | inl by-old ↦ absurd (news by (left by by-old).0 (subst (Overrules by) a-is over))
+            | inr is ↦ is ∙ sym a-is
+          ]
+      ])

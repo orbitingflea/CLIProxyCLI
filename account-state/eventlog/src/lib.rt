@@ -1,0 +1,226 @@
+//! Pure verified queue for ordered event logging: best-effort backpressure,
+//! confirmed-row preservation, unready head-of-line gating, and single in-flight flush.
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from RattleGenerated.Prelude use length, ◌++◌ };
+ghost { from Rattle.lists.specs use In };
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Kind {
+    BestEffort,
+    Confirmed(u64, bool),
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub id: u64,
+    pub kind: Kind,
+}
+
+#[derive(Drop)]
+pub struct Queue {
+    pub next_id: u64,
+    pub max_pending: usize,
+    pub pending: Vec<Entry>,
+    pub in_flight: Vec<Entry>,
+    ghost ordered: { specs.StrictlyOrdered (in_flight ++ pending) next_id },
+    ghost ready_in_flight: { specs.AllReady in_flight },
+    ghost next_pos: { 1 ≤ next_id },
+}
+
+fn is_best_effort(e: Entry) -> bool
+    ensures { result ≡ specs.is_be e }
+{
+    matches!(e.kind, Kind::BestEffort)
+}
+
+fn is_ready(e: Entry) -> bool
+    ensures { result ≡ specs.ready_b e }
+{
+    match e.kind {
+        Kind::BestEffort => true,
+        Kind::Confirmed(_, ready) => ready,
+    }
+}
+
+fn contains_u64(ids: &[u64], target: u64) -> bool
+    ensures found { result ≡ true → In ids.now target }
+    ensures none { result ≡ false → In ids.now target → ⊥ }
+{
+    for i in 0..ids.len() {
+        if ids[i] == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn count_be_entries(xs: &[Entry]) -> usize
+    ensures { result ≡ specs.count_be xs.now }
+{
+    let mut count: usize = 0;
+    for i in 0..xs.len() {
+        if is_best_effort(xs[i]) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn entry_ids(xs: &[Entry]) -> Vec<u64>
+    ensures { result ≡ specs.entry_ids_spec xs.now }
+{
+    let mut out = Vec::new();
+    for i in 0..xs.len() {
+        out.push(xs[i].id);
+    }
+    out
+}
+
+fn concat_entries(mut front: Vec<Entry>, back: Vec<Entry>) -> Vec<Entry>
+    ensures { result ≡ front ++ back }
+{
+    for e in back {
+        front.push(e);
+    }
+    front
+}
+
+fn split_ready(pending: Vec<Entry>) -> (Vec<Entry>, Vec<Entry>)
+    ensures { specs.SplitReady pending result.0 result.1 }
+{
+    let mut batch = Vec::new();
+    let mut rest = Vec::new();
+    let mut blocked = false;
+    for e in pending {
+        if !blocked && is_ready(e) {
+            batch.push(e);
+        } else {
+            blocked = true;
+            rest.push(e);
+        }
+    }
+    (batch, rest)
+}
+
+fn trim_entries(xs: Vec<Entry>, max_pending: usize) -> (Vec<Entry>, Vec<u64>)
+    ensures { specs.Trimmed xs max_pending result.0 result.1 }
+{
+    let total = count_be_entries(&xs);
+    if total <= max_pending {
+        return (xs, Vec::new());
+    }
+    let to_drop = total - max_pending;
+    let mut dropped: usize = 0;
+    let mut kept = Vec::new();
+    let mut evicted = Vec::new();
+    for e in xs {
+        if is_best_effort(e) && dropped < to_drop {
+            evicted.push(e.id);
+            dropped += 1;
+        } else {
+            kept.push(e);
+        }
+    }
+    (kept, evicted)
+}
+
+fn mark_pending(pending: Vec<Entry>, ids: &[u64]) -> Vec<Entry>
+    ensures { specs.MarkedList ids.now pending result }
+{
+    let mut out = Vec::new();
+    for e in pending {
+        let next = match e.kind {
+            Kind::Confirmed(lid, false) => {
+                if contains_u64(ids, lid) {
+                    Entry { id: e.id, kind: Kind::Confirmed(lid, true) }
+                } else {
+                    e
+                }
+            }
+            _ => e,
+        };
+        out.push(next);
+    }
+    out
+}
+
+pub fn new(max_pending: usize) -> Queue
+    ensures {
+        (result.next_id ≡ 1)
+            × (result.max_pending ≡ max_pending)
+            × (result.pending ≡ [])
+            × (result.in_flight ≡ [])
+    }
+{
+    Queue {
+        next_id: 1,
+        max_pending,
+        pending: Vec::new(),
+        in_flight: Vec::new(),
+    }
+}
+
+pub fn push(q: &mut Queue, kind: Kind) -> Option<u64>
+    ensures { specs.Pushed q.old kind result q.new }
+{
+    if q.next_id == u64::MAX {
+        return None;
+    }
+    let id = q.next_id;
+    q.next_id += 1;
+    q.pending.push(Entry { id, kind });
+    Some(id)
+}
+
+pub fn mark_ready(q: &mut Queue, ids: &[u64])
+    ensures { specs.MarkedReady q.old ids.now q.new }
+{
+    let mut pending = Vec::new();
+    std::mem::swap(&mut q.pending, &mut pending);
+    q.pending = mark_pending(pending, ids);
+}
+
+pub fn take_ready(q: &mut Queue) -> Option<(Vec<u64>, Vec<u64>)>
+    ensures { specs.TookReady q.old result q.new }
+{
+    if !q.in_flight.is_empty() {
+        return None;
+    }
+    let mut pending = Vec::new();
+    std::mem::swap(&mut q.pending, &mut pending);
+    let (batch, rest) = split_ready(pending);
+    let batch_ids = entry_ids(&batch);
+    let (kept, evicted) = trim_entries(rest, q.max_pending);
+    q.in_flight = batch;
+    q.pending = kept;
+    Some((batch_ids, evicted))
+}
+
+pub fn commit_flush(q: &mut Queue) -> Option<Vec<u64>>
+    ensures { specs.CommittedFlush q.old result q.new }
+{
+    if q.in_flight.is_empty() {
+        return None;
+    }
+    let mut in_flight = Vec::new();
+    std::mem::swap(&mut q.in_flight, &mut in_flight);
+    Some(entry_ids(&in_flight))
+}
+
+pub fn fail_flush(q: &mut Queue) -> Option<Vec<u64>>
+    ensures { specs.FailedFlush q.old result q.new }
+{
+    if q.in_flight.is_empty() {
+        return None;
+    }
+    let mut in_flight = Vec::new();
+    let mut pending = Vec::new();
+    std::mem::swap(&mut q.in_flight, &mut in_flight);
+    std::mem::swap(&mut q.pending, &mut pending);
+    let combined = concat_entries(in_flight, pending);
+    let (kept, evicted) = trim_entries(combined, q.max_pending);
+    q.pending = kept;
+    Some(evicted)
+}

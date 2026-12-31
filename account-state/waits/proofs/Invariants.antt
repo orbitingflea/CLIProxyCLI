@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.waits.crate.given use impl-Tries-due-given
+from Rattle.waits.specs use wait
+
+abbrev pub impl-Tries-due {𝓁} : impl-Tries-due-given {𝓁, _}
+impl-Tries-due = record {
+  loop-counted = λ now.
+    (1 ≤ now.counted)
+      × (1 < now.counted → now.counted ≤ now.args.self.fails)
+      × (now.args.self.fails ≡ 0 → now.wait ≡ now.args.idle)
+      × (1 ≤ now.args.self.fails → now.wait ≤ now.args.most)
+      × (1 ≤ now.args.self.fails → now.wait ≡ wait now.counted now.args.idle now.args.first now.args.most);
+  loop-counted-measure = λ now. now.args.self.fails - now.counted;
+}

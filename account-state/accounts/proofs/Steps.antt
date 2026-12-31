@@ -1,0 +1,133 @@
+from RattleGenerated.Prelude use true, false, max, Bool, List, None, Option, Some, [], inl, inr, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.accounts.specs use Tells, Offers, Alone, Named, Others, Parted
+from Rattle.accounts.types use Issued, Accounts, Account
+from Rattle.keeper.types use When
+from Rattle.lists.specs use In, in-end, in-snoc, to-front
+from std.Path use refl, subst, sym, ◌∙◌
+
+pub meets
+  : (name : List ℕ) (seen others : List Account) (found : Option Account) (account : Account)
+    → Parted name seen found others
+    → Named name account
+    → Parted name (seen ++ [ account ]) (Some account) others
+meets name seen others found account ((into, from), apart, none, some) named =
+  ( ( (λ other is at. elim (in-snoc seen account other at) [
+        | inl old ↦ into other is old
+        | inr same ↦ absurd (is (grind (same, named)))
+      ])
+    , λ other is at. to-front seen [ account ] other (from other is at) )
+  , apart
+  , (λ is. absurd grind)
+  , λ one is.
+      let same : account ≡ one = grind in
+      (subst (In (seen ++ [ account ])) same (in-end seen account), subst (Named name) same named) )
+
+pub passes
+  : (name : List ℕ) (seen others : List Account) (found : Option Account) (account : Account)
+    → Parted name seen found others
+    → (Named name account → ⊥)
+    → Parted name (seen ++ [ account ]) found (others ++ [ account ])
+passes name seen others found account ((into, from), apart, none, some) other-name =
+  ( ( (λ other is at. elim (in-snoc seen account other at) [
+        | inl old ↦ to-front others [ account ] other (into other is old)
+        | inr same ↦ subst (In (others ++ [ account ])) (sym same) (in-end others account)
+      ])
+    , λ other is at. elim (in-snoc others account other at) [
+        | inl old ↦ to-front seen [ account ] other (from other is old)
+        | inr same ↦ subst (In (seen ++ [ account ])) (sym same) (in-end seen account)
+      ] )
+  , (λ other at. elim (in-snoc others account other at) [
+      | inl old ↦ apart other old
+      | inr same ↦ subst (λ a. Named name a → ⊥) (sym same) other-name
+    ])
+  , (λ is other at. elim (in-snoc seen account other at) [
+      | inl old ↦ none is other old
+      | inr same ↦ subst (λ a. Named name a → ⊥) (sym same) other-name
+    ])
+  , λ one is. (to-front seen [ account ] one (some one is).0, (some one is).1) )
+
+pub alone-rest
+  : (name : List ℕ) (held others : List Account) (found : Option Account)
+    → Alone held
+    → Parted name held found others
+    → Alone others
+alone-rest name held others found alone ((into, from), apart, none, some) one other at at' =
+  alone one other (from one (apart one at) at) (from other (apart other at') at')
+
+pub alone-added
+  : (name : List ℕ) (others : List Account) (account : Account)
+    → Alone others
+    → ((other : Account) → In others other → Named name other → ⊥)
+    → Named name account
+    → Alone (others ++ [ account ])
+alone-added name others account alone apart named one other at at' same =
+  elim (in-snoc others account one at) [
+    | inl old ↦ elim (in-snoc others account other at') [
+        | inl old' ↦ alone one other old old' same
+        | inr is' ↦ absurd (apart one old (grind (same, is', named)))
+      ]
+    | inr is ↦ elim (in-snoc others account other at') [
+        | inl old' ↦ absurd (apart other old' (grind (same, is, named)))
+        | inr is' ↦ is ∙ sym is'
+      ]
+  ]
+
+pub others-added
+  : (name : List ℕ) (held others : List Account) (account : Account)
+    → Others name held others
+    → Named name account
+    → Others name held (others ++ [ account ])
+others-added name held others account (into, from) named =
+  ( (λ other is at. to-front others [ account ] other (into other is at))
+  , λ other is at. elim (in-snoc others account other at) [
+      | inl old ↦ from other is old
+      | inr same ↦ absurd (is (grind (same, named)))
+    ] )
+
+pub same-held
+  : (name : List ℕ) (held others : List Account)
+    → Parted name held None others
+    → ((account : Account) → In held account → In others account) × ((account : Account) → In others account → In held account)
+same-held name held others ((into, from), apart, none, some) =
+  ((λ account at. into account (none refl account at) at), λ account at. from account (apart account at) at)
+
+-- Whether the account ends with the number of this question tells whether a newer question had brought a token before.
+pub judged
+  : (name : List ℕ) (when : When) (number asked : ℕ) (same : Bool) (before after : Accounts) (told taken : Bool) (account : Account)
+    → Alone before.held
+    → Alone after.held
+    → In after.held account
+    → Named name account
+    → Tells name when number asked (Issued same) before after told
+    → (taken ≡ true → (told ≡ true) × (account.token ≡ number))
+    → (taken ≡ false → (told ≡ false) ⊎ (account.token ≡ number → ⊥))
+    → Offers name when number asked same before after taken
+judged name when number asked same before after false true account one other at named tells fits differs = absurd grind
+judged name when number asked same before after false false account one other at named tells fits differs = (false, tells, λ is. absurd grind)
+judged name when number asked same before after true taken account one other at named tells fits differs =
+  let (_, _, (ticket, numbered, _, _, old, new, at-old, named-old, at-new, named-new, hears)) = tells in
+  let same-acc : account ≡ new = other account new at at-new (named ∙ sym named-new) in
+  let token : account.token ≡ max old.token number = grind (same-acc, hears.0, numbered) in
+  weighed taken fits differs old at-old named-old token
+  where
+    weighed
+      : (taken : Bool)
+        → (taken ≡ true → (true ≡ true) × (account.token ≡ number))
+        → (taken ≡ false → (true ≡ false) ⊎ (account.token ≡ number → ⊥))
+        → (old : Account)
+        → In before.held old
+        → Named name old
+        → account.token ≡ max old.token number
+        → Offers name when number asked same before after taken
+    weighed true fits differs old at-old named-old token =
+      (tells, λ mine there called. grind (one mine old there at-old (called ∙ sym named-old), (fits refl).1, token))
+    weighed false fits differs old at-old named-old token = (true, tells, λ _. (old, at-old, named-old, grind (differs refl, token)))
+
+pub unheard
+  : (name : List ℕ) (when : When) (number asked : ℕ) (same : Bool) (before after : Accounts) (told : Bool)
+    → ((account : Account) → In after.held account → Named name account → ⊥)
+    → Tells name when number asked (Issued same) before after told
+    → Offers name when number asked same before after false
+unheard name when number asked same before after false none tells = (false, tells, λ is. absurd grind)
+unheard name when number asked same before after true none tells =
+  let (_, _, (ticket, _, _, _, old, new, _, _, at, named, _)) = tells in absurd (none new at named)

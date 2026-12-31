@@ -1,0 +1,20 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.accounts.crate.given use impl-Accounts-find-given, parted-given
+from Rattle.accounts.specs use Named, Parted
+from Rattle.accounts.types use Account
+from Rattle.lists.specs use In
+from RattleGenerated.Prelude use List, ◌++◌, ◌≡◌
+
+abbrev pub parted {𝓁} : parted-given {𝓁, _}
+parted = record {
+  loop-account = λ now. (seen : List Account) × (seen ++ now.account-iterator ≡ now.args.held)
+    × Parted now.args.name.now seen now.found now.others;
+}
+
+abbrev pub impl-Accounts-find {𝓁} : impl-Accounts-find-given {𝓁, _}
+impl-Accounts-find = record {
+  loop-account = λ now. (seen : List Account) × (seen ++ now.account-iterator ≡ now.args.self.now.held)
+    × ((account : Account) → In seen account → Named now.args.name.now account → ⊥);
+}
