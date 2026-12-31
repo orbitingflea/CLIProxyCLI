@@ -245,20 +245,22 @@ def test_e2e_sse_live_streaming_and_codex_websocket(tmp_path: Path) -> None:
             w.close()
 
             r, w = await open_tls(addr, "chatgpt.com", credential("l-cx"), ca)
-            head = await send(
-                r,
-                w,
-                b"GET /backend-api/codex/responses HTTP/1.1\r\n"
-                b"Host: chatgpt.com\r\n"
-                b"Upgrade: websocket\r\n"
-                b"Connection: Upgrade\r\n"
-                b"Sec-WebSocket-Key: "
-                + base64.b64encode(b"the sample nonce")
-                + b"\r\n"
-                b"Sec-WebSocket-Version: 13\r\n"
-                b"authorization: Bearer dummy-codex\r\n"
-                b"chatgpt-account-id: ws-acct-42\r\n\r\n",
+            ws_key = base64.b64encode(b"the sample nonce")
+            ws_req = b"\r\n".join(
+                [
+                    b"GET /backend-api/codex/responses HTTP/1.1",
+                    b"Host: chatgpt.com",
+                    b"Upgrade: websocket",
+                    b"Connection: Upgrade",
+                    b"Sec-WebSocket-Key: " + ws_key,
+                    b"Sec-WebSocket-Version: 13",
+                    b"authorization: Bearer dummy-codex",
+                    b"chatgpt-account-id: ws-acct-42",
+                    b"",
+                    b"",
+                ]
             )
+            head = await send(r, w, ws_req)
             assert head.status_code == 101
             assert ws_headers[b"authorization"] == b"Bearer real-codex-v1"
             assert ws_headers[b"chatgpt-account-id"] == b"ws-acct-42"
