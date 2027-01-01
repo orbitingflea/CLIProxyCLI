@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -50,6 +51,8 @@ from cliproxycli.reset_credits import resolve_agy_plan
 
 _LOG = logging.getLogger("cliproxycli.providers.agy")
 TOKEN_FILE = os.path.join(".gemini", "antigravity-cli", "antigravity-oauth-token")
+LOG_DIR = os.path.join(".gemini", "antigravity-cli", "log")
+KEPT_CLI_LOGS = 300
 AGY_REFRESH_MARGIN_S = 600.0
 USAGE_ARGS = ("-p", "/usage", "--output-format", "json", "--print-timeout", "60s")
 PROBE_ARGS = (
@@ -328,6 +331,7 @@ class AgyAdapter(BaseAdapter):
         self._set_plan_credits(fallback_plan=tok.auth_method, identity=tok.who)
         argv, env = self._command(self.home)
         rc, out = self._run_argv(lock_fd, argv, env, cwd=self.home)
+        self._prune_cli_logs_locked()
         read = parse_agy_usage(out, self._clock()) if rc == 0 else None
         if read is not None and expected_who is not None:
             try:
@@ -344,6 +348,18 @@ class AgyAdapter(BaseAdapter):
                 needs_login=True,
             )
         return None
+
+    def _prune_cli_logs_locked(self) -> None:
+        """Delete all but the newest `KEPT_CLI_LOGS` `agy` logs inside the home."""
+        log_dir = Path(self.home, LOG_DIR)
+        try:
+            if log_dir.resolve() != log_dir:
+                return
+            logs = sorted(log_dir.glob("cli-*.log"), key=lambda p: p.stat().st_mtime)
+            for log in logs[:-KEPT_CLI_LOGS]:
+                log.unlink()
+        except OSError as err:
+            _LOG.warning("account %s: agy log cleanup failed: %s", self.account_id, err)
 
     def _force_refresh_token_locked(
         self,
