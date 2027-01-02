@@ -28,7 +28,17 @@ from cliproxycli.hook.link_check import (
 from cliproxycli.hook.resume import find_codex_session, write_file_nofollow
 from cliproxycli.hook.terminal_args import Invocation, TerminalError, parse
 
-__all__ = ["TERMINAL_ACTIVE_ENV", "Invocation", "Session", "TerminalError", "parse"]
+__all__ = [
+    "TERMINAL_ACTIVE_ENV",
+    "Invocation",
+    "Session",
+    "TerminalError",
+    "choose",
+    "history",
+    "legacy_cwd",
+    "parse",
+    "seed_preferences",
+]
 
 TERMINAL_ACTIVE_ENV = "CLI_PROXY_TERMINAL_ACTIVE"
 
@@ -91,18 +101,30 @@ def _transcript_mtime(path: Path, provider: str) -> int | None:
     if path.suffix not in _HISTORY_SUFFIXES[provider]:
         return None
     try:
-        if path.resolve() != path:
-            return None
-        info = path.stat()
+        info = path.lstat()
         if (
             not stat.S_ISREG(info.st_mode)
             or not info.st_size
+            or path.resolve() != path
             or (provider == "codex" and _is_codex_subagent(path))
         ):
             return None
         return info.st_mtime_ns
     except (OSError, RuntimeError, ValueError):
         return None
+
+
+def _history_patterns(provider: str, native_id: str | None) -> tuple[str, ...]:
+    if native_id is None:
+        return _HISTORY[provider]
+    if provider == "codex":
+        return (
+            f"codex/sessions/**/*{native_id}.jsonl",
+            f"codex/archived_sessions/**/*{native_id}.jsonl",
+        )
+    if provider == "claude":
+        return (f"claude/projects/*/{native_id}.jsonl",)
+    return (f"gemini/antigravity-cli/conversations/{native_id}.*",)
 
 
 def history(
@@ -112,7 +134,8 @@ def history(
     if native_id is not None and not _NATIVE_ID.fullmatch(native_id):
         return {}
     found: dict[str, int] = {}
-    for path in chain.from_iterable(directory.glob(p) for p in _HISTORY[provider]):
+    patterns = _history_patterns(provider, native_id)
+    for path in chain.from_iterable(directory.glob(p) for p in patterns):
         native = path.stem[-36:] if provider == "codex" else path.stem
         if (
             native == native_id
@@ -129,13 +152,20 @@ def _sessions(
     only: Path | None = None,
     *,
     native_id: str | None = None,
+    skip_calls: bool = False,
 ) -> list[Session]:
     """List the conversations of `provider`, or those that ran in folder `only`."""
     if native_id is not None and not _NATIVE_ID.fullmatch(native_id):
         return []
     rows: list[Session] = []
+    call_prefix = f"term-{provider}-call-"
     for directory in root.glob(f"term-{provider}-*"):
         if directory.is_symlink():
+            continue
+        if skip_calls and (
+            directory.name.startswith(call_prefix)
+            or os.path.lexists(directory / ".terminal-call")
+        ):
             continue
         raw_cwd = read_regular_bytes(str(directory / ".terminal-cwd"))
         if raw_cwd is None:
@@ -147,6 +177,42 @@ def _sessions(
                 for native, modified in history(directory, provider, native_id).items()
             )
     return sorted(rows, key=lambda row: (row.modified, row.native), reverse=True)
+
+
+def _titles_for_dir(directory: Path, provider: str) -> dict[str, str]:
+    titles: dict[str, str] = {}
+    if provider == "agy":
+        db = directory / "gemini/antigravity-cli/conversation_summaries.db"
+        if db.resolve() != db or not db.is_file():
+            return titles
+        with (
+            contextlib.suppress(OSError, sqlite3.Error),
+            closing(
+                sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0)
+            ) as con,
+        ):
+            for cid, title in con.execute(
+                "select conversation_id, title from conversation_summaries"
+            ):
+                if isinstance(cid, str) and isinstance(title, str):
+                    titles.setdefault(cid, title)
+        return titles
+    name, key, label = (
+        ("codex/session_index.jsonl", "id", "thread_name")
+        if provider == "codex"
+        else ("claude/history.jsonl", "sessionId", "display")
+    )
+    path = directory / name
+    with contextlib.suppress(OSError):
+        if path.resolve() == path:
+            for data in _jsonl_dicts(path):
+                cid, text = data.get(key), data.get(label)
+                if isinstance(cid, str) and isinstance(text, str):
+                    if provider == "codex":
+                        titles[cid] = text
+                    else:
+                        titles.setdefault(cid, text)
+    return titles
 
 
 def _query_agy_summary(db: Path, native: str, column: str) -> str:
@@ -165,31 +231,6 @@ def _query_agy_summary(db: Path, native: str, column: str) -> str:
     return ""
 
 
-def _title(row: Session, provider: str) -> str:
-    if provider == "agy":
-        return _query_agy_summary(
-            row.directory / "gemini/antigravity-cli/conversation_summaries.db",
-            row.native,
-            "title",
-        )
-    name, key, label = (
-        ("codex/session_index.jsonl", "id", "thread_name")
-        if provider == "codex"
-        else ("claude/history.jsonl", "sessionId", "display")
-    )
-    path = row.directory / name
-    with contextlib.suppress(OSError):
-        if path.resolve() == path:
-            titles = [
-                data[label]
-                for data in _jsonl_dicts(path)
-                if data.get(key) == row.native and isinstance(data.get(label), str)
-            ]
-            if titles:
-                return titles[-1 if provider == "codex" else 0]
-    return ""
-
-
 def choose(
     root: Path,
     provider: str,
@@ -204,20 +245,17 @@ def choose(
         if len(matches) > 1:
             raise TerminalError("Ambiguous terminal session ID")
         return matches[0] if matches else None
-    rows = _sessions(
-        root, provider, None if request.everywhere else request.cwd or Path.cwd()
-    )
-    if (
+    skip_calls = (
         request.resume == "last"
         and request.lane == "long"
         and not request.include_non_interactive
-    ):
-        rows = [
-            row
-            for row in rows
-            if not row.directory.name.startswith(f"term-{provider}-call-")
-            and not os.path.lexists(row.directory / ".terminal-call")
-        ]
+    )
+    rows = _sessions(
+        root,
+        provider,
+        None if request.everywhere else request.cwd or Path.cwd(),
+        skip_calls=skip_calls,
+    )
     if not rows:
         raise TerminalError(
             "" if request.resume == "list" else "No matching terminal sessions",
@@ -226,9 +264,17 @@ def choose(
     if request.resume == "last":
         return rows[0]
     show_title = out_stream.isatty()
+    titles_by_dir: dict[Path, dict[str, str]] = {}
     for index, row in enumerate(rows, 1):
         date = time.strftime("%Y-%m-%d %H:%M", time.localtime(row.modified / 1e9))
-        raw_label = _title(row, provider)[:72] if show_title else ""
+        if show_title:
+            dir_titles = titles_by_dir.get(row.directory)
+            if dir_titles is None:
+                dir_titles = _titles_for_dir(row.directory, provider)
+                titles_by_dir[row.directory] = dir_titles
+            raw_label = dir_titles.get(row.native, "")[:72]
+        else:
+            raw_label = ""
         label = "".join(ch if ch.isprintable() else " " for ch in raw_label)
         line = f"{index:3}  {date}  {row.native}  {str(row.cwd)!r}  {label}"
         out_stream.write(line.rstrip() + "\n")
@@ -325,7 +371,10 @@ def seed_preferences(
     if trace is not None and (data := read_regular_bytes(trace[0])) is not None:
         write_file_nofollow(directory, f"{cli}/settings.json", data)
     sources = [
-        *((r.directory / cli, False) for r in _sessions(root, provider)),
+        *(
+            (d / cli, False)
+            for d in dict.fromkeys(r.directory for r in _sessions(root, provider))
+        ),
         (home / f".{cli}", True),
     ]
     for source, follow in sources:
