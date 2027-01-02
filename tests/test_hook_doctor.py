@@ -167,6 +167,17 @@ def test_doctor_config_failure_skips_network_and_hides_secrets(
     assert "invalid proxy URL" in checks2["config"]["summary"]
     assert "client key format invalid" in checks2["config"]["summary"]
 
+    rc3, out3, _ = _run_doctor_cli(
+        ["--key-file", secret, "--home", str(home), "doctor", "--json", "--offline"],
+        env={"HOME": str(home), "PATH": ""},
+    )
+    assert rc3 == 1
+    assert secret not in out3
+    assert (
+        _by_name(json.loads(out3))["config"]["details"]["error"]
+        == "key_file_unreadable"
+    )
+
 
 def test_doctor_daemon_auth_non_json_and_ca_validation(tmp_path: Path) -> None:
     home = tmp_path / "home"
@@ -270,18 +281,51 @@ def test_doctor_daemon_auth_non_json_and_ca_validation(tmp_path: Path) -> None:
         assert checks4["daemon"]["status"] == "fail"
         assert "codex" in checks4["daemon"]["summary"]
 
+    non_ascii_pem = (
+        b"\xef\xbb\xbf-----BEGIN CERTIFICATE-----\nZm9v\n-----END CERTIFICATE-----\n"
+    )
+    with _stub_http(
+        {"/v1/usage": (200, usage_mixed), "/v1/ca.pem": (200, non_ascii_pem)}
+    ) as url:
+        rc5, out5, _ = _run_doctor_cli(
+            [
+                "--url",
+                url,
+                "--home",
+                str(home),
+                "doctor",
+                "--json",
+                "--provider",
+                "claude",
+            ],
+            env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
+        )
+        assert rc5 == 1
+        assert _by_name(json.loads(out5))["proxy_ca"]["status"] == "fail"
+
 
 def test_doctor_offline_binaries_proxy_and_containers(tmp_path: Path) -> None:
     home = tmp_path / "home"
     (home / ".claude").mkdir(parents=True)
     (home / ".claude" / "CLAUDE.md").write_text("# test\n", encoding="utf-8")
+    env = {"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""}
+
+    rc_fresh, out_fresh, _ = _run_doctor_cli(
+        ["--home", str(home), "doctor", "--json", "--offline", "--provider", "claude"],
+        env=env,
+    )
+    assert rc_fresh == 0
+    fresh_c = _by_name(json.loads(out_fresh))["containers"]
+    assert fresh_c["status"] == "warn"
+    assert fresh_c["details"]["exists"] is False
+    assert fresh_c["details"]["template_drifts"] >= 1
+
     croot = home / ".agent-containers"
     leases = croot / "_leases"
     leases.mkdir(parents=True)
     (leases / "old.json").write_text(
         json.dumps({"lease_id": "old", "expires_at": 1.0}), encoding="utf-8"
     )
-    env = {"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""}
 
     rc, out, _ = _run_doctor_cli(
         ["--home", str(home), "doctor", "--json", "--offline", "--provider", "agy"],
@@ -309,6 +353,31 @@ def test_doctor_offline_binaries_proxy_and_containers(tmp_path: Path) -> None:
         in checks2["containers"]["hint"]
     )
 
+    if os.geteuid() != 0:
+        leases.chmod(0o500)
+        try:
+            rc_ro, out_ro, _ = _run_doctor_cli(
+                [
+                    "--home",
+                    str(home),
+                    "doctor",
+                    "--json",
+                    "--offline",
+                    "--provider",
+                    "claude",
+                ],
+                env=env,
+            )
+            assert rc_ro == 1
+            assert _by_name(json.loads(out_ro))["containers"]["status"] == "fail"
+        finally:
+            leases.chmod(0o700)
+
+
+def test_doctor_proxy_tcp_probe(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""}
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
     srv.listen(4)
@@ -338,26 +407,6 @@ def test_doctor_offline_binaries_proxy_and_containers(tmp_path: Path) -> None:
     finally:
         srv.close()
 
-    if os.geteuid() != 0:
-        leases.chmod(0o500)
-        try:
-            rc_ro, out_ro, _ = _run_doctor_cli(
-                [
-                    "--home",
-                    str(home),
-                    "doctor",
-                    "--json",
-                    "--offline",
-                    "--provider",
-                    "claude",
-                ],
-                env=env,
-            )
-            assert rc_ro == 1
-            assert _by_name(json.loads(out_ro))["containers"]["status"] == "fail"
-        finally:
-            leases.chmod(0o700)
-
 
 def test_doctor_cli_usage_errors(tmp_path: Path) -> None:
     env = {"HOME": str(tmp_path), "CLIPROXYCLI_KEY": RUNNER_KEY}
@@ -370,3 +419,7 @@ def test_doctor_cli_usage_errors(tmp_path: Path) -> None:
     rc2, _, err2 = _run_doctor_cli(["doctor", "--provider", "nope"], env=env)
     assert rc2 == EXIT_USAGE
     assert json.loads(err2)["error"] == "invalid_provider"
+
+    rc3, _, err3 = _run_doctor_cli(["--timeout-s", "0", "doctor"], env=env)
+    assert rc3 == EXIT_USAGE
+    assert json.loads(err3)["error"] == "invalid_timeout_s"

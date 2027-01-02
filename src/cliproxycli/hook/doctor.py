@@ -79,7 +79,13 @@ def _check_config(
     try:
         cfg = resolve_hook_config(opts, env=env, require_key=True)
     except HookError as err:
-        detail = opt_str(err.details.get("detail"))
+        if err.error == "invalid_timeout_s" and "timeout_s" in opts:
+            raise
+        detail = (
+            None
+            if err.error == "key_file_unreadable"
+            else opt_str(err.details.get("detail"))
+        )
         msg = f"{err.error}: {detail}" if detail else err.error
         return (
             _item(
@@ -204,20 +210,24 @@ def _evaluate_usage(
         for name, r in groups.items()
         if r["healthy"] + r["rate_limited"] + r["unknown"] == 0
     ]:
+        bad_unhealthy = sum(groups[n]["unhealthy"] for n in down)
+        bad_disabled = sum(groups[n]["disabled"] for n in down)
         return _item(
             "daemon",
             "fail",
             f"0 usable accounts for {', '.join(down)}"
-            f" ({totals['unhealthy']} unhealthy, {totals['disabled']} disabled)",
+            f" ({bad_unhealthy} unhealthy, {bad_disabled} disabled)",
             details=details,
             hint="re-authenticate or enable at least one account",
         )
     if degraded := [name for name, r in groups.items() if r["healthy"] == 0]:
+        deg_limited = sum(groups[n]["rate_limited"] for n in degraded)
+        deg_unknown = sum(groups[n]["unknown"] for n in degraded)
         return _item(
             "daemon",
             "warn",
             f"0 healthy accounts for {', '.join(degraded)}"
-            f" ({totals['rate_limited']} rate-limited, {totals['unknown']} unknown)",
+            f" ({deg_limited} rate-limited, {deg_unknown} unknown)",
             details=details,
         )
     summary = (
@@ -282,7 +292,7 @@ def _check_proxy_ca(client: HttpClient | None, skip_msg: str) -> dict[str, Any]:
             details={"http_status": status},
         )
     try:
-        pem = data.decode("utf-8")
+        pem = data.decode("ascii")
         if "PRIVATE KEY" in pem:
             raise ValueError("private key in CA bundle")
         ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=pem)
@@ -365,15 +375,25 @@ def _check_binaries(
     )
 
 
-def _containers_path_status(root: str) -> dict[str, Any] | None:
-    if not os.path.exists(root):
+def _containers_path_error(root: str) -> dict[str, Any] | None:
+    try:
+        os.stat(root)
+    except FileNotFoundError:
         if os.path.islink(root):
             return _item("containers", "fail", f"dangling symlink: {root}")
+        parent = os.path.dirname(root) or "/"
+        while parent != "/" and not os.path.exists(parent):
+            parent = os.path.dirname(parent) or "/"
+        if not os.path.isdir(parent) or not os.access(
+            parent, os.R_OK | os.W_OK | os.X_OK
+        ):
+            return _item("containers", "fail", f"cannot create under {parent}")
+        return None
+    except OSError as err:
         return _item(
             "containers",
-            "ok",
-            f"not created yet ({root})",
-            details={"containers_root": root, "exists": False},
+            "fail",
+            f"cannot inspect {root}: {err.strerror or type(err).__name__}",
         )
     leases = os.path.join(root, LEASES_DIR)
     bad = (
@@ -431,8 +451,8 @@ def _check_containers(
 ) -> dict[str, Any]:
     if cfg is None:
         return _item("containers", "skip", "skipped because config check failed")
-    if early := _containers_path_status(cfg.containers_root):
-        return early
+    if err_item := _containers_path_error(cfg.containers_root):
+        return err_item
     try:
         with lease_directory(cfg.containers_root) as dir_fd:
             scan = scan_leases(dir_fd, time.time())
@@ -450,7 +470,7 @@ def _check_containers(
         )
     details = {
         "containers_root": cfg.containers_root,
-        "exists": True,
+        "exists": os.path.exists(cfg.containers_root),
         "active_leases": active,
         "stale_leases": stale,
         "template_drifts": drifts,
