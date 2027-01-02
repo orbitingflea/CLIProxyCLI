@@ -104,15 +104,14 @@ def prune_stale_leases(
     cutoff = now - max_age_s
     removed = 0
     for name, (record, mtime) in scan.stale.items():
-        if mtime <= 0 or mtime > cutoff:
+        if (
+            mtime <= 0
+            or mtime > cutoff
+            or not record.has_safe_container(containers_root)
+        ):
             continue
-        cdir = record.container_dir
-        if cdir and os.path.isdir(cdir):
-            try:
-                scan.clear_credentials(containers_root, record)
-            except OSError:
-                continue
         try:
+            scan.clear_credentials(containers_root, record)
             os.unlink(name, dir_fd=directory)
         except OSError:
             continue

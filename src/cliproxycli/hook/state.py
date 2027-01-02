@@ -485,6 +485,7 @@ def touch_marker(root: str, cdir: str | None, marker: str) -> None:
 class LeaseScan:
     owners: dict[str, str] = field(default_factory=dict)
     stale: dict[str, tuple[LeaseRecord, float]] = field(default_factory=dict)
+    cleared: set[str] = field(default_factory=set)
 
     def clear_credentials(self, root: str, record: LeaseRecord) -> None:
         if record.provider is None:
@@ -493,8 +494,10 @@ class LeaseScan:
             contextlib.suppress(FileNotFoundError, NotADirectoryError),
             record.open_config_dir(root) as path,
         ):
-            if os.path.realpath(path) not in self.owners:
+            real = os.path.realpath(path)
+            if real not in self.owners and real not in self.cleared:
                 clear_staged_creds(root, record.provider, path)
+                self.cleared.add(real)
 
 
 def scan_leases(directory: int | None, now: float, exclude: str = "") -> LeaseScan:

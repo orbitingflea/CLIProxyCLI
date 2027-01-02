@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 from _hook_helpers import HookDaemonSpec, hook_cfg, live_hook_daemon
 
+from cliproxycli.hook import state as hook_state
 from cliproxycli.hook.claude_locks import ClaudeCredLocks
 from cliproxycli.hook.container_gc import gc_containers
 from cliproxycli.hook.container_links import DEFAULT_GC_MAX_AGE_S, LEASES_DIR
@@ -308,8 +310,94 @@ def test_prune_preserves_symlinked_sibling_credentials(tmp_path: Path) -> None:
     )
 
     cleanup_local_release(root, LeaseOwner("own", 1, None))
-    assert load_lease_record(root, "stale-link") is None
+    assert load_lease_record(root, "stale-link") is not None
     assert saved_auth.read_text(encoding="utf-8") == "saved-secret"
+
+
+def test_prune_keeps_lease_on_fs_error_and_deduplicates_cred_clears(
+    tmp_path: Path,
+) -> None:
+    root = str(tmp_path)
+    now = time.time()
+    old_ts = now - DEFAULT_GC_MAX_AGE_S - 600.0
+
+    blocked = tmp_path / "blocked"
+    blocked_auth = blocked / "codex" / "auth.json"
+    blocked_auth.parent.mkdir(parents=True)
+    blocked_auth.write_text("must-stay", encoding="utf-8")
+    _write_aged_lease(
+        root,
+        "old-blocked",
+        {
+            "lease_id": "old-blocked",
+            "lease_epoch": 1,
+            "provider": "codex",
+            "container_dir": str(blocked),
+            "host_config_dir": str(blocked / "codex"),
+            "expires_at": old_ts,
+            "local_expires_at": old_ts,
+        },
+        old_ts,
+    )
+
+    dup_dir = tmp_path / "dup-container"
+    dup_auth = dup_dir / "codex" / "auth.json"
+    dup_auth.parent.mkdir(parents=True)
+    dup_auth.write_text("dup-cred", encoding="utf-8")
+    for idx in range(3):
+        _write_aged_lease(
+            root,
+            f"dup-{idx}",
+            {
+                "lease_id": f"dup-{idx}",
+                "lease_epoch": idx + 1,
+                "provider": "codex",
+                "container_dir": str(dup_dir),
+                "host_config_dir": str(dup_dir / "codex"),
+                "expires_at": old_ts,
+                "local_expires_at": old_ts,
+            },
+            old_ts,
+        )
+
+    own_dir = tmp_path / "own"
+    (own_dir / "codex").mkdir(parents=True)
+    save_lease_record(
+        root,
+        "own",
+        {
+            "lease_id": "own",
+            "lease_epoch": 1,
+            "provider": "codex",
+            "container_dir": str(own_dir),
+            "host_config_dir": str(own_dir / "codex"),
+            "expires_at": now + 3600.0,
+            "local_expires_at": now + 3600.0,
+        },
+    )
+
+    real_clear = hook_state.clear_staged_creds
+    calls: list[str] = []
+
+    def _counting_clear(containers_root: str, provider: str, path: str) -> bool:
+        calls.append(os.path.realpath(path))
+        return real_clear(containers_root, provider, path)
+
+    os.chmod(blocked, 0o000)
+    try:
+        with patch.object(
+            hook_state, "clear_staged_creds", side_effect=_counting_clear
+        ):
+            cleanup_local_release(root, LeaseOwner("own", 1, None))
+    finally:
+        os.chmod(blocked, 0o700)
+
+    assert load_lease_record(root, "old-blocked") is not None
+    assert blocked_auth.read_text(encoding="utf-8") == "must-stay"
+    for idx in range(3):
+        assert load_lease_record(root, f"dup-{idx}") is None
+    assert not dup_auth.exists()
+    assert calls.count(os.path.realpath(dup_dir / "codex")) == 1
 
 
 def test_prepare_resuming_container_with_old_expired_lease_keeps_new_credentials(
