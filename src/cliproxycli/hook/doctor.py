@@ -337,7 +337,10 @@ def _check_proxy(
 
 
 def _check_binaries(
-    providers: tuple[str, ...], env: Mapping[str, str]
+    providers: tuple[str, ...],
+    env: Mapping[str, str],
+    *,
+    explicit_providers: bool,
 ) -> dict[str, Any]:
     path_env = env.get("PATH")
     found: dict[str, str | None] = {}
@@ -355,7 +358,7 @@ def _check_binaries(
             missing.append(prov)
     if "agy" in providers:
         found["bwrap"] = shutil.which("bwrap", path=path_env)
-        if found["bwrap"] is None:
+        if found["bwrap"] is None and (explicit_providers or found["agy"] is not None):
             return _item(
                 "binaries",
                 "fail",
@@ -479,6 +482,7 @@ def _check_containers(
         "exists": os.path.exists(cfg.containers_root),
         "active_leases": active,
         "stale_leases": stale,
+        "reclaimable": reclaimable,
         "template_drifts": drifts,
     }
     template_cmd = "check" if unreconciled > 0 else ("sync" if syncable > 0 else None)
@@ -490,6 +494,8 @@ def _check_containers(
         template_cmd=template_cmd,
     )
     summary = f"{active} active, {stale} stale lease(s), {drifts} template drift(s)"
+    if reclaimable > 0:
+        summary += f", {reclaimable} reclaimable"
     return _item(
         "containers", "warn" if hint else "ok", summary, details=details, hint=hint
     )
@@ -541,7 +547,7 @@ def run_doctor(
         ),
         _check_proxy_ca(client, skip_msg),
         _check_proxy(cfg, selected, skip_msg),
-        _check_binaries(selected, src_env),
+        _check_binaries(selected, src_env, explicit_providers=explicit_providers),
         _check_containers(cfg, opts, selected, explicit_providers=explicit_providers),
     ]
     summary = {

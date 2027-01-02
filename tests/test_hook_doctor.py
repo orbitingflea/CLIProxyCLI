@@ -550,3 +550,60 @@ def test_doctor_summary_includes_disabled_account_count(tmp_path: Path) -> None:
     assert (
         "1 healthy, 0 rate-limited, 0 unknown, 0 unhealthy, 1 disabled across 2" in out
     )
+
+
+def test_doctor_default_providers_without_agy_warns_instead_of_failing_bwrap(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    bin_dir = tmp_path / "bin"
+    write_shim(bin_dir / "claude", "import sys; sys.exit(0)\n")
+    env = {"HOME": str(home), "PATH": str(bin_dir), "CLIPROXYCLI_KEY": RUNNER_KEY}
+
+    rc, out, _ = _run_doctor_cli(
+        ["--home", str(home), "doctor", "--json", "--offline"],
+        env=env,
+    )
+    assert rc == 0
+    binaries = _by_name(json.loads(out))["binaries"]
+    assert binaries["status"] == "warn"
+    assert "codex" in binaries["summary"]
+    assert "agy" in binaries["summary"]
+
+    write_shim(bin_dir / "agy", "import sys; sys.exit(0)\n")
+    rc2, out2, _ = _run_doctor_cli(
+        ["--home", str(home), "doctor", "--json", "--offline"],
+        env=env,
+    )
+    assert rc2 == 1
+    binaries2 = _by_name(json.loads(out2))["binaries"]
+    assert binaries2["status"] == "fail"
+    assert "bwrap" in binaries2["summary"]
+
+
+def test_doctor_reclaimable_ephemeral_container_reported_in_summary(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    croot = home / ".agent-containers"
+    ephemeral = croot / "ephemeral-old-1"
+    ephemeral.mkdir(parents=True)
+    marker = ephemeral / ".ephemeral"
+    marker.write_text("", encoding="utf-8")
+    os.utime(marker, (1.0, 1.0))
+    os.utime(ephemeral, (1.0, 1.0))
+    env = {"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""}
+
+    rc, out, _ = _run_doctor_cli(
+        ["--home", str(home), "doctor", "--json", "--offline", "--provider", "claude"],
+        env=env,
+    )
+    assert rc == 0
+    containers = _by_name(json.loads(out))["containers"]
+    assert containers["status"] == "warn"
+    assert containers["details"]["stale_leases"] == 0
+    assert containers["details"]["reclaimable"] == 1
+    assert "1 reclaimable" in containers["summary"]
+    assert "gc" in containers["hint"]
