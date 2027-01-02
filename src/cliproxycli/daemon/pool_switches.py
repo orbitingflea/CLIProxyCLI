@@ -398,23 +398,18 @@ def flush_events(engine: PoolEngine) -> None:
     engine.event_log.flush()
 
 
-def dispatch_events(engine: PoolEngine, events: Sequence[PoolEvent]) -> list[bool]:
+def dispatch_events(engine: PoolEngine, events: Sequence[PoolEvent]) -> None:
     """Send `events` to every subscriber and flush the event log."""
     with engine.lock:
         subs = list(engine.subscribers) if events else []
-    delivered: list[bool] = []
     for event in events:
-        sent = False
         for cb in subs:
             try:
-                if cb(event) is True:
-                    sent = True
+                cb(event)
             except Exception:
                 _logger.exception("pool event subscriber failed")
-        delivered.append(sent)
     if events:
         with engine.lock:
             ready = engine.lease_core.take_dispatched_logs(events)
         engine.event_log.mark_ready(ready)
     engine.event_log.flush()
-    return delivered

@@ -61,12 +61,12 @@ def parse_base_url(base_url: str) -> tuple[str, int, str]:
     return host, port, prefix
 
 
-def opt_positive_timeout(raw: Any, *, max_s: float = MAX_TIMEOUT_S) -> float | None:
-    """Return `raw` as a finite float in `(0, max_s]`, or None."""
+def opt_positive_timeout(raw: Any) -> float | None:
+    """Return `raw` as a finite float in `(0, MAX_TIMEOUT_S]`, or None."""
     if isinstance(raw, bool):
         return None
     try:
         val = float(raw)
     except (TypeError, ValueError, OverflowError):
         return None
-    return val if math.isfinite(val) and 0.0 < val <= max_s else None
+    return val if math.isfinite(val) and 0.0 < val <= MAX_TIMEOUT_S else None

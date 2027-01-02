@@ -1402,3 +1402,31 @@ def test_explicit_uuid_choose_rejects_symlinks_and_handles_missing_ids(
         )
         assert terminal_sessions.history(real_dir.resolve(), provider, missing) == {}
     assert checked == []
+
+
+def test_terminal_sessions_ignores_vanishing_cwd_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent removal of a terminal container before read does not crash."""
+    root = tmp_path / "containers"
+    vanishing = root / "term-claude-vanishing"
+    vanishing.mkdir(parents=True)
+    marker = vanishing / ".terminal-cwd"
+    marker.write_bytes(str(tmp_path).encode())
+
+    orig_read = terminal_sessions.read_regular_bytes
+
+    def _vanish_then_read(path: str, *, follow_symlinks: bool = False) -> bytes | None:
+        if path == str(marker):
+            marker.unlink(missing_ok=True)
+        return orig_read(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(terminal_sessions, "read_regular_bytes", _vanish_then_read)
+    with pytest.raises(terminal_sessions.TerminalError, match="No matching"):
+        terminal_sessions.choose(
+            root,
+            "claude",
+            terminal_sessions.Invocation(resume="last", cwd=tmp_path),
+            in_stream=io.StringIO(),
+            out_stream=io.StringIO(),
+        )

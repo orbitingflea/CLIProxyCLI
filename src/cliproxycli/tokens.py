@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import importlib
 import json
 import os
 import re
@@ -13,6 +12,8 @@ import secrets
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+
+from cliproxycli.files import create_file_if_absent
 
 if TYPE_CHECKING:
     from cliproxycli.config import ClientConfig
@@ -91,23 +92,9 @@ def load_signing_key(state_dir: str | os.PathLike[str]) -> bytes:
     if os.path.exists(path):
         return _read_signing_key(path)
     key = secrets.token_bytes(DEFAULT_SIGNING_KEY_BYTES)
-    fd, tmp_path = importlib.import_module("tempfile").mkstemp(
-        prefix=".signing.key-", dir=base
-    )
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write((key.hex() + "\n").encode("ascii"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        try:
-            os.link(tmp_path, path)
-            return key
-        except FileExistsError:
-            return _read_signing_key(path)
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+    if create_file_if_absent(path, (key.hex() + "\n").encode("ascii"), fsync=True):
+        return key
+    return _read_signing_key(path)
 
 
 def read_epoch_floor(state_dir: str | os.PathLike[str]) -> int:
