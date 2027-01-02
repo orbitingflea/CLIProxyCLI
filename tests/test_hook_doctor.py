@@ -444,6 +444,12 @@ def test_doctor_cli_usage_errors(tmp_path: Path) -> None:
     assert rc3 == EXIT_USAGE
     assert json.loads(err3)["error"] == "invalid_timeout_s"
 
+    rc4, _, err4 = _run_doctor_cli(
+        ["--timeout-s", "0", "doctor"], env={"HOME": str(tmp_path)}
+    )
+    assert rc4 == EXIT_USAGE
+    assert json.loads(err4)["error"] == "invalid_timeout_s"
+
 
 def test_doctor_unreconciled_template_drift_hints_check_not_sync(
     tmp_path: Path,
@@ -494,3 +500,53 @@ def test_doctor_recent_stale_lease_retained_by_gc_does_not_hint_gc(
     assert containers["status"] == "ok"
     assert containers["details"]["stale_leases"] == 1
     assert "hint" not in containers
+
+
+def test_doctor_mixed_syncable_and_unreconciled_drifts_hints_check(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    claude_dir = home / ".claude"
+    claude_dir.mkdir(parents=True)
+    (claude_dir / "CLAUDE.md").write_text("# syncable\n", encoding="utf-8")
+    (claude_dir / "agents").mkdir()
+    os.symlink(claude_dir / "CLAUDE.md", claude_dir / "agents" / "bad")
+    env = {"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""}
+
+    rc, out, _ = _run_doctor_cli(
+        ["--home", str(home), "doctor", "--json", "--offline", "--provider", "claude"],
+        env=env,
+    )
+    assert rc == 0
+    containers = _by_name(json.loads(out))["containers"]
+    assert containers["status"] == "warn"
+    assert containers["details"]["template_drifts"] >= 2
+    assert "templates check --provider claude" in containers["hint"]
+    assert "templates sync" not in containers["hint"]
+
+
+def test_doctor_summary_includes_disabled_account_count(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    usage = {
+        "accounts": [
+            {"id": "c1", "provider": "claude", "health": "healthy", "read_at": 1.0},
+            {
+                "id": "c2",
+                "provider": "claude",
+                "health": "healthy",
+                "read_at": 1.0,
+                "disabled": True,
+            },
+        ]
+    }
+    env = {"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""}
+    with _stub_http({"/v1/usage": (200, json.dumps(usage).encode())}) as url:
+        rc, out, _ = _run_doctor_cli(
+            ["--url", url, "--home", str(home), "doctor", "--provider", "claude"],
+            env=env,
+        )
+    assert rc == 0
+    assert (
+        "1 healthy, 0 rate-limited, 0 unknown, 0 unhealthy, 1 disabled across 2" in out
+    )

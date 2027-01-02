@@ -19,7 +19,7 @@ from cliproxycli.hook.container import PROVIDERS
 from cliproxycli.hook.container_gc import gc_containers
 from cliproxycli.hook.container_links import LEASES_DIR
 from cliproxycli.hook.http_client import HttpClient, HttpError
-from cliproxycli.hook.lease_record import opt_str
+from cliproxycli.hook.lease_record import opt_positive_timeout, opt_str
 from cliproxycli.hook.state import (
     EXIT_USAGE,
     HookConfig,
@@ -86,8 +86,6 @@ def _check_config(
     try:
         cfg = resolve_hook_config(opts, env=env, require_key=True)
     except HookError as err:
-        if err.error == "invalid_timeout_s" and "timeout_s" in opts:
-            raise
         detail = (
             None
             if err.error in ("key_file_unreadable", "unsafe_file_mode")
@@ -234,8 +232,8 @@ def _evaluate_usage(
         )
     summary = (
         f"{totals['healthy']} healthy, {totals['rate_limited']} rate-limited,"
-        f" {totals['unknown']} unknown, {totals['unhealthy']} unhealthy"
-        f" across {totals['total']} account(s)"
+        f" {totals['unknown']} unknown, {totals['unhealthy']} unhealthy,"
+        f" {totals['disabled']} disabled across {totals['total']} account(s)"
     )
     return _item("daemon", "ok", summary, details=details)
 
@@ -483,7 +481,7 @@ def _check_containers(
         "stale_leases": stale,
         "template_drifts": drifts,
     }
-    template_cmd = "sync" if syncable > 0 else ("check" if unreconciled > 0 else None)
+    template_cmd = "check" if unreconciled > 0 else ("sync" if syncable > 0 else None)
     hint = _container_hints(
         opts,
         providers,
@@ -515,6 +513,8 @@ def run_doctor(
             raise HookError(
                 EXIT_USAGE, "invalid_provider", {"supported": list(PROVIDERS)}
             )
+    if "timeout_s" in opts and opt_positive_timeout(opts["timeout_s"]) is None:
+        raise HookError(EXIT_USAGE, "invalid_timeout_s")
     cfg_item, cfg = _check_config(opts, src_env)
     skip_msg = (
         "skipped (--offline)"
