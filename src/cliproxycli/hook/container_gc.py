@@ -92,6 +92,34 @@ def _gc_ephemeral_containers(
     return removed
 
 
+def prune_stale_leases(
+    containers_root: str,
+    directory: int,
+    scan: LeaseScan,
+    now: float,
+    *,
+    max_age_s: float = DEFAULT_GC_MAX_AGE_S,
+) -> int:
+    """Clear credentials and unlink expired lease files older than `max_age_s`."""
+    cutoff = now - max_age_s
+    removed = 0
+    for name, (record, mtime) in scan.stale.items():
+        if mtime <= 0 or mtime > cutoff:
+            continue
+        cdir = record.container_dir
+        if cdir and os.path.isdir(cdir):
+            try:
+                scan.clear_credentials(containers_root, record)
+            except OSError:
+                continue
+        try:
+            os.unlink(name, dir_fd=directory)
+        except OSError:
+            continue
+        removed += 1
+    return removed
+
+
 def gc_containers(
     containers_root: str,
     *,
