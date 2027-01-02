@@ -278,10 +278,10 @@ def _lease_entry(
 ) -> tuple[dict[str, Any] | None, float]:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-        with os.fdopen(fd, encoding="utf-8") as stream:
+        with os.fdopen(fd, "rb") as stream:
             info = os.fstat(fd)
-            doc = json.load(stream) if stat.S_ISREG(info.st_mode) else None
-            return (doc if isinstance(doc, dict) else None), info.st_mtime
+            doc = json.loads(stream.read()) if stat.S_ISREG(info.st_mode) else None
+            return (doc, info.st_mtime) if isinstance(doc, dict) else (None, 0)
     except (ValueError, IsADirectoryError):
         return None, 0
     except OSError as err:
@@ -485,6 +485,7 @@ def touch_marker(root: str, cdir: str | None, marker: str) -> None:
 class LeaseScan:
     owners: dict[str, str] = field(default_factory=dict)
     stale: dict[str, tuple[LeaseRecord, float]] = field(default_factory=dict)
+    cleared: set[str] = field(default_factory=set)
 
     def clear_credentials(self, root: str, record: LeaseRecord) -> None:
         if record.provider is None:
@@ -493,8 +494,10 @@ class LeaseScan:
             contextlib.suppress(FileNotFoundError, NotADirectoryError),
             record.open_config_dir(root) as path,
         ):
-            if os.path.realpath(path) not in self.owners:
+            real = os.path.realpath(path)
+            if real not in self.owners and real not in self.cleared:
                 clear_staged_creds(root, record.provider, path)
+                self.cleared.add(real)
 
 
 def scan_leases(directory: int | None, now: float, exclude: str = "") -> LeaseScan:
@@ -543,12 +546,17 @@ def cleanup_local_release(
             resume = importlib.import_module("cliproxycli.hook.resume")
             with contextlib.suppress(OSError):
                 resume.register_native_link(root, provider, native_id, cdir)
+        now = time.time()
         scan = None
         with contextlib.suppress(OSError):
-            scan = scan_leases(directory, time.time(), exclude=owner.lease_id)
+            scan = scan_leases(directory, now, exclude=owner.lease_id)
         if scan is not None:
             scan.clear_credentials(root, rec)
         os.unlink(f"{owner.lease_id}.json", dir_fd=directory)
+        if scan is not None and scan.stale:
+            importlib.import_module("cliproxycli.hook.container_gc").prune_stale_leases(
+                root, directory, scan, now
+            )
         should_remove = rec.ephemeral and _can_remove_ephemeral(scan, cdir)
         if not should_remove:
             touch_marker(root, cdir, EXPIRE_IDLE_MARKER)

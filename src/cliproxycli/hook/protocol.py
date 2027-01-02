@@ -276,6 +276,10 @@ def _register_lease(
                 os.rmdir(container)
             raise
     save_lease_record(root, lid, record)
+    if scan.stale:
+        importlib.import_module("cliproxycli.hook.container_gc").prune_stale_leases(
+            root, directory, scan, time.time()
+        )
 
 
 def _read_container_accounts(container_dir: str) -> dict[str, str]:
