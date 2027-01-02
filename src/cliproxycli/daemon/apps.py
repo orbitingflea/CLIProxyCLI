@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -15,6 +15,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 
 from cliproxycli.config import ClientConfig
 from cliproxycli.daemon.codec import (
@@ -37,7 +38,7 @@ from cliproxycli.daemon.codec import (
 from cliproxycli.daemon.pool import PoolEngine
 from cliproxycli.daemon.pool_state import build_scoped_account_statuses
 from cliproxycli.daemon.quota_history import scoped_history_accounts
-from cliproxycli.daemon.sse import EventHub, connected_frame
+from cliproxycli.daemon.sse import EventHub, SseSubscription, connected_frame
 from cliproxycli.model import VisibilityScope
 from cliproxycli.tokens import client_with_key, validate_lease_id
 
@@ -205,6 +206,27 @@ async def consume_response(
     return StreamingResponse(deliver(), media_type=reply.media_type)
 
 
+class _SseResponse(StreamingResponse):
+    """Streaming response that always closes its SSE subscription when done."""
+
+    def __init__(
+        self,
+        sub: SseSubscription,
+        content: AsyncIterator[bytes],
+        *,
+        media_type: str,
+        headers: Mapping[str, str],
+    ) -> None:
+        super().__init__(content, media_type=media_type, headers=headers)
+        self._sub = sub
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._sub.close()
+
+
 class _Control:
     def __init__(
         self,
@@ -291,21 +313,19 @@ class _Control:
         hb = self._limits.sse_heartbeat_s
 
         async def _stream() -> AsyncIterator[bytes]:
-            try:
-                yield connected_frame(client.name)
-                while True:
-                    try:
-                        frame = await asyncio.wait_for(sub.get(), timeout=hb)
-                    except TimeoutError:
-                        yield b": keepalive\n\n"
-                        continue
-                    if frame is None:
-                        break
-                    yield frame
-            finally:
-                sub.close()
+            yield connected_frame(client.name)
+            while True:
+                try:
+                    frame = await asyncio.wait_for(sub.get(), timeout=hb)
+                except TimeoutError:
+                    yield b": keepalive\n\n"
+                    continue
+                if frame is None:
+                    break
+                yield frame
 
-        return StreamingResponse(
+        return _SseResponse(
+            sub,
             _stream(),
             media_type="text/event-stream; charset=utf-8",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
