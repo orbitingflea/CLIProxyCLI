@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from cliproxycli.daemon.lease_core import HeldLease
 from cliproxycli.daemon.pool_state import (
     AccountRead,
+    IssueFailure,
     cache_access_token_locked,
     has_fresh_cached_token_locked,
     refresh_due_locked,
@@ -26,7 +28,7 @@ from cliproxycli.daemon.pool_switches import (
 )
 from cliproxycli.daemon.types import PoolEvent, SyncEntry, SyncItem
 from cliproxycli.model import ForcedSwitch, ForcedSwitchReason, Lease
-from cliproxycli.providers.base import LeaseContext
+from cliproxycli.providers.base import IssuedCredential, LeaseContext
 from cliproxycli.proxy.types import (
     ProxyLeaseContext,
     ProxyLeaseLookup,
@@ -36,6 +38,8 @@ from cliproxycli.tokens import verify_lease_token
 
 if TYPE_CHECKING:
     from cliproxycli.daemon.pool import PoolEngine
+
+_WARMS_AT_ONCE = 4
 
 
 def sync_leases(
@@ -52,8 +56,7 @@ def sync_leases(
             if not has_fresh_cached_token_locked(engine, aid, now):
                 cold[aid] = engine.account_read_locked(aid)
     if cold:
-        for read in cold.values():
-            _warm_proxy_token(engine, read)
+        _warm_proxy_tokens(engine, list(cold.values()))
         with engine.changing() as events:
             now = engine.now()
             _settle_locked(engine, entries, now, events, warmed=True)
@@ -166,14 +169,36 @@ def _leave_locked(
     return apply_switch_locked(engine, held, reason, now)
 
 
-def _warm_proxy_token(engine: PoolEngine, read: AccountRead) -> None:
-    read, cred = read.issue(engine, LeaseContext())
+def _apply_warmed_token(
+    engine: PoolEngine,
+    read: AccountRead,
+    cred: IssuedCredential | IssueFailure,
+) -> None:
     if isinstance(cred, str):
         read.mark_failure(engine, cred)
     else:
         with engine.lock:
             if read.current_locked(engine):
                 cache_access_token_locked(engine, cred, read.ticket)
+
+
+def _warm_proxy_tokens(engine: PoolEngine, reads: Sequence[AccountRead]) -> None:
+    if len(reads) == 1:
+        _apply_warmed_token(engine, *reads[0].issue(engine, LeaseContext()))
+        return
+    with ThreadPoolExecutor(
+        max_workers=min(_WARMS_AT_ONCE, len(reads)),
+        thread_name_prefix="cliproxycli-sync-warm",
+    ) as pool:
+        futures = [pool.submit(read.issue, engine, LeaseContext()) for read in reads]
+        try:
+            for future in as_completed(futures):
+                issued, cred = future.result()
+                _apply_warmed_token(engine, issued, cred)
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
 
 
 def resolve_proxy_lease(
