@@ -98,27 +98,73 @@ def _read_key_file(path: str) -> str:
         with open(os.path.expanduser(path), encoding="utf-8") as stream:
             _require_private(path, stream)
             return stream.read().strip()
+    except UnicodeError as err:
+        raise HookError(
+            EXIT_USAGE,
+            "key_file_unreadable",
+            {"detail": "key file is not valid UTF-8"},
+        ) from err
     except OSError as err:
         raise HookError(
             EXIT_USAGE, "key_file_unreadable", {"detail": str(err)}
         ) from err
 
 
-def _read_hook_file(host_home: str, env: Mapping[str, str]) -> dict[str, Any]:
-    cfg_path = env.get("CLIPROXYCLI_HOOK_CONFIG")
-    if not cfg_path:
-        xdg = env.get("XDG_CONFIG_HOME") or os.path.join(host_home, ".config")
-        cfg_path = os.path.join(xdg, "cliproxycli", "hook.json")
+def hook_config_path(host_home: str, env: Mapping[str, str]) -> tuple[str, bool]:
+    """Return `(expanded_path, is_explicit)` for `hook.json`."""
+    explicit = env.get("CLIPROXYCLI_HOOK_CONFIG")
+    if explicit:
+        return os.path.expanduser(explicit), True
+    xdg = env.get("XDG_CONFIG_HOME") or os.path.join(host_home, ".config")
+    return os.path.expanduser(os.path.join(xdg, "cliproxycli", "hook.json")), False
+
+
+def read_hook_file(host_home: str, env: Mapping[str, str]) -> dict[str, Any]:
+    """Read and validate `hook.json`, failing loud when present or explicit."""
+    cfg_path, explicit = hook_config_path(host_home, env)
     try:
-        with open(os.path.expanduser(cfg_path), encoding="utf-8") as stream:
-            doc = json.load(stream)
+        with open(cfg_path, encoding="utf-8") as stream:
+            try:
+                doc = json.load(stream)
+            except json.JSONDecodeError as err:
+                raise HookError(
+                    EXIT_USAGE,
+                    "invalid_hook_config",
+                    {
+                        "path": cfg_path,
+                        "detail": f"{err.msg} (line {err.lineno}, col {err.colno})",
+                    },
+                ) from err
             if not isinstance(doc, dict):
-                return {}
+                raise HookError(
+                    EXIT_USAGE,
+                    "invalid_hook_config",
+                    {
+                        "path": cfg_path,
+                        "detail": "hook config must be a JSON object",
+                    },
+                )
             if doc.get("key"):
                 _require_private(cfg_path, stream)
             return doc
-    except (OSError, ValueError):
+    except FileNotFoundError as err:
+        if explicit or os.path.islink(cfg_path):
+            raise HookError(
+                EXIT_USAGE, "hook_config_not_found", {"path": cfg_path}
+            ) from err
         return {}
+    except UnicodeError as err:
+        raise HookError(
+            EXIT_USAGE,
+            "hook_config_unreadable",
+            {"path": cfg_path, "detail": "hook config is not valid UTF-8"},
+        ) from err
+    except OSError as err:
+        raise HookError(
+            EXIT_USAGE,
+            "hook_config_unreadable",
+            {"path": cfg_path, "detail": err.strerror or type(err).__name__},
+        ) from err
 
 
 def parse_credential(provider: str, cred: Any) -> dict[str, Any] | None:
@@ -200,7 +246,7 @@ def resolve_hook_config(
         or src_env.get("HOME")
         or os.path.expanduser("~")
     )
-    file_cfg = _read_hook_file(home, src_env)
+    file_cfg = read_hook_file(home, src_env)
     url = (
         opts.get("url")
         or src_env.get("CLIPROXYCLI_URL")

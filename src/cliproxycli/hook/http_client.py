@@ -27,6 +27,12 @@ class HttpError(OSError):
         self.status = status
 
 
+def _auth_header(key: str) -> str:
+    if not key.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in key):
+        raise HttpError("client key contains invalid HTTP header characters")
+    return f"Bearer {key}"
+
+
 class HttpClient:
     """Minimal HTTP/1.1 JSON and SSE client bound to one daemon URL."""
 
@@ -41,34 +47,65 @@ class HttpClient:
         self._key = key
         self.timeout_s = timeout_s
 
+    def request_bytes(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        accept: str = "*/*",
+        content_type: str | None = None,
+    ) -> tuple[int, bytes]:
+        """Send one HTTP request and return `(status_code, response_bytes)`."""
+        headers = {"Accept": accept, "Connection": "close"}
+        if self._key:
+            headers["Authorization"] = _auth_header(self._key)
+        if content_type is not None:
+            headers["Content-Type"] = content_type
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = http.client.HTTPConnection(
+                self.host, self.port, timeout=self.timeout_s
+            )
+            conn.request(method, f"{self.prefix}{path}", body=body, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        except http.client.HTTPException as err:
+            raise HttpError(f"HTTP protocol error ({type(err).__name__})") from err
+        except OSError as err:
+            raise HttpError(str(err)) from err
+        finally:
+            if conn is not None:
+                conn.close()
+
     def request_json(
         self, method: str, path: str, body: dict[str, Any] | None = None
     ) -> tuple[int, dict[str, Any]]:
         """Send one JSON request and return `(status_code, decoded_object)`."""
-        headers = {"Accept": "application/json", "Connection": "close"}
-        if self._key:
-            headers["Authorization"] = f"Bearer {self._key}"
-        raw_body = None
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-            raw_body = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_s)
-        try:
-            conn.request(method, f"{self.prefix}{path}", body=raw_body, headers=headers)
-            resp = conn.getresponse()
-            status, data = resp.status, resp.read()
-        except (http.client.HTTPException, OSError) as err:
-            raise HttpError(str(err)) from err
-        finally:
-            conn.close()
+        raw_body = (
+            json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
+            if body is not None
+            else None
+        )
+        status, data = self.request_bytes(
+            method,
+            path,
+            body=raw_body,
+            accept="application/json",
+            content_type="application/json" if raw_body is not None else None,
+        )
         if not data:
             return status, {}
         try:
             decoded = json.loads(data.decode("utf-8"))
         except ValueError as err:
-            raise HttpError("server returned non-JSON body") from err
+            raise HttpError(
+                f"server returned non-JSON body (HTTP {status:d})", status=status
+            ) from err
         if not isinstance(decoded, dict):
-            raise HttpError("server returned non-object JSON body")
+            raise HttpError(
+                f"server returned non-object JSON body (HTTP {status:d})", status=status
+            )
         return status, decoded
 
     def open_sse(self, path: str, *, read_timeout: float = 30.0) -> SseStream:
@@ -160,17 +197,17 @@ class SseStream:
         try:
             if self._closed:
                 raise HttpError("SSE stream closed")
-            sock = self._connect_socket()
-            self._conn.sock = sock
-            with contextlib.suppress(OSError):
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             headers = {
                 "Accept": "text/event-stream",
                 "Cache-Control": "no-cache",
                 "Connection": "close",
             }
             if self._key:
-                headers["Authorization"] = f"Bearer {self._key}"
+                headers["Authorization"] = _auth_header(self._key)
+            sock = self._connect_socket()
+            self._conn.sock = sock
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self._conn.request("GET", self._full_path, headers=headers)
             self._resp = self._conn.getresponse()
             if self._resp.status != 200:
@@ -181,9 +218,9 @@ class SseStream:
             sock.settimeout(self._read_timeout)
         except BaseException as err:
             self._closed = True
-            if isinstance(err, (http.client.HTTPException, OSError)) and not isinstance(
-                err, HttpError
-            ):
+            if isinstance(err, http.client.HTTPException):
+                raise HttpError(f"HTTP protocol error ({type(err).__name__})") from err
+            if isinstance(err, OSError) and not isinstance(err, HttpError):
                 raise HttpError(str(err)) from err
             raise
         finally:

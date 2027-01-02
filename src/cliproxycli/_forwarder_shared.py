@@ -48,6 +48,8 @@ def forwarder_port(base: int, provider: str) -> int:
 def parse_base_url(base_url: str) -> tuple[str, int, str]:
     """Parse `http://host[:port][/prefix]` into `(host, port, prefix)`."""
     text = base_url.strip()
+    if not text.isascii() or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
+        raise ValueError("cliproxyclid URL must be printable ASCII without spaces")
     if not text.startswith("http://"):
         raise ValueError("cliproxyclid URL must start with http://")
     parts = urllib.parse.urlsplit(text)
