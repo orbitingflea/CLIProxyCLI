@@ -25,6 +25,7 @@ from cliproxycli.config import AccountConfig, parse_config
 from cliproxycli.daemon import CLIProxyDaemon, DaemonOptions, PoolEngine, PoolOptions
 from cliproxycli.daemon.pool_ops import refresh_due_credentials
 from cliproxycli.daemon.types import PoolEvent, SyncItem
+from cliproxycli.files import read_regular_file as _real_read_regular_file
 from cliproxycli.model import AccountSpec, AcquireRequest, ForcedSwitch
 from cliproxycli.providers.agy import TOKEN_FILE as AGY_TOKEN_FILE
 from cliproxycli.providers.agy import AgyAdapter
@@ -342,6 +343,85 @@ def test_adapters_propagate_emfile_instead_of_turning_it_into_auth_or_refresh_er
     assert cx_exc.value.errno == errno.EMFILE
 
 
+def test_claude_adapter_propagates_emfile_from_settings_and_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_750_000_000.0
+    emfile = OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+    claude_home = tmp_path / "claude-home"
+    claude_home.mkdir(mode=0o700)
+    creds_path = claude_home / ".credentials.json"
+    creds_path.write_text(
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": "at-cl",
+                    "refreshToken": "rt-cl",
+                    "expiresAt": int((now + 10) * 1000),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    claude = ClaudeAdapter(
+        AccountConfig(AccountSpec("cl", "claude"), str(claude_home)),
+        parse_config({}),
+        clock=lambda: now,
+    )
+
+    settings_path = claude_home / "settings.json"
+    settings_path.write_text("{}", encoding="utf-8")
+
+    def _emfile_on(target: Path) -> object:
+        def _reader(
+            path: str | os.PathLike[str],
+            *,
+            follow_symlinks: bool = False,
+            private: bool = False,
+            max_bytes: int | None = None,
+        ) -> tuple[bytes, int]:
+            if os.fspath(path) == str(target):
+                raise emfile
+            return _real_read_regular_file(
+                path,
+                follow_symlinks=follow_symlinks,
+                private=private,
+                max_bytes=max_bytes,
+            )
+
+        return _reader
+
+    monkeypatch.setattr(
+        "cliproxycli.files.read_regular_file", _emfile_on(settings_path)
+    )
+    with pytest.raises(OSError) as cl_settings_exc:
+        claude.issue_credential()
+    assert cl_settings_exc.value.errno == errno.EMFILE
+    monkeypatch.undo()
+
+    creds_path.write_text(
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": "at-cl",
+                    "refreshToken": "rt-cl",
+                    "expiresAt": int((now + 7200) * 1000),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg_path = claude_home / ".claude.json"
+    cfg_path.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(
+        "cliproxycli.providers.base.read_regular_file", _emfile_on(cfg_path)
+    )
+    with pytest.raises(OSError) as cl_cfg_exc:
+        claude.issue_credential()
+    assert cl_cfg_exc.value.errno == errno.EMFILE
+
+
 def test_usage_poll_logs_errno_on_emfile_and_keeps_account_healthy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -368,3 +448,47 @@ def test_usage_poll_logs_errno_on_emfile_and_keeps_account_healthy(
             for rec in caplog.records
         )
         assert not any("/private/poll" in rec.getMessage() for rec in caplog.records)
+
+
+def test_management_refresh_logs_errno_when_usage_read_hits_emfile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = FakeClock()
+    cfg = parse_config(_agy_pool_cfg(tmp_path))
+    eng = PoolEngine(cfg, options=PoolOptions(SIGN_KEY, clock=clock))
+    fakes = _install_fakes(eng, clock)
+    eng.tick()
+    daemon = CLIProxyDaemon(
+        eng,
+        options=DaemonOptions(
+            port=0, proxy_port=0, management_port=0, start_pool=False
+        ),
+    ).start()
+    try:
+
+        def _usage_emfile(*, force: bool = False) -> object:
+            del force
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), "/private/mgmt")
+
+        monkeypatch.setattr(fakes["ag-1"], "read_usage", _usage_emfile)
+        assert daemon.management_url is not None
+        with caplog.at_level(logging.WARNING, logger="cliproxycli.daemon.management"):
+            code, body = http_json(
+                daemon.management_url,
+                "POST",
+                "/v1/management/accounts/ag-1/refresh",
+                MGMT_KEY,
+                {},
+            )
+        assert code == 502 and body == {"error": "refresh_failed"}
+        assert eng.snapshot().snapshots["ag-1"].health == "healthy"
+        assert any(
+            f"errno={errno.EMFILE}" in rec.getMessage() and "EMFILE" in rec.getMessage()
+            for rec in caplog.records
+        )
+        assert not any("/private/mgmt" in rec.getMessage() for rec in caplog.records)
+    finally:
+        daemon.stop()
+        eng.close()

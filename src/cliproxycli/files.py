@@ -170,7 +170,9 @@ def read_regular_bytes(path: str, *, follow_symlinks: bool = False) -> bytes | N
     """Return the bytes of a regular file, or None if it cannot be read."""
     try:
         return read_regular_file(path, follow_symlinks=follow_symlinks)[0]
-    except OSError:
+    except OSError as err:
+        if is_local_resource_error(err):
+            raise
         return None
 
 
