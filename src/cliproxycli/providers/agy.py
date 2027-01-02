@@ -17,7 +17,11 @@ from types import MappingProxyType
 from typing import Any
 
 from cliproxycli.config import AccountConfig, Config
-from cliproxycli.files import atomic_write_bytes, read_regular_file
+from cliproxycli.files import (
+    atomic_write_bytes,
+    is_local_resource_error,
+    read_regular_file,
+)
 from cliproxycli.model import (
     Provider,
     QuotaWindows,
@@ -323,7 +327,9 @@ class AgyAdapter(BaseAdapter):
                 return self._run_usage_read(expected_who=expected_who, lock_fd=fd)
         try:
             tok = self._read_token()
-        except (OSError, ValueError):
+        except (OSError, ValueError) as err:
+            if is_local_resource_error(err):
+                raise
             return None
         if tok is None or (expected_who is not None and tok.who != expected_who):
             return None
@@ -427,6 +433,8 @@ class AgyAdapter(BaseAdapter):
             )
         except OSError as err:
             _LOG.warning("account %s: could not start agy: %s", self.account_id, err)
+            if is_local_resource_error(err):
+                raise
             return None, ""
         try:
             out, _ = proc.communicate(b"", timeout=self._timeout)

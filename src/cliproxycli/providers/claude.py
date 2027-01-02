@@ -15,7 +15,12 @@ from typing import Any
 
 from cliproxycli._validate import finite
 from cliproxycli.config import AccountConfig, Config
-from cliproxycli.files import atomic_write_json, read_json_object, read_regular_file
+from cliproxycli.files import (
+    atomic_write_json,
+    is_local_resource_error,
+    read_json_object,
+    read_regular_file,
+)
 from cliproxycli.model import Provider, UsageSnapshot
 from cliproxycli.providers._claude_stream import (
     ClaudeStream,
@@ -304,7 +309,9 @@ class ClaudeAdapter(BaseAdapter):
             raw, _ = read_regular_file(self._cred_path, follow_symlinks=True)
         except FileNotFoundError:
             return None, True
-        except OSError:
+        except OSError as err:
+            if is_local_resource_error(err):
+                raise
             return None, False
         try:
             doc = json.loads(raw.decode("utf-8"))
@@ -414,6 +421,8 @@ class ClaudeAdapter(BaseAdapter):
                 self.account_id,
                 err,
             )
+            if is_local_resource_error(err):
+                raise
             yield None, 0.0
             return
         argv, raw_env = self._command(self.home)
@@ -428,6 +437,8 @@ class ClaudeAdapter(BaseAdapter):
             )
         except OSError as err:
             _LOG.warning("account %s: could not start claude: %s", self.account_id, err)
+            if is_local_resource_error(err):
+                raise
             yield None, 0.0
             return
         end = time.monotonic() + self._timeout

@@ -28,7 +28,12 @@ from cliproxycli.daemon.types import (
     PoolReloadResult,
     resolve_display_labels,
 )
-from cliproxycli.files import create_file_if_absent, read_regular_file
+from cliproxycli.files import (
+    create_file_if_absent,
+    format_os_error,
+    is_local_resource_error,
+    read_regular_file,
+)
 from cliproxycli.model import UsageSnapshot, VisibilityScope
 from cliproxycli.policy import lease_usage
 from cliproxycli.providers import make_adapter
@@ -91,8 +96,10 @@ def _issue(
         return "needs_login" if err.needs_login else "error"
     except (OSError, ValueError, RuntimeError) as err:
         _LOG.warning(
-            "account %s: credential issue failed (%s)", aid, type(err).__name__
+            "account %s: credential issue failed (%s)", aid, format_os_error(err)
         )
+        if is_local_resource_error(err):
+            raise
         return "error"
 
 

@@ -340,3 +340,31 @@ def test_adapters_propagate_emfile_instead_of_turning_it_into_auth_or_refresh_er
     with pytest.raises(OSError) as cx_exc:
         codex.issue_credential(LeaseContext(force_refresh=True))
     assert cx_exc.value.errno == errno.EMFILE
+
+
+def test_usage_poll_logs_errno_on_emfile_and_keeps_account_healthy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = FakeClock()
+    cfg = parse_config(_agy_pool_cfg(tmp_path))
+    with closing(PoolEngine(cfg, options=PoolOptions(SIGN_KEY, clock=clock))) as eng:
+        fakes = _install_fakes(eng, clock)
+        eng.tick()
+        clock.advance(cfg.usage_ttl_s + 1.0)
+
+        def _poll_emfile(*, force: bool = False) -> object:
+            del force
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), "/private/poll")
+
+        monkeypatch.setattr(fakes["ag-1"], "read_usage", _poll_emfile)
+        with caplog.at_level(logging.WARNING, logger="cliproxycli.daemon.loop"):
+            eng.tick()
+
+        assert eng.snapshot().snapshots["ag-1"].health == "healthy"
+        assert any(
+            f"errno={errno.EMFILE}" in rec.getMessage() and "EMFILE" in rec.getMessage()
+            for rec in caplog.records
+        )
+        assert not any("/private/poll" in rec.getMessage() for rec in caplog.records)

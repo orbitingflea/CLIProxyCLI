@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -11,6 +12,25 @@ import stat
 from typing import Any
 
 _SURROGATE_RE = re.compile("[\ud800-\udfff]")
+LOCAL_RESOURCE_ERRNOS: frozenset[int] = frozenset(
+    {errno.EMFILE, errno.ENFILE, errno.ENOMEM}
+)
+
+
+def is_local_resource_error(err: BaseException) -> bool:
+    """Return whether `err` is a process-wide local OS resource error."""
+    return isinstance(err, OSError) and err.errno in LOCAL_RESOURCE_ERRNOS
+
+
+def format_os_error(err: Exception) -> str:
+    """Format `err` with its type and POSIX errno without paths or secrets."""
+    name = type(err).__name__
+    if isinstance(err, OSError) and err.errno is not None:
+        code = errno.errorcode.get(err.errno)
+        if code:
+            return f"{name}: errno={err.errno} ({code})"
+        return f"{name}: errno={err.errno}"
+    return name
 
 
 def atomic_write_bytes(
@@ -169,8 +189,8 @@ def read_json_object(
         return obj
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, RecursionError):
-        if strict:
+    except (OSError, ValueError, RecursionError) as err:
+        if strict or is_local_resource_error(err):
             raise
         return {}
 
