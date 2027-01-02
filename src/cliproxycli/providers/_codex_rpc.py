@@ -55,6 +55,7 @@ class CodexServer(JsonLineProcess):
         self.replies: dict[Any, dict[str, Any]] = {}
         self.notifications: list[dict[str, Any]] = []
         self.last_reply: dict[str, Any] | None = None
+        self.started = False
         super().__init__(argv, env, cwd, lock_fd)
 
     def _on_message(self, msg: dict[str, Any]) -> None:
@@ -72,7 +73,8 @@ class CodexServer(JsonLineProcess):
         }
         if self.call("initialize", {"clientInfo": info}, end) is None:
             return False
-        return self.send_json({"method": "initialized"})
+        self.started = self.send_json({"method": "initialized"})
+        return self.started
 
     def call(self, method: str, params: Mapping[str, Any], end: float) -> Any:
         """Invoke one JSON-RPC method and wait until `end` for its reply."""

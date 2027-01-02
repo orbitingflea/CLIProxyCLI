@@ -19,6 +19,7 @@ from cliproxycli.model import Provider, UsageSnapshot
 from cliproxycli.providers._claude_stream import (
     ClaudeStream,
     parse_probe_lines,
+    stream_error_snapshot,
 )
 from cliproxycli.providers.base import (
     AccountMeta,
@@ -122,12 +123,15 @@ class ClaudeAdapter(BaseAdapter):
             ensure_claude_ids_in_doc(self._cfg_path, doc)
             acct = _oauth_account_from_doc(doc)
             self._bind_claude_login(acct)
+            had_oauth = self._read_oauth() is not None
             before = math.floor(self._clock() * 1000.0) / 1000.0
             if force and not self._clear_usage_cache(doc):
                 return unknown
             reply: dict[str, Any] | None = None
             init_reply: dict[str, Any] | None = None
+            stream: ClaudeStream | None = None
             with self._open_stream(lock_fd) as (proc, end):
+                stream = proc
                 if proc is not None and (init_reply := proc.init(end)) is not None:
                     reply = proc.ask(
                         "usage", {"subtype": "get_usage", "skip_behaviors": True}, end
@@ -142,7 +146,7 @@ class ClaudeAdapter(BaseAdapter):
             self._set_meta(email=str_field(init_acct, "email"))
             self._set_plan_credits(plan=live_plan, fallback_plan=fallback_plan)
         if reply is None:
-            return unknown
+            return self._usage_auth_failure(now, stream, had_oauth, oauth) or unknown
         if force and fetched is not None and fetched < before:
             _LOG.warning(
                 "account %s: ignoring stale forced Claude usage snapshot",
@@ -151,7 +155,22 @@ class ClaudeAdapter(BaseAdapter):
             return unknown
         read_at = fetched if fetched is not None else now
         snap = normalize_claude_usage(self.account_id, reply, read_at)
+        if snap.health == "unknown":
+            return self._usage_auth_failure(now, stream, had_oauth, oauth) or snap
         return snap
+
+    def _usage_auth_failure(
+        self,
+        now: float,
+        stream: ClaudeStream | None,
+        had_oauth: bool,
+        oauth: Mapping[str, Any] | None,
+    ) -> UsageSnapshot | None:
+        if (failed := stream_error_snapshot(self.account_id, now, stream)) is not None:
+            return failed[1]
+        if stream is not None and had_oauth and oauth is None:
+            return self._login_snap(now, "credentials cleared")
+        return None
 
     def update_config(self, cfg: Config) -> None:
         super().update_config(cfg)
@@ -346,6 +365,12 @@ class ClaudeAdapter(BaseAdapter):
             raise RefreshError(
                 f"account {self.account_id}: claude did not refresh {old_sha}",
                 needs_login=updated is None or auth_err,
+            )
+        exp_s = _oauth_expiry_s(updated)
+        if exp_s is not None and exp_s <= self._clock():
+            raise RefreshError(
+                f"account {self.account_id}: claude refreshed token is already expired",
+                needs_login=False,
             )
         _LOG.info(
             "account %s: refreshed claude token %s -> %s",
