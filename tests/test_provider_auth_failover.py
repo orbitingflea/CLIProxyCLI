@@ -245,6 +245,12 @@ for line in sys.stdin:
         ),
         ({"usage_error": "timeout"}, "unknown", False, None),
         (
+            {"clear_creds": True},
+            "needs_login",
+            False,
+            "credentials cleared",
+        ),
+        (
             {"usage_error": "transient", "clear_creds": True},
             "needs_login",
             False,
@@ -350,6 +356,22 @@ def test_codex_read_usage_and_init_errors_propagate_needs_login(tmp_path: Path) 
     assert adapter.read_usage().health == "needs_login"
 
     state_path.write_text(
+        json.dumps(
+            {
+                "usage_error": {
+                    "code": -32000,
+                    "message": (
+                        "failed to refresh: POST https://auth.openai.com/oauth/token "
+                        "failed: 400 Bad Request: invalid_grant"
+                    ),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert adapter.read_usage().health == "needs_login"
+
+    state_path.write_text(
         json.dumps({"init_error": {"code": 401, "message": "invalid_grant"}}),
         encoding="utf-8",
     )
@@ -401,6 +423,41 @@ def test_codex_read_usage_and_init_errors_propagate_needs_login(tmp_path: Path) 
     assert adapter.read_usage().health == "unknown"
 
     seed_codex_home(home)
+    state_path.write_text(
+        json.dumps(
+            {
+                "swap_auth": {
+                    "tokens": {
+                        "access_token": "",
+                        "refresh_token": "",
+                        "account_id": "acct-cx-1",
+                    }
+                },
+                "usage_error": {"code": 401, "message": "unauthorized"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert adapter.read_usage().health == "needs_login"
+
+    seed_codex_home(home)
+    state_path.write_text(
+        json.dumps(
+            {
+                "swap_auth": {
+                    "tokens": {
+                        "access_token": "opaque-new-at",
+                        "refresh_token": "opaque-new-rt",
+                    }
+                },
+                "usage_error": {"code": 401, "message": "unauthorized"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert adapter.read_usage().health == "unknown"
+
+    seed_codex_home(home)
     swapped_at = codex_jwt(
         {
             "exp": int(NOW + 7200),
@@ -441,13 +498,18 @@ import json, os, pathlib
 m = open({str(mode)!r}, encoding="utf-8").read().strip()
 if m == "empty_and_error":
     print(json.dumps({{"command": {{"name": "usage", "data": {{"groups": []}}}}}}))
-if m == "swap":
+if m in ("swap", "swap_with_usage"):
     p = pathlib.Path({str(tok)!r})
     doc = json.loads(p.read_text(encoding="utf-8"))
     doc["token"]["refresh_token"] = "rt-2"
     doc["id_token_email"] = "b@example.test"
     p.write_text(json.dumps(doc), encoding="utf-8")
     os.chmod(p, 0o600)
+if m == "swap_with_usage":
+    b = {{"model": "m", "remaining": 0.9, "resetTime": "2026-07-01T00:00:00Z"}}
+    print(json.dumps({{"command": {{"name": "usage", "data": {{"groups": [
+        {{"name": "g", "buckets": [b]}}
+    ]}}}}}}))
 print(json.dumps({{"status": "ERROR", "error": "invalid_grant"}}))
 """,
     )
@@ -466,6 +528,10 @@ print(json.dumps({{"status": "ERROR", "error": "invalid_grant"}}))
     assert adapter.read_usage().health == "needs_login"
 
     mode.write_text("swap", encoding="utf-8")
+    assert adapter.read_usage().health == "unknown"
+
+    _write_agy_token(home, access="at-1", refresh="rt-1", email="a@example.test")
+    mode.write_text("swap_with_usage", encoding="utf-8")
     assert adapter.read_usage().health == "unknown"
 
 

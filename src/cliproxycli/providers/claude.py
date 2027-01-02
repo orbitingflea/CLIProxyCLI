@@ -146,11 +146,12 @@ class ClaudeAdapter(BaseAdapter):
             live_plan, fallback_plan = _resolve_claude_plans(init_acct, oauth)
             self._set_meta(email=str_field(init_acct, "email"))
             self._set_plan_credits(plan=live_plan, fallback_plan=fallback_plan)
+        if (
+            failed := self._usage_auth_failure(now, stream, had_oauth, oauth_cleared)
+        ) is not None:
+            return failed
         if reply is None:
-            return (
-                self._usage_auth_failure(now, stream, had_oauth, oauth_cleared)
-                or unknown
-            )
+            return unknown
         if force and fetched is not None and fetched < before:
             _LOG.warning(
                 "account %s: ignoring stale forced Claude usage snapshot",
@@ -158,12 +159,7 @@ class ClaudeAdapter(BaseAdapter):
             )
             return unknown
         read_at = fetched if fetched is not None else now
-        snap = normalize_claude_usage(self.account_id, reply, read_at)
-        if snap.health == "unknown":
-            return (
-                self._usage_auth_failure(now, stream, had_oauth, oauth_cleared) or snap
-            )
-        return snap
+        return normalize_claude_usage(self.account_id, reply, read_at)
 
     def _usage_auth_failure(
         self,
@@ -311,7 +307,7 @@ class ClaudeAdapter(BaseAdapter):
         except OSError:
             return None, False
         try:
-            doc = json.loads(raw)
+            doc = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError, RecursionError):
             return None, False
         if not isinstance(doc, dict):

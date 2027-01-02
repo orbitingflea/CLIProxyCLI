@@ -117,33 +117,19 @@ class CodexAdapter(BaseAdapter):
                         reply = self._read_rate_limits_rpc(proc, end)
                     last_reply = proc.last_reply
             after_login, after_cleared = read_codex_auth_state(self.home)
-            after = after_login.owner if after_login is not None else None
+            after = None if after_cleared or after_login is None else after_login.owner
             now = self._clock()
-        if after is not None and before != after:
+        if not after_cleared and after_login is not None and before != after:
             return UsageSnapshot(self.account_id, "codex", "unknown")
-        cleared = ran and had_login and after_cleared
-        if not isinstance(reply, dict):
-            return self._usage_auth_failure(now, last_reply, cleared)
-        if before != after:
-            if cleared:
-                return self._login_snap(now, "credentials cleared")
-            return UsageSnapshot(self.account_id, "codex", "unknown")
-        snap = self._record_reply(reply, now, login_plan)
-        if snap.health == "unknown":
-            return self._usage_auth_failure(now, last_reply, cleared)
-        return snap
-
-    def _usage_auth_failure(
-        self,
-        now: float,
-        last_reply: Mapping[str, Any] | None,
-        cleared: bool,
-    ) -> UsageSnapshot:
-        if _codex_reply_needs_login(last_reply):
-            return self._login_snap(now, "authentication required")
-        if cleared:
+        if ran and had_login and after_cleared:
             return self._login_snap(now, "credentials cleared")
-        return UsageSnapshot(self.account_id, "codex", "unknown")
+        if not isinstance(reply, dict):
+            if _codex_reply_needs_login(last_reply):
+                return self._login_snap(now, "authentication required")
+            return UsageSnapshot(self.account_id, "codex", "unknown")
+        if before != after:
+            return UsageSnapshot(self.account_id, "codex", "unknown")
+        return self._record_reply(reply, now, login_plan)
 
     def _record_reply(
         self, reply: Mapping[str, Any], now: float, login_plan: str | None
@@ -445,7 +431,11 @@ def _codex_reply_needs_login(reply: Mapping[str, Any] | None) -> bool:
     if isinstance(err, Mapping) and (
         http := _HTTP_FAILURE.match(str_field(err, "message") or "")
     ):
-        return int(http[1]) == 401
+        status = int(http[1])
+        if status == 401:
+            return True
+        if status == 429 or status >= 500:
+            return False
     return rpc_refresh_needs_login(reply)
 
 

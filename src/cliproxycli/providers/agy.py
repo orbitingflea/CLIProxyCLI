@@ -340,18 +340,16 @@ class AgyAdapter(BaseAdapter):
                 after = self._read_token()
             except (OSError, ValueError):
                 after = None
-        if login_err and (after is None or after.who == tok.who):
+        if after is not None and after.who != tok.who:
+            return None
+        if login_err:
             raise RefreshError(
                 f"account {self.account_id}: agy needs login for {tok.refresh_sha}",
                 needs_login=True,
             )
-        if read is not None:
-            if expected_who is not None and (
-                after is None or after.who != expected_who
-            ):
-                return None
-            return read
-        return None
+        if read is None or (expected_who is not None and after is None):
+            return None
+        return read
 
     def _prune_cli_logs_locked(self) -> None:
         """Delete all but the newest `KEPT_CLI_LOGS` `agy` logs inside the home."""
