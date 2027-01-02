@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import os
 import ssl
 import stat
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from _proxy_helpers import HOST, dialer_to
@@ -158,3 +161,205 @@ def test_ca_external_custom_ski_verifies_leaf_tls_chain(tmp_path: Path) -> None:
     )
     ca = CertificateAuthority(cert_path, key_path)
     asyncio.run(_check_tls(ca.ssl_context_for_host(HOST), ca))
+
+
+def test_ca_coalesces_concurrent_async_cold_and_renewal_mints(tmp_path: Path) -> None:
+    cert_path, key_path = tmp_path / "ca.crt", tmp_path / "ca.key"
+    generate_ca(cert_path, key_path)
+    now = [1000.0]
+    ca = CertificateAuthority(cert_path, key_path, clock=lambda: now[0])
+    orig_mint = ca._mint_host_context
+    entered = threading.Event()
+    release = threading.Event()
+    mint_count = 0
+
+    def slow_mint(host: str) -> ssl.SSLContext:
+        nonlocal mint_count
+        mint_count += 1
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return orig_mint(host)
+
+    async def exercise() -> None:
+        nonlocal mint_count
+        with patch.object(ca, "_mint_host_context", side_effect=slow_mint):
+            tasks = [
+                asyncio.create_task(ca.get_ssl_context("API.Anthropic.COM")),
+                *[
+                    asyncio.create_task(ca.get_ssl_context("api.anthropic.com"))
+                    for _ in range(15)
+                ],
+            ]
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            await asyncio.sleep(0)
+            release.set()
+            ctxs = await asyncio.gather(*tasks)
+        assert mint_count == 1
+        assert len({id(ctx) for ctx in ctxs}) == 1
+        await _check_tls(ctxs[0], ca)
+
+        mint_count = 0
+        entered.clear()
+        release.clear()
+        now[0] += 25 * 3600.0
+        with patch.object(ca, "_mint_host_context", side_effect=slow_mint):
+            tasks = [
+                asyncio.create_task(ca.get_ssl_context("api.anthropic.com"))
+                for _ in range(8)
+            ]
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            await asyncio.sleep(0)
+            release.set()
+            renewed = await asyncio.gather(*tasks)
+        assert mint_count == 1
+        assert len({id(ctx) for ctx in renewed}) == 1
+        assert renewed[0] is not ctxs[0]
+
+    asyncio.run(exercise())
+
+
+def test_ca_coalesces_concurrent_sync_mints_and_parallelizes_hosts(
+    tmp_path: Path,
+) -> None:
+    cert_path, key_path = tmp_path / "ca.crt", tmp_path / "ca.key"
+    generate_ca(cert_path, key_path)
+    ca = CertificateAuthority(cert_path, key_path)
+    orig_mint = ca._mint_host_context
+    entered = threading.Event()
+    release = threading.Event()
+    mint_count = 0
+
+    def slow_mint(host: str) -> ssl.SSLContext:
+        nonlocal mint_count
+        mint_count += 1
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return orig_mint(host)
+
+    start = threading.Barrier(8)
+
+    def fetch(_: int) -> ssl.SSLContext:
+        start.wait(timeout=5.0)
+        return ca.ssl_context_for_host("api.anthropic.com")
+
+    with (
+        patch.object(ca, "_mint_host_context", side_effect=slow_mint),
+        concurrent.futures.ThreadPoolExecutor(max_workers=9) as pool,
+    ):
+        futs = [pool.submit(fetch, i) for i in range(8)]
+        assert entered.wait(timeout=5.0)
+        release.set()
+        ctxs = [f.result(timeout=5.0) for f in futs]
+    assert mint_count == 1
+    assert len({id(ctx) for ctx in ctxs}) == 1
+
+    both_in_mint = threading.Barrier(2)
+
+    def parallel_mint(host: str) -> ssl.SSLContext:
+        both_in_mint.wait(timeout=5.0)
+        return orig_mint(host)
+
+    with (
+        patch.object(ca, "_mint_host_context", side_effect=parallel_mint),
+        concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        f1 = pool.submit(ca.ssl_context_for_host, "alpha.example.com")
+        f2 = pool.submit(ca.ssl_context_for_host, "beta.example.com")
+        assert f1.result(timeout=5.0) is not f2.result(timeout=5.0)
+
+
+def test_ca_singleflight_propagates_errors_and_survives_leader_cancel(
+    tmp_path: Path,
+) -> None:
+    cert_path, key_path = tmp_path / "ca.crt", tmp_path / "ca.key"
+    generate_ca(cert_path, key_path)
+    ca = CertificateAuthority(cert_path, key_path)
+    orig_mint = ca._mint_host_context
+
+    async def exercise() -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        def failing_mint(host: str) -> ssl.SSLContext:
+            del host
+            entered.set()
+            assert release.wait(timeout=5.0)
+            raise OSError("disk full")
+
+        with patch.object(ca, "_mint_host_context", side_effect=failing_mint):
+            t1 = asyncio.create_task(ca.get_ssl_context("fail.example.com"))
+            t2 = asyncio.create_task(ca.get_ssl_context("fail.example.com"))
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            await asyncio.sleep(0)
+            release.set()
+            results = await asyncio.gather(t1, t2, return_exceptions=True)
+        assert all(
+            isinstance(err, OSError) and "disk full" in str(err) for err in results
+        )
+        recovered = await ca.get_ssl_context("fail.example.com")
+        assert isinstance(recovered, ssl.SSLContext)
+
+        entered.clear()
+        release.clear()
+
+        def slow_mint(host: str) -> ssl.SSLContext:
+            entered.set()
+            assert release.wait(timeout=5.0)
+            return orig_mint(host)
+
+        with patch.object(ca, "_mint_host_context", side_effect=slow_mint):
+            leader = asyncio.create_task(ca.get_ssl_context("cancel.example.com"))
+            waiter = asyncio.create_task(ca.get_ssl_context("cancel.example.com"))
+            cancelled_waiter = asyncio.create_task(
+                ca.get_ssl_context("cancel.example.com")
+            )
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            await asyncio.sleep(0)
+            leader.cancel()
+            cancelled_waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await leader
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled_waiter
+            release.set()
+            ctx = await waiter
+        assert await ca.get_ssl_context("cancel.example.com") is ctx
+
+        with pytest.raises(ValueError, match="invalid host"):
+            await ca.get_ssl_context("127.0.0.1")
+
+    asyncio.run(exercise())
+
+
+def test_ca_coalesces_sync_leader_with_async_waiter(tmp_path: Path) -> None:
+    cert_path, key_path = tmp_path / "ca.crt", tmp_path / "ca.key"
+    generate_ca(cert_path, key_path)
+    ca = CertificateAuthority(cert_path, key_path)
+    orig_mint = ca._mint_host_context
+    entered = threading.Event()
+    release = threading.Event()
+    mint_count = 0
+
+    def slow_mint(host: str) -> ssl.SSLContext:
+        nonlocal mint_count
+        mint_count += 1
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return orig_mint(host)
+
+    async def exercise() -> None:
+        with (
+            patch.object(ca, "_mint_host_context", side_effect=slow_mint),
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            sync_fut = pool.submit(ca.ssl_context_for_host, "mixed.example.com")
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            async_task = asyncio.create_task(ca.get_ssl_context("MIXED.Example.COM"))
+            await asyncio.sleep(0)
+            release.set()
+            async_ctx = await async_task
+            sync_ctx = sync_fut.result(timeout=5.0)
+        assert mint_count == 1
+        assert async_ctx is sync_ctx
+
+    asyncio.run(exercise())

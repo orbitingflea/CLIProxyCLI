@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import os
 import ssl
@@ -154,6 +155,36 @@ def generate_ca(
     atomic_write_bytes(cert_path, cert.public_bytes(_PEM), mode=0o644)
 
 
+class _HostFlight:
+    __slots__ = ("ctx", "error", "event", "waiters")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.ctx: ssl.SSLContext | None = None
+        self.error: BaseException | None = None
+        self.waiters: list[
+            tuple[asyncio.AbstractEventLoop, asyncio.Future[ssl.SSLContext]]
+        ] = []
+
+
+def _resolve_waiter(
+    fut: asyncio.Future[ssl.SSLContext],
+    ctx: ssl.SSLContext | None,
+    error: BaseException | None,
+) -> None:
+    if fut.done():
+        return
+    if error is not None:
+        fut.set_exception(error)
+    elif ctx is not None:
+        fut.set_result(ctx)
+
+
+def _consume_future_exception(fut: asyncio.Future[ssl.SSLContext]) -> None:
+    if not fut.cancelled():
+        fut.exception()
+
+
 class CertificateAuthority:
     """Private CA that signs and caches short-lived per-host server TLS contexts."""
 
@@ -173,6 +204,7 @@ class CertificateAuthority:
         self._ca_aki = _issuer_aki(self._ca_cert, self._ca_key)
         self._lock = threading.Lock()
         self._cache: OrderedDict[str, tuple[ssl.SSLContext, float]] = OrderedDict()
+        self._inflight: dict[str, _HostFlight] = {}
 
     @classmethod
     def ensure(
@@ -213,13 +245,11 @@ class CertificateAuthority:
         """Filesystem path to the root CA certificate PEM file."""
         return self._cert_path
 
-    def _lookup_cached(self, host: str) -> ssl.SSLContext | None:
-        now = self._clock()
-        with self._lock:
-            entry = self._cache.get(host)
-            if entry is not None and entry[1] - now > _LEAF_RENEW_MARGIN_S:
-                self._cache.move_to_end(host)
-                return entry[0]
+    def _lookup_cached_locked(self, host: str, now: float) -> ssl.SSLContext | None:
+        entry = self._cache.get(host)
+        if entry is not None and entry[1] - now > _LEAF_RENEW_MARGIN_S:
+            self._cache.move_to_end(host)
+            return entry[0]
         return None
 
     def _validate_host(self, hostname: str) -> str:
@@ -228,26 +258,88 @@ class CertificateAuthority:
             raise ValueError(f"cannot sign TLS certificate for invalid host {host!r}")
         return host
 
+    def _finish_flight(
+        self,
+        host: str,
+        flight: _HostFlight,
+        ctx: ssl.SSLContext | None,
+        expires_at: float,
+        error: BaseException | None,
+    ) -> None:
+        with self._lock:
+            if ctx is not None:
+                self._cache[host] = (ctx, expires_at)
+                self._cache.move_to_end(host)
+                while len(self._cache) > _MAX_CACHED_HOSTS:
+                    self._cache.popitem(last=False)
+            if self._inflight.get(host) is flight:
+                del self._inflight[host]
+            flight.ctx = ctx
+            flight.error = error
+            waiters = flight.waiters
+            flight.waiters = []
+            flight.event.set()
+        for loop, fut in waiters:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_resolve_waiter, fut, ctx, error)
+
+    def _complete_flight(self, host: str, flight: _HostFlight) -> ssl.SSLContext:
+        try:
+            ctx = self._mint_host_context(host)
+            expires_at = self._clock() + _LEAF_TTL_S
+        except BaseException as err:
+            self._finish_flight(host, flight, None, 0.0, err)
+            raise
+        self._finish_flight(host, flight, ctx, expires_at, None)
+        return ctx
+
     def ssl_context_for_host(self, hostname: str) -> ssl.SSLContext:
         """Return a cached or newly signed TLS server context for `hostname`."""
         host = self._validate_host(hostname)
-        cached = self._lookup_cached(host)
-        if cached is not None:
-            return cached
-        ctx = self._mint_host_context(host)
-        expires_at = self._clock() + _LEAF_TTL_S
+        now = self._clock()
         with self._lock:
-            self._cache[host] = (ctx, expires_at)
-            self._cache.move_to_end(host)
-            while len(self._cache) > _MAX_CACHED_HOSTS:
-                self._cache.popitem(last=False)
-        return ctx
+            cached = self._lookup_cached_locked(host, now)
+            if cached is not None:
+                return cached
+            flight = self._inflight.get(host)
+            leader = flight is None
+            if flight is None:
+                flight = _HostFlight()
+                self._inflight[host] = flight
+        if leader:
+            return self._complete_flight(host, flight)
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        assert flight.ctx is not None
+        return flight.ctx
 
     async def get_ssl_context(self, hostname: str) -> ssl.SSLContext:
-        """Async wrapper that hits cache inline and offloads cert signing."""
-        return self._lookup_cached(hostname.lower()) or await asyncio.to_thread(
-            self.ssl_context_for_host, hostname
-        )
+        """Async wrapper that hits cache inline and coalesces concurrent signing."""
+        host = self._validate_host(hostname)
+        now = self._clock()
+        waiter: asyncio.Future[ssl.SSLContext] | None = None
+        with self._lock:
+            cached = self._lookup_cached_locked(host, now)
+            if cached is not None:
+                return cached
+            loop = asyncio.get_running_loop()
+            flight = self._inflight.get(host)
+            if flight is None:
+                flight = _HostFlight()
+                self._inflight[host] = flight
+            else:
+                waiter = loop.create_future()
+                flight.waiters.append((loop, waiter))
+        if waiter is not None:
+            return await waiter
+        try:
+            task = loop.run_in_executor(None, self._complete_flight, host, flight)
+        except BaseException as err:
+            self._finish_flight(host, flight, None, 0.0, err)
+            raise
+        task.add_done_callback(_consume_future_exception)
+        return await asyncio.shield(task)
 
     def _mint_host_context(self, host: str) -> ssl.SSLContext:
         leaf_key = ec.generate_private_key(ec.SECP256R1())
