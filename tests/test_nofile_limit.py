@@ -1,7 +1,8 @@
-"""Subprocess regression tests for raising soft RLIMIT_NOFILE at startup."""
+"""Regression and unit tests for raising soft RLIMIT_NOFILE at startup."""
 
 from __future__ import annotations
 
+import errno
 import os
 import resource
 import signal
@@ -11,9 +12,17 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
+from cliproxycli._forwarder_shared import (
+    DEFAULT_SOFT_NOFILE,
+    raise_soft_nofile_limit,
+)
+from cliproxycli.hook import forwarder as hook_forwarder
+
 _SRC_DIR = str((Path(__file__).resolve().parents[1] / "src").resolve())
 _LOW_SOFT_NOFILE = 1024
-_TARGET_SOFT_NOFILE = 65536
+_TARGET_SOFT_NOFILE = DEFAULT_SOFT_NOFILE
 _OVER_LIMIT_CONNECTIONS = 1100
 _EXEC_WITH_LOW_NOFILE = (
     "import os, resource, sys\n"
@@ -196,3 +205,154 @@ def test_forwarder_raises_soft_nofile_limit_and_handles_over_1024_connections() 
         _, stderr = proc.communicate(timeout=5.0)
     assert "Too many open files" not in stderr
     assert "socket.accept()" not in stderr
+
+
+@pytest.mark.parametrize(
+    ("initial", "target", "expected", "should_call_set"),
+    [
+        ((1024, 1048576), 65536, (65536, 1048576), True),
+        ((1024, 524288), 65536, (65536, 524288), True),
+        ((1024, 4096), 65536, (4096, 4096), True),
+        ((1024, 1024), 65536, (1024, 1024), False),
+        ((131072, 1048576), 65536, (131072, 1048576), False),
+        (
+            (1024, resource.RLIM_INFINITY),
+            65536,
+            (65536, resource.RLIM_INFINITY),
+            True,
+        ),
+        (
+            (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            65536,
+            (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+            False,
+        ),
+    ],
+)
+def test_raise_soft_nofile_limit_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+    initial: tuple[int, int],
+    target: int,
+    expected: tuple[int, int],
+    should_call_set: bool,
+) -> None:
+    calls: list[tuple[int, tuple[int, int]]] = []
+    monkeypatch.setattr(resource, "getrlimit", lambda _res: initial)
+    monkeypatch.setattr(
+        resource, "setrlimit", lambda res, lim: calls.append((res, lim))
+    )
+    assert raise_soft_nofile_limit(target) == expected
+    if should_call_set:
+        assert calls == [(resource.RLIMIT_NOFILE, expected)]
+    else:
+        assert calls == []
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        PermissionError(errno.EPERM, "Operation not permitted"),
+        ValueError("not allowed to raise maximum limit"),
+    ],
+)
+def test_raise_soft_nofile_limit_is_non_fatal_when_disallowed(
+    monkeypatch: pytest.MonkeyPatch,
+    exc: OSError | ValueError,
+) -> None:
+    seen: list[OSError | ValueError] = []
+    monkeypatch.setattr(resource, "getrlimit", lambda _res: (1024, 1048576))
+
+    def _deny(_res: int, _lim: tuple[int, int]) -> None:
+        raise exc
+
+    monkeypatch.setattr(resource, "setrlimit", _deny)
+    assert raise_soft_nofile_limit(on_error=seen.append) is None
+    assert seen == [exc]
+
+
+def test_daemon_startup_is_non_fatal_when_setrlimit_is_denied(tmp_path: Path) -> None:
+    control_port = _free_port()
+    proxy_port = _free_port()
+    cfg_file = tmp_path / "cli.toml"
+    cfg_file.write_text(
+        f'state_dir = "{tmp_path / "state"}"\n'
+        f"port = {control_port}\n"
+        f"[proxy]\n"
+        f"port = {proxy_port}\n",
+        encoding="utf-8",
+    )
+    cfg_file.chmod(0o600)
+    harness = (
+        "import errno, resource, sys\n"
+        "resource.getrlimit = lambda _res: (1024, 1048576)\n"
+        "def _deny(_res, _lim):\n"
+        "    raise PermissionError(errno.EPERM, 'Operation not permitted')\n"
+        "resource.setrlimit = _deny\n"
+        "from cliproxycli.daemon.cli import main\n"
+        "raise SystemExit(main(sys.argv[1:]))\n"
+    )
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            harness,
+            "--config",
+            str(cfg_file),
+            "--listen",
+            "127.0.0.1",
+            "--port",
+            str(control_port),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=_subproc_env(),
+    )
+    try:
+        _wait_for_port(proc, control_port)
+        proc.send_signal(signal.SIGTERM)
+        _, stderr = proc.communicate(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == 0
+    assert "failed to raise soft NOFILE limit" in stderr
+
+
+def test_forwarder_startup_is_non_fatal_when_setrlimit_is_denied(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(resource, "getrlimit", lambda _res: (1024, 1048576))
+
+    def _deny(_res: int, _lim: tuple[int, int]) -> None:
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(resource, "setrlimit", _deny)
+    served: list[tuple[tuple[str, int], int, float]] = []
+
+    async def _fake_serve(
+        upstream: tuple[str, int],
+        port: int,
+        *,
+        connect_timeout_s: float = hook_forwarder.DEFAULT_CONNECT_TIMEOUT_S,
+    ) -> None:
+        served.append((upstream, port, connect_timeout_s))
+
+    monkeypatch.setattr(hook_forwarder, "serve", _fake_serve)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "cliproxycli-forwarder",
+            "--upstream",
+            "http://127.0.0.1:17892",
+            "--port",
+            "9000",
+        ],
+    )
+    hook_forwarder.main()
+    assert served == [
+        (("127.0.0.1", 17892), 9000, hook_forwarder.DEFAULT_CONNECT_TIMEOUT_S)
+    ]
+    assert "failed to raise soft NOFILE limit" in capsys.readouterr().err

@@ -1,14 +1,20 @@
-"""Stdlib-only constants and pure helpers shared by the loopback forwarder."""
+"""Stdlib-only constants and helpers shared by the loopback forwarder and daemon."""
 
 from __future__ import annotations
 
 import math
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Any, Literal
 
+try:
+    import resource as _resource
+except ImportError:
+    _resource = None
+
 MAX_TIMEOUT_S = 86400.0
+DEFAULT_SOFT_NOFILE = 65536
 
 DEFAULT_ALLOWED_DOMAINS: Mapping[Literal["claude", "codex", "agy"], tuple[str, ...]] = (
     MappingProxyType(
@@ -72,3 +78,29 @@ def opt_positive_timeout(raw: Any) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return val if math.isfinite(val) and 0.0 < val <= MAX_TIMEOUT_S else None
+
+
+def raise_soft_nofile_limit(
+    target: int = DEFAULT_SOFT_NOFILE,
+    *,
+    on_error: Callable[[OSError | ValueError], None] | None = None,
+) -> tuple[int, int] | None:
+    """Raise the process soft RLIMIT_NOFILE toward `target` without lowering it."""
+    if _resource is None:
+        return None
+    nofile = getattr(_resource, "RLIMIT_NOFILE", None)
+    if nofile is None:
+        return None
+    try:
+        soft, hard = _resource.getrlimit(nofile)
+        if soft == _resource.RLIM_INFINITY:
+            return soft, hard
+        desired = target if hard == _resource.RLIM_INFINITY else min(target, hard)
+        if desired > soft:
+            _resource.setrlimit(nofile, (desired, hard))
+            return desired, hard
+        return soft, hard
+    except (OSError, ValueError) as err:
+        if on_error is not None:
+            on_error(err)
+        return None

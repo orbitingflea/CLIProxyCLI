@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import socket
 import struct
+import sys
 from asyncio import StreamReader, StreamWriter
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager, closing, suppress
@@ -19,6 +20,7 @@ from cliproxycli._forwarder_shared import (
     forwarder_port,
     opt_positive_timeout,
     parse_base_url,
+    raise_soft_nofile_limit,
 )
 
 DEFAULT_FORWARDER_PORT = 8734
@@ -244,6 +246,14 @@ async def serve(
         await asyncio.Future()
 
 
+def _warn_nofile_limit(err: OSError | ValueError) -> None:
+    with suppress(OSError):
+        print(
+            f"cliproxycli-forwarder: warning: failed to raise soft NOFILE limit: {err}",
+            file=sys.stderr,
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", required=True, help="cliproxyclid proxy URL")
@@ -266,6 +276,7 @@ def main() -> None:
         host, port, prefix = parse_base_url(args.upstream)
         if prefix:
             parser.error("--upstream must not include a path")
+        raise_soft_nofile_limit(on_error=_warn_nofile_limit)
         asyncio.run(
             serve((host, port), args.port, connect_timeout_s=args.connect_timeout_s)
         )
