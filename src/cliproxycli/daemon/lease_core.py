@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Collection, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import NamedTuple, cast
@@ -348,63 +348,85 @@ class LeaseTable:
             self._db.execute("pragma journal_mode=wal")
             self._db.execute("pragma synchronous=full")
             self._db.executescript(_SCHEMA)
-            cols = {
-                row[1]
-                for row in self._db.execute("pragma table_info(sessions)").fetchall()
-            }
-            if "leave_reason" not in cols:
-                self._db.execute(
-                    "alter table sessions add column "
-                    "leave_reason text not null default ''"
-                )
         except BaseException:
             self._db.close()
             raise
 
-    def load(self, now: float) -> tuple[dict[LeaseKey, SavedSession], int]:
-        """Return every saved session, and the last epoch that was given out.
+    @contextmanager
+    def loading(
+        self, now: float
+    ) -> Generator[tuple[dict[LeaseKey, SavedSession], int]]:
+        """Yield saved sessions and last epoch inside one write transaction.
 
-        This ends the leases of the removed direct mode at `now`, because their
-        clients never got proxy credentials.
+        Ends removed direct-mode leases at `now` and commits schema and legacy
+        grace-reason migrations only if the caller completes validation cleanly.
         """
-        with closing(self._db.cursor()) as cur:
+        with self._db as db, closing(db.cursor()) as cur:
+            cur.execute("begin immediate")
+            cols = {
+                row[1] for row in cur.execute("pragma table_info(sessions)").fetchall()
+            }
+            has_leave_reason = "leave_reason" in cols
+            leave_reason_col = (
+                "leave_reason" if has_leave_reason else "'' as leave_reason"
+            )
             rows = cur.execute(
                 "select client, lease_id, epoch, seq, expires_ns, leave_by_ns, "
-                "leave_reason, ended_at, lease from sessions"
+                f"{leave_reason_col}, ended_at, lease from sessions"
             ).fetchall()
             saved_last = cur.execute("select last from epochs").fetchone()
-        last = int(saved_last[0]) if saved_last else 0
-        sessions: dict[LeaseKey, SavedSession] = {}
-        changed: dict[LeaseKey, SavedSession] = {}
-        for row in rows:
-            key = (row[0], row[1])
-            session = _session(row[2:], now)
-            sessions[key] = session
-            if row[7] is None and not session.held:
-                changed[key] = session
-        if changed:
-            self.save(changed, last)
-        return sessions, last
+            last = int(saved_last[0]) if saved_last else 0
+            sessions: dict[LeaseKey, SavedSession] = {}
+            changed: dict[LeaseKey, SavedSession] = {}
+            for row in rows:
+                key = (row[0], row[1])
+                session = _session(row[2:], now)
+                sessions[key] = session
+                ended_direct = row[7] is None and not session.held
+                migrated_reason = not row[6] and session.record.leave_reason is not None
+                if ended_direct or migrated_reason:
+                    changed[key] = session
+            yield sessions, last
+            if not has_leave_reason:
+                cur.execute(
+                    "alter table sessions add column "
+                    "leave_reason text not null default ''"
+                )
+            if changed:
+                self._write_rows(cur, changed, last)
+
+    def load(self, now: float) -> tuple[dict[LeaseKey, SavedSession], int]:
+        """Return every saved session and the last epoch, committing migrations."""
+        with self.loading(now) as loaded:
+            return loaded
 
     def save(self, sessions: Mapping[LeaseKey, SavedSession | None], last: int) -> None:
         """Write the given sessions, and drop those that are None, all or nothing."""
         with self._db as db, closing(db.cursor()) as cur:
             cur.execute("begin immediate")
-            for key, session in sessions.items():
-                if session is None:
-                    cur.execute(
-                        "delete from sessions where client = ? and lease_id = ?", key
-                    )
-                else:
-                    cur.execute(
-                        "replace into sessions ("
-                        "client, lease_id, epoch, seq, expires_ns, leave_by_ns, "
-                        "leave_reason, ended_at, lease"
-                        ") values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (*key, *_row(session)),
-                    )
-            cur.execute("delete from epochs")
-            cur.execute("insert into epochs values (?)", (str(last),))
+            self._write_rows(cur, sessions, last)
+
+    def _write_rows(
+        self,
+        cur: sqlite3.Cursor,
+        sessions: Mapping[LeaseKey, SavedSession | None],
+        last: int,
+    ) -> None:
+        for key, session in sessions.items():
+            if session is None:
+                cur.execute(
+                    "delete from sessions where client = ? and lease_id = ?", key
+                )
+            else:
+                cur.execute(
+                    "replace into sessions ("
+                    "client, lease_id, epoch, seq, expires_ns, leave_by_ns, "
+                    "leave_reason, ended_at, lease"
+                    ") values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (*key, *_row(session)),
+                )
+        cur.execute("delete from epochs")
+        cur.execute("insert into epochs values (?)", (str(last),))
 
     def close(self) -> None:
         """Close the table."""

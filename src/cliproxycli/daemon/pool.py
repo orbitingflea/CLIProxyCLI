@@ -152,12 +152,16 @@ class PoolEngine:
         table: LeaseTable | None = None
         try:
             table = LeaseTable(path)
-            saved, last = table.load(self.clock())
-            self.lease_core.start(
-                {key: session.record for key, session in saved.items()},
-                {key: s.ended_at for key, s in saved.items() if s.ended_at is not None},
-                max(last, floor),
-            )
+            with table.loading(self.clock()) as (saved, last):
+                self.lease_core.start(
+                    {key: session.record for key, session in saved.items()},
+                    {
+                        key: s.ended_at
+                        for key, s in saved.items()
+                        if s.ended_at is not None
+                    },
+                    max(last, floor),
+                )
         except (sqlite3.Error, LookupError, TypeError, ValueError, ProgramError) as err:
             if table is not None:
                 table.close()
