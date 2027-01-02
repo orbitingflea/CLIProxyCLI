@@ -99,8 +99,10 @@ async def relay_request_body(
     client_r: asyncio.StreamReader,
     sink: RequestSink | None,
     max_bytes: int,
+    *,
+    collect: bytearray | None = None,
 ) -> int:
-    """Stream a request body to `sink` (or drain it if `sink` is None)."""
+    """Stream a request body to `sink` (or drain/collect it if `sink` is None)."""
     total = 0
     while True:
         event = await next_h11_event(client_conn, client_r, is_upstream=False)
@@ -108,6 +110,8 @@ async def relay_request_body(
             total += len(event.data)
             if total > max_bytes:
                 raise PayloadTooLargeError(max_bytes)
+            if collect is not None:
+                collect.extend(event.data)
             if sink is not None:
                 await sink.send(h11.Data(data=event.data))
         elif isinstance(event, h11.EndOfMessage):

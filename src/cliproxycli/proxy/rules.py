@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from cliproxycli.config import (
     ProxyConfig,
@@ -16,6 +16,7 @@ from cliproxycli.model import Provider
 from cliproxycli.proxy.types import ProxyError
 from cliproxycli.tokens import (
     PLACEHOLDER_AGY_ACCESS_TOKEN,
+    PLACEHOLDER_AGY_REFRESH_TOKEN,
     PLACEHOLDER_CLAUDE_ACCESS_TOKEN,
     PLACEHOLDER_CLAUDE_REFRESH_TOKEN,
     PLACEHOLDER_CODEX_REFRESH_TOKEN,
@@ -40,6 +41,14 @@ REFRESH_ENDPOINTS: Mapping[Provider, tuple[str, str]] = {
     "codex": ("auth.openai.com", "/oauth/token"),
     "agy": ("oauth2.googleapis.com", "/token"),
 }
+
+PLACEHOLDER_REFRESH_TOKENS: Mapping[Provider, str] = {
+    "claude": PLACEHOLDER_CLAUDE_REFRESH_TOKEN,
+    "codex": PLACEHOLDER_CODEX_REFRESH_TOKEN,
+    "agy": PLACEHOLDER_AGY_REFRESH_TOKEN,
+}
+
+MAX_REFRESH_BODY_BYTES = 65536
 
 
 _MAX_UNQUOTE_PASSES = 8
@@ -229,6 +238,90 @@ def is_refresh_endpoint(
     if expected is None or host.lower() != expected[0]:
         return False
     return expected[1] in _candidate_normalized_paths(target)
+
+
+def _has_unsupported_content_encoding(headers: Sequence[tuple[bytes, bytes]]) -> bool:
+    for name, value in headers:
+        if name.lower() != b"content-encoding":
+            continue
+        try:
+            text = value.decode("ascii")
+        except UnicodeDecodeError:
+            return True
+        codings = [part.strip(" \t").lower() for part in text.split(",")]
+        if any(coding and coding != "identity" for coding in codings):
+            return True
+    return False
+
+
+def _refresh_media_type(headers: Sequence[tuple[bytes, bytes]]) -> str | None:
+    ct_vals = [v for k, v in headers if k.lower() == b"content-type"]
+    if len(ct_vals) != 1:
+        return None
+    try:
+        raw = ct_vals[0].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    media, *params = raw.split(";")
+    for param in params:
+        key, sep, val = param.partition("=")
+        if sep and key.strip(" \t").lower() == "charset":
+            charset = val.strip(" \t").strip('"').lower()
+            if charset not in ("utf-8", "utf8", "ascii", "us-ascii"):
+                return None
+    return media.strip(" \t").lower()
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError("duplicate JSON key")
+        out[key] = val
+    return out
+
+
+def _matches_json_refresh(text: str, expected_token: str) -> bool:
+    try:
+        obj = json.loads(text, object_pairs_hook=_unique_json_object)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(obj, dict)
+        and obj.get("grant_type") == "refresh_token"
+        and obj.get("refresh_token") == expected_token
+    )
+
+
+def _matches_form_refresh(text: str, expected_token: str) -> bool:
+    try:
+        pairs = parse_qsl(text, keep_blank_values=True, errors="strict")
+    except (UnicodeDecodeError, ValueError):
+        return False
+    grant_types = [val for key, val in pairs if key == "grant_type"]
+    refresh_tokens = [val for key, val in pairs if key == "refresh_token"]
+    return grant_types == ["refresh_token"] and refresh_tokens == [expected_token]
+
+
+def is_placeholder_refresh_request(
+    provider: Provider,
+    headers: Sequence[tuple[bytes, bytes]],
+    body: bytes,
+) -> bool:
+    """Return whether a refresh POST carries `provider`'s placeholder refresh token."""
+    expected = PLACEHOLDER_REFRESH_TOKENS.get(provider)
+    if expected is None or _has_unsupported_content_encoding(headers):
+        return False
+    media_type = _refresh_media_type(headers)
+    if media_type not in ("application/json", "application/x-www-form-urlencoded"):
+        return False
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if media_type == "application/json":
+        return _matches_json_refresh(text, expected)
+    return _matches_form_refresh(text, expected)
 
 
 def build_refresh_stub_body(
