@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import socket
 import ssl
@@ -55,21 +56,21 @@ def _item(
     return out
 
 
-def _validate_proxy_url(proxy_url: str) -> str | None:
+def _validate_proxy_url(proxy_url: str) -> bool:
     if proxy_url.startswith("local:"):
         raw = proxy_url.removeprefix("local:")
         if not raw.isdecimal() or len(raw) > 5:
-            return "expected local:PORT"
+            return False
         try:
             forwarder_port(int(raw), PROVIDERS[0])
-        except ValueError as err:
-            return str(err)
-        return None
+        except ValueError:
+            return False
+        return True
     try:
         _, _, prefix = parse_base_url(proxy_url)
-    except ValueError as err:
-        return str(err)
-    return "proxy_url must not include a path" if prefix else None
+    except ValueError:
+        return False
+    return not prefix
 
 
 def _check_config(
@@ -93,10 +94,16 @@ def _check_config(
     issues: list[str] = []
     try:
         parse_base_url(cfg.server_url)
-    except ValueError as err:
-        issues.append(f"invalid server URL ({err})")
-    if cfg.proxy_url is not None and (perr := _validate_proxy_url(cfg.proxy_url)):
-        issues.append(f"invalid proxy URL ({perr})")
+    except ValueError:
+        issues.append(
+            "invalid server URL (expected http://host[:port][/prefix]"
+            " without credentials or query)"
+        )
+    if cfg.proxy_url is not None and not _validate_proxy_url(cfg.proxy_url):
+        issues.append(
+            "invalid proxy URL (expected http://host[:port] or local:PORT"
+            " without credentials or path)"
+        )
     if not is_key(cfg.client_key):
         issues.append("client key format invalid (16-4096 visible ASCII chars)")
     if issues:
@@ -124,7 +131,15 @@ def _canonical_uuid(raw: Any) -> str | None:
 def _summarize_accounts(
     accounts: Sequence[Any], providers: tuple[str, ...]
 ) -> dict[str, dict[str, int]]:
-    keys = ("total", "healthy", "unknown", "unhealthy", "disabled", "active_leases")
+    keys = (
+        "total",
+        "healthy",
+        "rate_limited",
+        "unknown",
+        "unhealthy",
+        "disabled",
+        "active_leases",
+    )
     counts = {p: dict.fromkeys(keys, 0) for p in providers}
     for acc in accounts:
         if not isinstance(acc, dict):
@@ -141,7 +156,9 @@ def _summarize_accounts(
             row["disabled"] += 1
             continue
         health = opt_str(acc.get("health"))
-        if health not in ("healthy", "unknown"):
+        if health == "rate_limited":
+            row["rate_limited"] += 1
+        elif health not in ("healthy", "unknown"):
             row["unhealthy"] += 1
         elif acc.get("read_at") is None or health == "unknown":
             row["unknown"] += 1
@@ -150,7 +167,9 @@ def _summarize_accounts(
     return counts
 
 
-def _evaluate_usage(doc: dict[str, Any], providers: tuple[str, ...]) -> dict[str, Any]:
+def _evaluate_usage(
+    doc: dict[str, Any], providers: tuple[str, ...], *, explicit_providers: bool
+) -> dict[str, Any]:
     accounts = doc.get("accounts")
     if not isinstance(accounts, list):
         return _item("daemon", "fail", "daemon /v1/usage payload is malformed")
@@ -160,37 +179,51 @@ def _evaluate_usage(doc: dict[str, Any], providers: tuple[str, ...]) -> dict[str
         details["pool_id"] = pool_id
     if (scope := opt_str(doc.get("visibility_scope"))) in ("full", "scoped"):
         details["visibility_scope"] = scope
-    total = sum(r["total"] for r in counts.values())
-    healthy = sum(r["healthy"] for r in counts.values())
-    unknown = sum(r["unknown"] for r in counts.values())
-    unhealthy = sum(r["unhealthy"] for r in counts.values())
-    disabled = sum(r["disabled"] for r in counts.values())
-    if total == 0:
+    totals = {
+        k: sum(r[k] for r in counts.values())
+        for k in (
+            "total",
+            "healthy",
+            "rate_limited",
+            "unknown",
+            "unhealthy",
+            "disabled",
+        )
+    }
+    groups = counts if explicit_providers else {"selected providers": totals}
+    if missing := [name for name, r in groups.items() if r["total"] == 0]:
         return _item(
             "daemon",
             "fail",
-            "0 visible accounts for selected providers",
+            f"0 visible accounts for {', '.join(missing)}",
             details=details,
             hint="check client provider/group visibility and account setup",
         )
-    if healthy + unknown == 0:
+    if down := [
+        name
+        for name, r in groups.items()
+        if r["healthy"] + r["rate_limited"] + r["unknown"] == 0
+    ]:
         return _item(
             "daemon",
             "fail",
-            f"0 healthy/unread accounts ({unhealthy} unhealthy, {disabled} disabled)",
+            f"0 usable accounts for {', '.join(down)}"
+            f" ({totals['unhealthy']} unhealthy, {totals['disabled']} disabled)",
             details=details,
             hint="re-authenticate or enable at least one account",
         )
-    if healthy == 0:
+    if degraded := [name for name, r in groups.items() if r["healthy"] == 0]:
         return _item(
             "daemon",
             "warn",
-            f"daemon reachable; {unknown} account(s) have not completed a usage read",
+            f"0 healthy accounts for {', '.join(degraded)}"
+            f" ({totals['rate_limited']} rate-limited, {totals['unknown']} unknown)",
             details=details,
         )
     summary = (
-        f"{healthy} healthy, {unknown} unread, {unhealthy} unhealthy"
-        f" across {total} account(s)"
+        f"{totals['healthy']} healthy, {totals['rate_limited']} rate-limited,"
+        f" {totals['unknown']} unknown, {totals['unhealthy']} unhealthy"
+        f" across {totals['total']} account(s)"
     )
     return _item("daemon", "ok", summary, details=details)
 
@@ -200,6 +233,8 @@ def _check_daemon(
     server_url: str,
     providers: tuple[str, ...],
     skip_msg: str,
+    *,
+    explicit_providers: bool,
 ) -> dict[str, Any]:
     if client is None:
         return _item("daemon", "skip", skip_msg)
@@ -227,7 +262,7 @@ def _check_daemon(
         return _item("daemon", "fail", "daemon returned invalid JSON on /v1/usage")
     if not isinstance(doc, dict):
         return _item("daemon", "fail", "daemon /v1/usage payload is malformed")
-    return _evaluate_usage(doc, providers)
+    return _evaluate_usage(doc, providers, explicit_providers=explicit_providers)
 
 
 def _check_proxy_ca(client: HttpClient | None, skip_msg: str) -> dict[str, Any]:
@@ -247,9 +282,10 @@ def _check_proxy_ca(client: HttpClient | None, skip_msg: str) -> dict[str, Any]:
             details={"http_status": status},
         )
     try:
-        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(
-            cadata=data.decode("utf-8")
-        )
+        pem = data.decode("utf-8")
+        if "PRIVATE KEY" in pem:
+            raise ValueError("private key in CA bundle")
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=pem)
     except (ValueError, ssl.SSLError):
         return _item("proxy_ca", "fail", "daemon returned invalid PEM/X.509 CA cert")
     return _item("proxy_ca", "ok", "daemon proxy CA certificate is valid PEM/X.509")
@@ -359,8 +395,39 @@ def _containers_path_status(root: str) -> dict[str, Any] | None:
     )
 
 
+def _container_hints(
+    opts: Mapping[str, str],
+    providers: tuple[str, ...],
+    *,
+    explicit_providers: bool,
+    stale: int,
+    drifts: int,
+) -> str:
+    prefix = ["cliproxycli-hook"]
+    if home := opts.get("home"):
+        prefix.extend(("--home", shlex.quote(home)))
+    if cdir := opts.get("containers_dir"):
+        prefix.extend(("--containers-dir", shlex.quote(cdir)))
+    base = " ".join(prefix)
+    cmds: list[str] = []
+    if stale > 0:
+        cmds.append(f"{base} gc")
+    if drifts > 0:
+        prov_args = (
+            " " + " ".join(f"--provider {p}" for p in providers)
+            if explicit_providers
+            else ""
+        )
+        cmds.append(f"{base} templates sync{prov_args}")
+    return f"run {' and '.join(cmds)}" if cmds else ""
+
+
 def _check_containers(
-    cfg: HookConfig | None, providers: tuple[str, ...]
+    cfg: HookConfig | None,
+    opts: Mapping[str, str],
+    providers: tuple[str, ...],
+    *,
+    explicit_providers: bool,
 ) -> dict[str, Any]:
     if cfg is None:
         return _item("containers", "skip", "skipped because config check failed")
@@ -388,21 +455,16 @@ def _check_containers(
         "stale_leases": stale,
         "template_drifts": drifts,
     }
-    hints = [
-        cmd
-        for cond, cmd in (
-            (stale > 0, "cliproxycli-hook gc"),
-            (drifts > 0, "cliproxycli-hook templates sync"),
-        )
-        if cond
-    ]
+    hint = _container_hints(
+        opts,
+        providers,
+        explicit_providers=explicit_providers,
+        stale=stale,
+        drifts=drifts,
+    )
     summary = f"{active} active, {stale} stale lease(s), {drifts} template drift(s)"
     return _item(
-        "containers",
-        "warn" if hints else "ok",
-        summary,
-        details=details,
-        hint=f"run {' and '.join(hints)}" if hints else "",
+        "containers", "warn" if hint else "ok", summary, details=details, hint=hint
     )
 
 
@@ -417,6 +479,7 @@ def run_doctor(
     ensure_linux()
     opts = {} if overrides is None else overrides
     src_env = os.environ if env is None else env
+    explicit_providers = bool(providers)
     selected = tuple(dict.fromkeys(providers or PROVIDERS))
     for prov in selected:
         if prov not in PROVIDERS:
@@ -440,11 +503,17 @@ def run_doctor(
     )
     checks = [
         cfg_item,
-        _check_daemon(client, cfg.server_url if cfg else "", selected, skip_msg),
+        _check_daemon(
+            client,
+            cfg.server_url if cfg else "",
+            selected,
+            skip_msg,
+            explicit_providers=explicit_providers,
+        ),
         _check_proxy_ca(client, skip_msg),
         _check_proxy(cfg, selected, skip_msg),
         _check_binaries(selected, src_env),
-        _check_containers(cfg, selected),
+        _check_containers(cfg, opts, selected, explicit_providers=explicit_providers),
     ]
     summary = {
         k: sum(1 for item in checks if item["status"] == k)
@@ -504,7 +573,7 @@ def run_doctor_cli(
             providers.append(prov)
             idx += 2
         else:
-            raise HookError(EXIT_USAGE, "unknown_flag", {"flag": arg.split("=", 1)[0]})
+            raise HookError(EXIT_USAGE, "unknown_flag")
     report = run_doctor(opts, env=env, providers=providers or None, offline=offline)
     if as_json:
         write_json_line(out_stream, report)

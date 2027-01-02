@@ -146,7 +146,9 @@ def test_doctor_config_failure_skips_network_and_hides_secrets(
     rc2, out2, _ = _run_doctor_cli(
         [
             "--url",
-            f"http://u:{secret}@127.0.0.1:8731",
+            f"http://u:{secret}",
+            "--proxy-url",
+            f"http://p:{secret}",
             "--home",
             str(home),
             "doctor",
@@ -162,6 +164,7 @@ def test_doctor_config_failure_skips_network_and_hides_secrets(
     checks2 = _by_name(json.loads(out2))
     assert checks2["config"]["status"] == "fail"
     assert "invalid server URL" in checks2["config"]["summary"]
+    assert "invalid proxy URL" in checks2["config"]["summary"]
     assert "client key format invalid" in checks2["config"]["summary"]
 
 
@@ -221,9 +224,14 @@ def test_doctor_daemon_auth_non_json_and_ca_validation(tmp_path: Path) -> None:
         assert checks2["proxy_ca"]["status"] == "fail"
         assert "invalid PEM/X.509" in checks2["proxy_ca"]["summary"]
 
-    with _stub_http(
-        {"/v1/usage": (200, b'{"accounts":[]}'), "/v1/ca.pem": (200, b"")}
-    ) as url:
+    usage_mixed = json.dumps(
+        {
+            "accounts": [
+                {"provider": "claude", "health": "rate_limited", "read_at": 100.0},
+            ]
+        }
+    ).encode("utf-8")
+    with _stub_http({"/v1/usage": (200, usage_mixed), "/v1/ca.pem": (404, b"")}) as url:
         rc3, out3, _ = _run_doctor_cli(
             [
                 "--url",
@@ -237,10 +245,30 @@ def test_doctor_daemon_auth_non_json_and_ca_validation(tmp_path: Path) -> None:
             ],
             env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
         )
-        assert rc3 == 1
+        assert rc3 == 0
         checks3 = _by_name(json.loads(out3))
-        assert checks3["daemon"]["status"] == "fail"
-        assert checks3["proxy_ca"]["status"] == "fail"
+        assert checks3["daemon"]["status"] == "warn"
+        assert checks3["daemon"]["details"]["providers"]["claude"]["rate_limited"] == 1
+
+        rc4, out4, _ = _run_doctor_cli(
+            [
+                "--url",
+                url,
+                "--home",
+                str(home),
+                "doctor",
+                "--json",
+                "--provider",
+                "claude",
+                "--provider",
+                "codex",
+            ],
+            env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
+        )
+        assert rc4 == 1
+        checks4 = _by_name(json.loads(out4))
+        assert checks4["daemon"]["status"] == "fail"
+        assert "codex" in checks4["daemon"]["summary"]
 
 
 def test_doctor_offline_binaries_proxy_and_containers(tmp_path: Path) -> None:
@@ -275,8 +303,11 @@ def test_doctor_offline_binaries_proxy_and_containers(tmp_path: Path) -> None:
     assert checks2["containers"]["status"] == "warn"
     assert checks2["containers"]["details"]["stale_leases"] == 1
     assert checks2["containers"]["details"]["template_drifts"] >= 1
-    assert "cliproxycli-hook gc" in checks2["containers"]["hint"]
-    assert "templates sync" in checks2["containers"]["hint"]
+    assert f"--home {home} gc" in checks2["containers"]["hint"]
+    assert (
+        f"--home {home} templates sync --provider claude"
+        in checks2["containers"]["hint"]
+    )
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
@@ -330,9 +361,11 @@ def test_doctor_offline_binaries_proxy_and_containers(tmp_path: Path) -> None:
 
 def test_doctor_cli_usage_errors(tmp_path: Path) -> None:
     env = {"HOME": str(tmp_path), "CLIPROXYCLI_KEY": RUNNER_KEY}
-    rc, _, err = _run_doctor_cli(["doctor", "--bogus"], env=env)
+    secret = "pasted-secret-key-do-not-echo"
+    rc, _, err = _run_doctor_cli(["doctor", secret], env=env)
     assert rc == EXIT_USAGE
     assert json.loads(err)["error"] == "unknown_flag"
+    assert secret not in err
 
     rc2, _, err2 = _run_doctor_cli(["doctor", "--provider", "nope"], env=env)
     assert rc2 == EXIT_USAGE
