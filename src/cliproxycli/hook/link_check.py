@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import stat
+from dataclasses import dataclass, field
 from os.path import join
 from typing import NamedTuple
 
@@ -46,35 +47,59 @@ def container_dir_name(
     return name
 
 
+def _path_under(norm_p: str, norm_pre: str, pre_sep: str) -> bool:
+    if norm_pre == os.sep:
+        return norm_p.startswith(os.sep)
+    return norm_p == norm_pre or norm_p.startswith(pre_sep)
+
+
 def is_under(path: str, prefix: str) -> bool:
     """Return True if `path` equals `prefix` or is nested beneath it."""
     norm_p = os.path.normpath(path)
     norm_pre = os.path.normpath(prefix)
-    if norm_pre == os.sep:
-        return norm_p.startswith(os.sep)
-    return norm_p == norm_pre or norm_p.startswith(norm_pre + os.sep)
+    pre_sep = os.sep if norm_pre == os.sep else norm_pre + os.sep
+    return _path_under(norm_p, norm_pre, pre_sep)
 
 
-class PrivatePaths(NamedTuple):
+@dataclass(frozen=True, slots=True)
+class PrivatePaths:
     roots: tuple[str, ...] = ()
     containers: str | None = None
+    _norm_roots: tuple[tuple[str, str], ...] = field(
+        init=False, repr=False, compare=False
+    )
+    _container_bases: tuple[tuple[str, str], ...] = field(
+        init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        norm_roots = tuple(
+            (n, os.sep if n == os.sep else n + os.sep)
+            for n in dict.fromkeys(os.path.normpath(r) for r in self.roots)
+        )
+        if self.containers:
+            bases = dict.fromkeys(
+                (
+                    os.path.normpath(self.containers),
+                    os.path.realpath(self.containers),
+                )
+            )
+            container_bases = tuple((base, join(base, "")) for base in bases)
+        else:
+            container_bases = ()
+        object.__setattr__(self, "_norm_roots", norm_roots)
+        object.__setattr__(self, "_container_bases", container_bases)
 
     @classmethod
     def covering(cls, paths: set[str], containers: str | None = None) -> PrivatePaths:
         """Protect every path under both its given and its resolved name."""
         return cls(tuple(paths | {os.path.realpath(p) for p in paths}), containers)
 
-    def contains(self, path: str) -> bool:
-        if any(is_under(path, root) for root in self.roots):
-            return True
-        if not self.containers:
-            return False
-        norm = os.path.normpath(path)
-        for base in {
-            os.path.normpath(self.containers),
-            os.path.realpath(self.containers),
-        }:
-            prefix = join(base, "")
+    def _contains_norm(self, norm: str) -> bool:
+        for root, root_sep in self._norm_roots:
+            if _path_under(norm, root, root_sep):
+                return True
+        for base, prefix in self._container_bases:
             if not norm.startswith(prefix):
                 continue
             name = norm[len(prefix) :].partition(os.sep)[0]
@@ -89,18 +114,21 @@ class PrivatePaths(NamedTuple):
                 return True
         return False
 
+    def contains(self, path: str) -> bool:
+        return self._contains_norm(os.path.normpath(path))
+
     def overlaps(self, path: str) -> bool:
-        if self.contains(path) or any(is_under(root, path) for root in self.roots):
+        norm = os.path.normpath(path)
+        if self._contains_norm(norm):
             return True
-        if not self.containers:
-            return False
-        return any(
-            is_under(base, path)
-            for base in (
-                os.path.normpath(self.containers),
-                os.path.realpath(self.containers),
-            )
-        )
+        norm_sep = os.sep if norm == os.sep else norm + os.sep
+        for root, _ in self._norm_roots:
+            if _path_under(root, norm, norm_sep):
+                return True
+        for base, _ in self._container_bases:
+            if _path_under(base, norm, norm_sep):
+                return True
+        return False
 
 
 class ForbiddenLinkError(ValueError):
