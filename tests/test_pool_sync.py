@@ -427,3 +427,55 @@ def test_sync_dead_helper_mid_loop_after_due_lease_raises_program_error(
     finally:
         with suppress(ProgramError):
             engine.close()
+
+
+def test_sync_deduplicates_same_account_refresh_checks_and_detects_dead_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+    cfg = _config(tmp_path)
+    engine = PoolEngine(cfg, options=PoolOptions(SIGN_KEY, clock=clock))
+    try:
+        fakes = _install_fakes(engine, clock)
+        fakes["other"].expires_in_s = cfg.refresh_margin_s
+        fakes["acct"].expires_in_s = 7200.0
+        engine.tick()
+        tokens = []
+        for idx in range(4):
+            acq = engine.acquire(
+                "runner", f"cl-{idx}", AcquireRequest("claude", "long", "runner")
+            )
+            assert acq.lease_token is not None
+            tokens.append(acq.lease_token)
+        items = [SyncItem(tok) for tok in tokens]
+
+        woke: list[bool] = []
+        monkeypatch.setattr(engine, "wake_loop", lambda: woke.append(True))
+        counts = _record_asks(engine, monkeypatch)
+        entries = engine.sync("runner", items)
+        assert [e.status for e in entries] == ["ok"] * 4
+        assert len(woke) == 1
+        assert counts["lease_serve"] == 1
+        assert counts["login_due"] == 1
+        assert counts["show"] == 2
+
+        orig_refresh_due = pool_sync.refresh_due_locked
+        calls = 0
+
+        def _kill_after_first(*args: Any, **kwargs: Any) -> float | None:
+            nonlocal calls
+            calls += 1
+            res = orig_refresh_due(*args, **kwargs)
+            if calls == 1:
+                proc = engine.snapshots.program._proc
+                proc.kill()
+                proc.wait(timeout=5.0)
+            return res
+
+        monkeypatch.setattr(pool_sync, "refresh_due_locked", _kill_after_first)
+        with pytest.raises(ProgramError, match="has ended"):
+            engine.sync("runner", items)
+        assert calls == 1
+    finally:
+        with suppress(ProgramError):
+            engine.close()

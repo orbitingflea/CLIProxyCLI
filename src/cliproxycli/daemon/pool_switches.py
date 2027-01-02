@@ -292,7 +292,11 @@ def lost_reason_locked(
 
 
 def lease_use_locked(
-    engine: PoolEngine, held: HeldLease, now: float
+    engine: PoolEngine,
+    held: HeldLease,
+    now: float,
+    *,
+    snapshot: UsageSnapshot | None = None,
 ) -> Standing | None:
     """Return the standing of a lease that may use its account now, else None.
 
@@ -307,7 +311,8 @@ def lease_use_locked(
         return None
     spec = engine.accounts[lease.account_id].spec
     family = resolve_quota_family(spec.provider, lease.model)
-    judged = evaluate_account(spec, engine.snapshots.get(spec.id), family, now)
+    snap = engine.snapshots.get(spec.id) if snapshot is None else snapshot
+    judged = evaluate_account(spec, snap, family, now)
     return None if judged.failure else standing
 
 
