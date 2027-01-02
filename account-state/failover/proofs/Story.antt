@@ -61,7 +61,7 @@ pub started-is-valid
     → Started primary alts sticky sticky_excluded prefer_alt max_tries s
     → Valid s
 started-is-valid primary alts sticky sticky_excluded prefer_alt max_tries s
-  (eq_p, (ov, _, _, p_first, _), eq_idx, lo_cap, hi_cap, eq_att, eq_st, sa_impl, _, eq_if, eq_f, eq_ph) =
+  (eq_p, (ov, _, _, p_first, _), eq_idx, lo_cap, hi_cap, _, eq_att, eq_st, sa_impl, _, eq_if, eq_f, eq_ph) =
   let (in_p, dist) = ov in
   let (_, at_p) = in_p in
   let pos_len : 0 < length s.order = grind at_p in
@@ -73,7 +73,8 @@ started-is-valid primary alts sticky sticky_excluded prefer_alt max_tries s
   , (λ exh. absurd (grind (eq_ph, exh)))
   , (λ sa.
       let (sid, st_some, _) = sa_impl sa in
-      let at0 : get_elem? s.order 0 ≡ Some primary = p_first (inl (grind st_some)) in
+      let (_, _, eq_ord) = p_first (inl (grind st_some)) in
+      let at0 : get_elem? s.order 0 ≡ Some primary = grind eq_ord in
       ( eq_ph
       , grind (eq_idx, eq_p, at0)
       , (sid, eq_st ∙ st_some, λ (_, at). absurd (grind (eq_if, at)))

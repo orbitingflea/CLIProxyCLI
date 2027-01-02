@@ -1,7 +1,9 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_end, at_front
-from Rattle.failover.specs use DedupAlts, Distinct, FailuresAligned, FirstPrimaryReason, MinWait, OrderValid, PlannedOrder
+from Rattle.failover.specs use
+    DedupAlts, Distinct, FailuresAligned, FirstAt, FirstPrimaryReason, MinWait, OrderPreserved,
+    OrderValid, PlannedOrder
 from Rattle.failover.types use Agy, Claude, Codex, Failure, NoAccountReason, Provider
 from Rattle.lists.specs use In, in-cons, in-either, in-end, in-snoc, to-back, to-front
 from native.List use get_elem?, take
@@ -197,11 +199,79 @@ provider-eq-dec Agy Claude = inr (λ e. grind only e)
 provider-eq-dec Agy Codex = inr (λ e. grind only e)
 provider-eq-dec Agy Agy = inl refl
 
+pub first-at-prefix
+  : (xs : List Provider) (v a : Provider) (k : ℕ)
+    → In xs a
+    → FirstAt (xs ++ [ v ]) a k
+    → (k < length xs) × FirstAt xs a k
+first-at-prefix xs v a k (idx, at_idx) (at_k, none_before) =
+  let lt_len : k < length xs = elim (at-pushed xs k v at_k) [
+    | inl (keq, _) ↦ absurd (none_before idx (grind (keq, at_bound xs idx at_idx)) (at-kept xs idx v at_idx))
+    | inr (_, there) ↦ at_bound xs k there
+  ] in
+  let at_xs : get_elem? xs k ≡ Some a = elim (at-pushed xs k v at_k) [
+    | inl (keq, _) ↦ absurd (grind (lt_len, keq))
+    | inr (_, there) ↦ there
+  ] in
+  ( lt_len
+  , (at_xs, λ m lt eq_m. none_before m lt (at-kept xs m v eq_m))
+  )
+
+pub first-at-new
+  : (xs : List Provider) (v : Provider) (k : ℕ)
+    → (In xs v → ⊥)
+    → FirstAt (xs ++ [ v ]) v k
+    → k ≡ length xs
+first-at-new xs v k not_in (at_k, _) =
+  elim (at-pushed xs k v at_k) [
+    | inl (keq, _) ↦ keq
+    | inr (_, there) ↦ absurd (not_in (k, there))
+  ]
+
+pub order-preserved-nil : (alts : List Provider) → OrderPreserved alts []
+order-preserved-nil _ _ _ _ _ _ _ ati _ _ _ _ = absurd (grind only ati)
+
+pub order-preserved-keep
+  : (before alts : List Provider) (x : Provider)
+    → ((p : Provider) → In alts p → In before p)
+    → OrderPreserved before alts
+    → OrderPreserved (before ++ [ x ]) alts
+order-preserved-keep before alts x sub ord i j a b ka kb ati atj fa fb lt =
+  let (_, fa_b) = first-at-prefix before x a ka (sub a (i, ati)) fa in
+  let (_, fb_b) = first-at-prefix before x b kb (sub b (j, atj)) fb in
+  ord i j a b ka kb ati atj fa_b fb_b lt
+
+pub order-preserved-snoc
+  : (before alts : List Provider) (x : Provider)
+    → ((p : Provider) → In alts p → In before p)
+    → (In before x → ⊥)
+    → OrderPreserved before alts
+    → OrderPreserved (before ++ [ x ]) (alts ++ [ x ])
+order-preserved-snoc before alts x sub not_in_before ord i j a b ka kb ati atj fa fb lt =
+  elim (at-pushed alts i x ati) [
+    | inl (ieq, _) ↦ absurd (elim (at-pushed alts j x atj) [
+        | inl (jeq, _) ↦ grind (lt, ieq, jeq)
+        | inr (_, there_j) ↦ grind (lt, ieq, at_bound alts j there_j)
+      ])
+    | inr (_, there_i) ↦
+      let (ka_lt, fa_b) = first-at-prefix before x a ka (sub a (i, there_i)) fa in
+      elim (at-pushed alts j x atj) [
+        | inl (_, same_b) ↦
+          let kb_eq : kb ≡ length before =
+            first-at-new before x kb not_in_before (subst (λ v. FirstAt (before ++ [ x ]) v kb) same_b fb) in
+          grind (ka_lt, kb_eq)
+        | inr (_, there_j) ↦
+          let (_, fb_b) = first-at-prefix before x b kb (sub b (j, there_j)) fb in
+          ord i j a b ka kb there_i there_j fa_b fb_b lt
+      ]
+  ]
+
 pub planned-empty
   : (primary : Provider) (alts : List Provider) (has_sticky prefer_alt : Bool)
     → DedupAlts primary alts []
     → PlannedOrder primary alts has_sticky prefer_alt [ primary ]
-planned-empty primary alts has_sticky prefer_alt (_, _, cov) =
+planned-empty primary alts has_sticky prefer_alt da =
+  let (_, _, cov, _) = da in
   ( ((0, refl), distinct-single primary)
   , (λ p in_p. elim (in-cons primary [] p in_p) [
       | inl eq ↦ inl eq
@@ -211,7 +281,7 @@ planned-empty primary alts has_sticky prefer_alt (_, _, cov) =
       | inl eq ↦ (0, grind eq)
       | inr neq ↦ absurd (let (_, at) = cov p in_a neq in grind only at)
     ])
-  , (λ _. refl)
+  , (λ _. ([], da, refl))
   , (λ _ _ (p, in_a, neq). absurd (let (_, at) = cov p in_a neq in grind only at))
   )
 
@@ -220,7 +290,8 @@ pub planned-primary-first
     → DedupAlts primary alts dedup
     → ((has_sticky ≡ true) ⊎ (prefer_alt ≡ false))
     → PlannedOrder primary alts has_sticky prefer_alt (primary ∷ dedup)
-planned-primary-first primary alts dedup has_sticky prefer_alt (dist, sub, cov) cond =
+planned-primary-first primary alts dedup has_sticky prefer_alt da cond =
+  let (dist, sub, cov, _) = da in
   ( ((0, refl), distinct-cons primary dedup dist (λ in_d. (sub primary in_d).1 refl))
   , (λ p in_pd. elim (in-cons primary dedup p in_pd) [
       | inl eq ↦ inl eq
@@ -230,7 +301,7 @@ planned-primary-first primary alts dedup has_sticky prefer_alt (dist, sub, cov) 
       | inl eq ↦ (0, grind eq)
       | inr neq ↦ let (i, at) = cov p in_a neq in (suc i, at)
     ])
-  , (λ _. refl)
+  , (λ _. (dedup, da, refl))
   , (λ hs pa _. absurd (elim cond [
       | inl t ↦ grind (t, hs)
       | inr f ↦ grind (f, pa)
@@ -243,7 +314,8 @@ pub planned-alt-first
     → 0 < length dedup
     → has_sticky ≡ false → prefer_alt ≡ true
     → PlannedOrder primary alts has_sticky prefer_alt (dedup ++ [ primary ])
-planned-alt-first primary alts dedup has_sticky prefer_alt (dist, sub, cov) pos hs pa =
+planned-alt-first primary alts dedup has_sticky prefer_alt da pos hs pa =
+  let (dist, sub, cov, _) = da in
   ( (in-end dedup primary, distinct-snoc dedup primary dist (λ in_d. (sub primary in_d).1 refl))
   , (λ p in_dp. elim (in-snoc dedup primary p in_dp) [
       | inl in_d ↦ inr (sub p in_d).0
@@ -257,5 +329,5 @@ planned-alt-first primary alts dedup has_sticky prefer_alt (dist, sub, cov) pos 
       | inl t ↦ grind (t, hs)
       | inr f ↦ grind (f, pa)
     ]))
-  , (λ _ _ _. (dedup, refl, pos))
+  , (λ _ _ _. (dedup, da, refl, pos))
   )

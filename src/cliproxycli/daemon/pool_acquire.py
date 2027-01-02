@@ -314,8 +314,8 @@ def _step_once(
             )
             if not outcome.ok:
                 return _denied(program, sid, outcome)
-            if _ask(program, "failover_committed", sid) != "win":
-                raise ProgramError("unexpected failover_committed reply")
+            with contextlib.suppress(ProgramError):
+                _ask(program, "failover_committed", sid)
             return outcome
         fail_key = "commit_failed"
         reply = _ask(program, "failover_commit_failed", sid)

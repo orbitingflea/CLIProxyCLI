@@ -1,0 +1,110 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Order ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.failover.crate.needs use
+    dedup_alternates-loop-prov-preserved-goal, dedup_alternates-returns-goal,
+    plan_order-loop-prov-preserved-goal, plan_order-returns-goal,
+    plan_order-returns-then-is_empty-goal, plan_order-returns-then-not-prefer_alt-goal
+from Rattle.failover.crate.proofs.Steps use
+    distinct-snoc, nil-of-len0, order-preserved-keep, order-preserved-snoc,
+    planned-alt-first, planned-empty, planned-primary-first
+from Rattle.failover.specs use DedupAlts, PlannedOrder
+from Rattle.lists.specs use In, in-end, in-snoc, to-front
+from std.List use append-nil, append_assoc
+from std.Path use subst, sym, ◌∙◌
+
+pub dedup_alternates-loop-prov-preserved {𝓁} : dedup_alternates-loop-prov-preserved-goal {𝓁}
+dedup_alternates-loop-prov-preserved known =
+  let primary = known.args.primary in
+  let (before, eq_whole, (dist, sub, cov, ord)) = known.loop-prov.invariant in
+  let x = known.in-Some.field-0 in
+  let rest = known.borrow-next.new in
+  let alts = known.loop-prov.alts in
+  let eq_iter : known.loop-prov.prov-iterator ≡ x ∷ rest = grind in
+  let whole : (before ++ [ x ]) ++ rest ≡ known.args.alternates =
+    append_assoc before [ x ] rest ∙ subst (λ l. before ++ l ≡ known.args.alternates) eq_iter eq_whole in
+  elim known.after-if-not-eq.branch [
+    | inl way ↦
+      let neq_x : x ≢ primary = λ e. absurd (grind (way.if-not-eq.is, known.eq.ensures.value, e)) in
+      let not_in : In alts x → ⊥ = λ in_a. way.contains_provider.ensures.none way.if-not-contains_provider.is (grind (way.deref.ensures.value, in_a)) in
+      let not_in_before : In before x → ⊥ = λ in_b. not_in (cov x in_b neq_x) in
+      let alts_new : known.after-if-not-eq.alts ≡ alts ++ [ x ] = way.alts-is ∙ way.push.ensures.value in
+      let da_snoc : DedupAlts primary (before ++ [ x ]) (alts ++ [ x ]) =
+        ( distinct-snoc alts x dist not_in
+        , (λ p in_p. elim (in-snoc alts x p in_p) [
+            | inl in_old ↦ (to-front before [ x ] p (sub p in_old).0, (sub p in_old).1)
+            | inr eq_px ↦ (subst (λ v. In (before ++ [ x ]) v) (sym eq_px) (in-end before x), λ ep. neq_x (sym eq_px ∙ ep))
+          ])
+        , (λ p in_b neq_p. elim (in-snoc before x p in_b) [
+            | inl in_old ↦ to-front alts [ x ] p (cov p in_old neq_p)
+            | inr eq_px ↦ subst (λ v. In (alts ++ [ x ]) v) (sym eq_px) (in-end alts x)
+          ])
+        , order-preserved-snoc before alts x (λ p in_p. (sub p in_p).0) not_in_before ord
+        ) in
+      (before ++ [ x ], whole, subst (DedupAlts primary (before ++ [ x ])) (sym alts_new) da_snoc)
+    | inr way ↦
+      let da_keep : DedupAlts primary (before ++ [ x ]) alts =
+        ( dist
+        , (λ p in_a. (to-front before [ x ] p (sub p in_a).0, (sub p in_a).1))
+        , (λ p in_b neq_p. elim (in-snoc before x p in_b) [
+            | inl in_old ↦ cov p in_old neq_p
+            | inr eq_px ↦ elim way.not-then-not-eq.branch [
+                | inl eq_prim ↦ absurd (neq_p (eq_px ∙ grind (eq_prim.if-not-eq.is, known.eq.ensures.value)))
+                | inr has_x ↦
+                  let in_alts : In alts x = grind (has_x.deref.ensures.value, has_x.contains_provider.ensures.found has_x.if-not-contains_provider.is) in
+                  subst (In alts) (sym eq_px) in_alts
+              ]
+          ])
+        , order-preserved-keep before alts x (λ p in_p. (sub p in_p).0) ord
+        ) in
+      (before ++ [ x ], whole, subst (DedupAlts primary (before ++ [ x ])) (sym way.alts-is) da_keep)
+  ]
+
+pub dedup_alternates-returns {𝓁} : dedup_alternates-returns-goal {𝓁}
+dedup_alternates-returns known =
+  let (before, eq_whole, da) = known.loop-prov.invariant in
+  let empty_iter : known.loop-prov.prov-iterator ≡ [] = grind in
+  let eq_b : before ≡ known.args.alternates = grind (append-nil before, empty_iter, eq_whole) in
+  subst (λ l. DedupAlts known.args.primary l known.loop-prov.alts) eq_b da
+
+pub plan_order-loop-prov-preserved {𝓁} : plan_order-loop-prov-preserved-goal {𝓁}
+plan_order-loop-prov-preserved known =
+  let x = known.in-Some.field-0 in
+  let rest = known.borrow-next.new in
+  let eq_iter : known.loop-prov.prov-iterator ≡ x ∷ rest = grind in
+  grind (known.push-then-not-prefer_alt-2.ensures.value, append_assoc known.loop-prov.out [ x ] rest, eq_iter, known.loop-prov.invariant)
+
+pub plan_order-returns-then-is_empty {𝓁} : plan_order-returns-then-is_empty-goal {𝓁}
+plan_order-returns-then-is_empty known =
+  let dedup_nil : known.dedup_alternates-alts.result ≡ [] =
+    nil-of-len0 known.dedup_alternates-alts.result (grind (known.is_empty.ensures.value, known.if-is_empty.is)) in
+  let da_nil : DedupAlts known.args.primary known.args.alternates [] =
+    subst (DedupAlts known.args.primary known.args.alternates) dedup_nil known.dedup_alternates-alts.ensures.value in
+  let out_eq : known.borrow-push.new ≡ [ known.args.primary ] = grind (known.new-out.ensures.value, known.push.ensures.value) in
+  subst (PlannedOrder known.args.primary known.args.alternates known.args.has_sticky known.args.prefer_alt) (sym out_eq)
+    (planned-empty known.args.primary known.args.alternates known.args.has_sticky known.args.prefer_alt da_nil)
+
+pub plan_order-returns-then-not-prefer_alt {𝓁} : plan_order-returns-then-not-prefer_alt-goal {𝓁}
+plan_order-returns-then-not-prefer_alt known =
+  let dedup = known.dedup_alternates-alts.result in
+  let empty_iter : known.loop-prov.prov-iterator ≡ [] = grind in
+  let init_eq : known.into_iter.result ≡ dedup = grind known.into_iter.ensures.value in
+  let out_eq : known.loop-prov.out ≡ known.args.primary ∷ dedup =
+    grind (append-nil known.loop-prov.out, empty_iter, init_eq, known.loop-prov.invariant) in
+  let cond : (known.args.has_sticky ≡ true) ⊎ (known.args.prefer_alt ≡ false) =
+    elim known.after-if-has_sticky-2.branch [
+      | inl hs ↦ inl hs.if-has_sticky.is
+      | inr np ↦ inr np.if-not-prefer_alt.is
+    ] in
+  subst (PlannedOrder known.args.primary known.args.alternates known.args.has_sticky known.args.prefer_alt) (sym out_eq)
+    (planned-primary-first known.args.primary known.args.alternates dedup known.args.has_sticky known.args.prefer_alt
+      known.dedup_alternates-alts.ensures.value cond)
+
+pub plan_order-returns {𝓁} : plan_order-returns-goal {𝓁}
+plan_order-returns known =
+  let dedup = known.dedup_alternates-alts.result in
+  let pos : 0 < length dedup = grind (known.is_empty.ensures.value, known.if-is_empty.is) in
+  let po = planned-alt-first known.args.primary known.args.alternates dedup known.args.has_sticky known.args.prefer_alt
+    known.dedup_alternates-alts.ensures.value pos known.if-has_sticky.is known.if-not-prefer_alt.is in
+  subst (PlannedOrder known.args.primary known.args.alternates known.args.has_sticky known.args.prefer_alt) (sym known.push-2.ensures.value) po

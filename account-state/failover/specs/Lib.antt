@@ -19,20 +19,37 @@ Distinct xs = (i j : ℕ) (a b : _) → get_elem? xs i ≡ Some a → get_elem? 
 abbrev pub OrderValid : Provider → List Provider → Type 0
 OrderValid primary order = In order primary × Distinct order
 
+abbrev pub FirstAt : {A : Type 0} → List A → A → ℕ → Type 0
+FirstAt xs x k =
+  (get_elem? xs k ≡ Some x)
+    × ((m : ℕ) → m < k → get_elem? xs m ≢ Some x)
+
+abbrev pub OrderPreserved : List Provider → List Provider → Type 0
+OrderPreserved alts out =
+  (i j : ℕ) (a b : Provider) (ka kb : ℕ)
+    → get_elem? out i ≡ Some a
+    → get_elem? out j ≡ Some b
+    → FirstAt alts a ka
+    → FirstAt alts b kb
+    → i < j
+    → ka < kb
+
 abbrev pub DedupAlts : Provider → List Provider → List Provider → Type 0
 DedupAlts primary alts out =
   Distinct out
     × ((p : Provider) → In out p → In alts p × (p ≢ primary))
     × ((p : Provider) → In alts p → p ≢ primary → In out p)
+    × OrderPreserved alts out
 
 abbrev pub PlannedOrder : Provider → List Provider → Bool → Bool → List Provider → Type 0
 PlannedOrder primary alts has_sticky prefer_alt out =
   OrderValid primary out
     × ((p : Provider) → In out p → (p ≡ primary) ⊎ In alts p)
     × ((p : Provider) → In alts p → In out p)
-    × (((has_sticky ≡ true) ⊎ (prefer_alt ≡ false)) → get_elem? out 0 ≡ Some primary)
+    × (((has_sticky ≡ true) ⊎ (prefer_alt ≡ false)) →
+        (dedup : List Provider) × DedupAlts primary alts dedup × (out ≡ primary ∷ dedup))
     × ((has_sticky ≡ false) → (prefer_alt ≡ true) → ((p : Provider) × In alts p × (p ≢ primary)) →
-        (rest : List Provider) × (out ≡ rest ++ [ primary ]) × (0 < length rest))
+        (dedup : List Provider) × DedupAlts primary alts dedup × (out ≡ dedup ++ [ primary ]) × (0 < length dedup))
 
 abbrev pub FirstPrimaryReason : Provider → List Failure → Option NoAccountReason → Type 0
 FirstPrimaryReason primary fs None =
@@ -67,6 +84,12 @@ FailuresAligned order prov_idx failures =
   (length failures ≡ prov_idx)
     × ((i : ℕ) (f : Failure) → get_elem? failures i ≡ Some f → get_elem? order i ≡ Some f.provider)
 
+abbrev pub ClampedTries : ℕ → ℕ → Type 0
+ClampedTries raw cap =
+  ((raw < 1) × (cap ≡ 1))
+    ⊎ (((1000000 < raw) × (cap ≡ 1000000))
+        ⊎ ((1 ≤ raw) × (raw ≤ 1000000) × (cap ≡ raw)))
+
 abbrev pub Started : Provider → List Provider → Option Text → Bool → Bool → ℕ → Session → Type 0
 Started primary alts sticky sticky_excluded prefer_alt max_tries s =
   (s.primary ≡ primary)
@@ -74,6 +97,7 @@ Started primary alts sticky sticky_excluded prefer_alt max_tries s =
     × (s.prov_idx ≡ 0)
     × (1 ≤ s.max_tries)
     × (s.max_tries ≤ 1000000)
+    × ClampedTries max_tries s.max_tries
     × (s.attempt ≡ 0)
     × (s.sticky ≡ sticky)
     × (s.sticky_active ≡ true → (sid : Text) × (sticky ≡ Some sid) × (sticky_excluded ≡ false))
