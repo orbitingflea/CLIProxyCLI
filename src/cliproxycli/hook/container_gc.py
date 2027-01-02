@@ -123,17 +123,13 @@ def prune_stale_leases(
     return removed
 
 
-def gc_containers(
+def _gc_containers(
     containers_root: str,
     *,
     max_age_s: float = DEFAULT_GC_MAX_AGE_S,
     now: float | None = None,
     dry_run: bool = False,
-) -> dict[str, Any]:
-    """Remove expired `.ephemeral` containers, stale leases, and dead links.
-
-    A lease whose login cannot be cleared now stays for the next run.
-    """
+) -> tuple[dict[str, Any], LeaseScan]:
     age = opt_finite_float(max_age_s)
     if age is None or age < 0:
         raise ValueError("max_age_s must be a finite non-negative number")
@@ -150,7 +146,7 @@ def gc_containers(
         "dry_run": dry_run,
     }
     if not os.path.isdir(containers_root):
-        return result
+        return result, LeaseScan()
     open_directory = lease_directory if dry_run else leases_lock
     with open_directory(containers_root) as directory:
         scan = scan_leases(directory, ts)
@@ -171,6 +167,33 @@ def gc_containers(
                 os.unlink(name, dir_fd=directory)
             result["removed_leases"].append(name[:-5])
         result["removed_links"] = _gc_native_links(containers_root, dry_run, removed)
+    return result, scan
+
+
+def plan_gc_containers(
+    containers_root: str,
+    *,
+    max_age_s: float = DEFAULT_GC_MAX_AGE_S,
+    now: float | None = None,
+) -> tuple[dict[str, Any], LeaseScan]:
+    """Return `(dry_run_plan, scan)` from a single read-only lease scan."""
+    return _gc_containers(containers_root, max_age_s=max_age_s, now=now, dry_run=True)
+
+
+def gc_containers(
+    containers_root: str,
+    *,
+    max_age_s: float = DEFAULT_GC_MAX_AGE_S,
+    now: float | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Remove expired `.ephemeral` containers, stale leases, and dead links.
+
+    A lease whose login cannot be cleared now stays for the next run.
+    """
+    result, _ = _gc_containers(
+        containers_root, max_age_s=max_age_s, now=now, dry_run=dry_run
+    )
     return result
 
 

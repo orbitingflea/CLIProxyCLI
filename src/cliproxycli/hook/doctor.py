@@ -13,21 +13,20 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any, TextIO
 
-from cliproxycli._forwarder_shared import forwarder_port, parse_base_url
+from cliproxycli._forwarder_shared import parse_base_url
 from cliproxycli._validate import is_key
 from cliproxycli.hook.container import PROVIDERS
-from cliproxycli.hook.container_gc import gc_containers
+from cliproxycli.hook.container_gc import plan_gc_containers
 from cliproxycli.hook.container_links import LEASES_DIR
 from cliproxycli.hook.http_client import HttpClient, HttpError
+from cliproxycli.hook.launch import resolve_proxy_host_port
 from cliproxycli.hook.lease_record import opt_positive_timeout, opt_str
 from cliproxycli.hook.state import (
     EXIT_USAGE,
     HookConfig,
     HookError,
     ensure_linux,
-    lease_directory,
     resolve_hook_config,
-    scan_leases,
     write_json_line,
 )
 from cliproxycli.hook.template_sync import plan_templates
@@ -57,21 +56,25 @@ def _item(
     return out
 
 
-def _validate_proxy_url(proxy_url: str) -> bool:
-    if proxy_url.startswith("local:"):
-        raw = proxy_url.removeprefix("local:")
-        if not raw.isdecimal() or len(raw) > 5:
-            return False
-        try:
-            forwarder_port(int(raw), PROVIDERS[0])
-        except ValueError:
-            return False
-        return True
-    try:
-        _, _, prefix = parse_base_url(proxy_url)
-    except ValueError:
-        return False
-    return not prefix
+def _resolve_proxy_targets(
+    cfg: HookConfig, providers: tuple[str, ...]
+) -> tuple[list[tuple[str, str, int]], str]:
+    if not cfg.proxy_url:
+        return [], ""
+    if cfg.proxy_url.startswith("local:"):
+        targets = [
+            (prov, *resolve_proxy_host_port(cfg, {}, prov)) for prov in providers
+        ]
+        base = int(cfg.proxy_url.removeprefix("local:"))
+        return (
+            targets,
+            f"start cliproxycli-forwarder --upstream <proxy-url> --port {base:d}",
+        )
+    host, port = resolve_proxy_host_port(cfg, {}, providers[0])
+    return (
+        [("proxy", host, port)],
+        "verify the configured proxy_url host and port are reachable",
+    )
 
 
 def _url_origin(url: str) -> str:
@@ -81,8 +84,10 @@ def _url_origin(url: str) -> str:
 
 
 def _check_config(
-    opts: Mapping[str, str], env: Mapping[str, str]
-) -> tuple[dict[str, Any], HookConfig | None]:
+    opts: Mapping[str, str],
+    env: Mapping[str, str],
+    providers: tuple[str, ...],
+) -> tuple[dict[str, Any], HookConfig | None, list[tuple[str, str, int]], str]:
     try:
         cfg = resolve_hook_config(opts, env=env, require_key=True)
     except HookError as err:
@@ -101,6 +106,8 @@ def _check_config(
                 hint="check hook.json, CLIPROXYCLI_KEY, or --key-file",
             ),
             None,
+            [],
+            "",
         )
     issues: list[str] = []
     origin = ""
@@ -108,12 +115,17 @@ def _check_config(
         origin = _url_origin(cfg.server_url)
     except ValueError:
         issues.append("invalid server URL")
-    if cfg.proxy_url is not None and not _validate_proxy_url(cfg.proxy_url):
-        issues.append("invalid proxy URL")
+    proxy_targets: list[tuple[str, str, int]] = []
+    proxy_hint = ""
+    if cfg.proxy_url is not None:
+        try:
+            proxy_targets, proxy_hint = _resolve_proxy_targets(cfg, providers)
+        except HookError:
+            issues.append("invalid proxy URL")
     if not is_key(cfg.client_key):
         issues.append("client key format invalid (16-4096 visible ASCII chars)")
     if issues:
-        return _item("config", "fail", "; ".join(issues)), None
+        return _item("config", "fail", "; ".join(issues)), None, [], ""
     details: dict[str, Any] = {
         "server_origin": origin,
         "containers_root": cfg.containers_root,
@@ -121,7 +133,12 @@ def _check_config(
     }
     if cfg.proxy_url is not None:
         details["proxy_url"] = cfg.proxy_url
-    return _item("config", "ok", f"server={origin}", details=details), cfg
+    return (
+        _item("config", "ok", f"server={origin}", details=details),
+        cfg,
+        proxy_targets,
+        proxy_hint,
+    )
 
 
 def _canonical_uuid(raw: Any) -> str | None:
@@ -173,18 +190,30 @@ def _summarize_accounts(
     return counts
 
 
+def _parse_usage_meta(doc: Mapping[str, Any]) -> dict[str, Any] | None:
+    meta: dict[str, Any] = {}
+    if "pool_id" in doc:
+        pool_id = _canonical_uuid(doc["pool_id"])
+        if pool_id is None:
+            return None
+        meta["pool_id"] = pool_id
+    if "visibility_scope" in doc:
+        scope = opt_str(doc["visibility_scope"])
+        if scope not in ("full", "scoped"):
+            return None
+        meta["visibility_scope"] = scope
+    return meta
+
+
 def _evaluate_usage(
     doc: dict[str, Any], providers: tuple[str, ...], *, explicit_providers: bool
 ) -> dict[str, Any]:
     accounts = doc.get("accounts")
-    if not isinstance(accounts, list):
+    meta = _parse_usage_meta(doc)
+    if not isinstance(accounts, list) or meta is None:
         return _item("daemon", "fail", "daemon /v1/usage payload is malformed")
     counts = _summarize_accounts(accounts, providers)
-    details: dict[str, Any] = {"providers": counts}
-    if pool_id := _canonical_uuid(doc.get("pool_id")):
-        details["pool_id"] = pool_id
-    if (scope := opt_str(doc.get("visibility_scope"))) in ("full", "scoped"):
-        details["visibility_scope"] = scope
+    details: dict[str, Any] = {"providers": counts, **meta}
     totals = {
         k: sum(r[k] for r in counts.values())
         for k in (
@@ -302,20 +331,15 @@ def _check_proxy_ca(client: HttpClient | None, skip_msg: str) -> dict[str, Any]:
 
 
 def _check_proxy(
-    cfg: HookConfig | None, providers: tuple[str, ...], skip_msg: str
+    cfg: HookConfig | None,
+    targets: Sequence[tuple[str, str, int]],
+    hint: str,
+    skip_msg: str,
 ) -> dict[str, Any]:
     if skip_msg or cfg is None:
         return _item("proxy", "skip", skip_msg)
-    if not cfg.proxy_url:
+    if not targets:
         return _item("proxy", "skip", "no static proxy_url configured")
-    if cfg.proxy_url.startswith("local:"):
-        base = int(cfg.proxy_url.removeprefix("local:"))
-        targets = [(p, "127.0.0.1", forwarder_port(base, p)) for p in providers]
-        hint = f"start cliproxycli-forwarder --upstream <proxy-url> --port {base:d}"
-    else:
-        host, port, _ = parse_base_url(cfg.proxy_url)
-        targets = [("proxy", host, port)]
-        hint = "verify the configured proxy_url host and port are reachable"
     failed: list[str] = []
     for label, host, port in targets:
         try:
@@ -387,9 +411,7 @@ def _containers_path_error(root: str) -> dict[str, Any] | None:
         parent = os.path.dirname(root) or "/"
         while parent != "/" and not os.path.lexists(parent):
             parent = os.path.dirname(parent) or "/"
-        if not os.path.isdir(parent) or not os.access(
-            parent, os.R_OK | os.W_OK | os.X_OK
-        ):
+        if not os.path.isdir(parent) or not os.access(parent, os.W_OK | os.X_OK):
             return _item("containers", "fail", f"cannot create under {parent}")
         return None
     except OSError as err:
@@ -457,11 +479,8 @@ def _check_containers(
     if err_item := _containers_path_error(cfg.containers_root):
         return err_item
     try:
-        now = time.time()
-        with lease_directory(cfg.containers_root) as dir_fd:
-            scan = scan_leases(dir_fd, now)
-        active, stale = len(set(scan.owners.values())), len(scan.stale)
-        gc_plan = gc_containers(cfg.containers_root, now=now, dry_run=True)
+        gc_plan, scan = plan_gc_containers(cfg.containers_root, now=time.time())
+        active, stale = scan.active, len(scan.stale)
         reclaimable = (
             len(gc_plan["removed_leases"])
             + len(gc_plan["removed_containers"])
@@ -521,7 +540,7 @@ def run_doctor(
             )
     if "timeout_s" in opts and opt_positive_timeout(opts["timeout_s"]) is None:
         raise HookError(EXIT_USAGE, "invalid_timeout_s")
-    cfg_item, cfg = _check_config(opts, src_env)
+    cfg_item, cfg, proxy_targets, proxy_hint = _check_config(opts, src_env, selected)
     skip_msg = (
         "skipped (--offline)"
         if offline
@@ -546,7 +565,7 @@ def run_doctor(
             explicit_providers=explicit_providers,
         ),
         _check_proxy_ca(client, skip_msg),
-        _check_proxy(cfg, selected, skip_msg),
+        _check_proxy(cfg, proxy_targets, proxy_hint, skip_msg),
         _check_binaries(selected, src_env, explicit_providers=explicit_providers),
         _check_containers(cfg, opts, selected, explicit_providers=explicit_providers),
     ]
