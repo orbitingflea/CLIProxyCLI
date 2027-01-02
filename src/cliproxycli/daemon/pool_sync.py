@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
 from collections import Counter
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -186,17 +187,25 @@ def _warm_proxy_tokens(engine: PoolEngine, reads: Sequence[AccountRead]) -> None
     if len(reads) == 1:
         _apply_warmed_token(engine, *reads[0].issue(engine, LeaseContext()))
         return
+    max_workers = min(_WARMS_AT_ONCE, len(reads))
+    remaining = iter(reads)
+    pending: set[Future[tuple[AccountRead, IssuedCredential | IssueFailure]]] = set()
     with ThreadPoolExecutor(
-        max_workers=min(_WARMS_AT_ONCE, len(reads)),
+        max_workers=max_workers,
         thread_name_prefix="cliproxycli-sync-warm",
     ) as pool:
-        futures = [pool.submit(read.issue, engine, LeaseContext()) for read in reads]
         try:
-            for future in as_completed(futures):
-                issued, cred = future.result()
-                _apply_warmed_token(engine, issued, cred)
+            for read in itertools.islice(remaining, max_workers):
+                pending.add(pool.submit(read.issue, engine, LeaseContext()))
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    issued, cred = future.result()
+                    _apply_warmed_token(engine, issued, cred)
+                for read in itertools.islice(remaining, max_workers - len(pending)):
+                    pending.add(pool.submit(read.issue, engine, LeaseContext()))
         except BaseException:
-            for future in futures:
+            for future in pending:
                 future.cancel()
             raise
 

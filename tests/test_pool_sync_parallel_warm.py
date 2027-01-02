@@ -223,7 +223,7 @@ def test_sync_single_cold_account_runs_inline_on_caller_thread(
         assert seen_tids == [caller_tid]
 
 
-def test_sync_parallel_warm_propagates_program_error_and_cancels_queued(
+def test_sync_parallel_warm_propagates_program_error_and_skips_unsubmitted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = FakeClock()
@@ -245,29 +245,42 @@ def test_sync_parallel_warm_propagates_program_error_and_cancels_queued(
                 is_failing_worker = ticket_calls == total + pool_sync._WARMS_AT_ONCE
             if is_failing_worker:
                 workers_ready.wait(timeout=5.0)
-                first_failed.set()
                 raise ProgramError("account-state has ended")
             return orig_ticket()
 
+        orig_wait = pool_sync.wait
+
+        def release_after_failure(fs: Any, **kwargs: Any) -> tuple[set[Any], set[Any]]:
+            done, not_done = orig_wait(fs, **kwargs)
+            first_failed.set()
+            return done, not_done
+
         monkeypatch.setattr(engine.snapshots, "ticket", fail_last_initial_worker)
+        monkeypatch.setattr(pool_sync, "wait", release_after_failure)
         for aid, _, _, _ in leases:
             orig = adapters[aid].issue_credential
 
-            def slow(ctx: LeaseContext, _orig: Any = orig) -> IssuedCredential:
+            def immediate_after_failure(
+                ctx: LeaseContext, _orig: Any = orig
+            ) -> IssuedCredential:
                 nonlocal started
                 with lock:
                     started += 1
                     if started >= pool_sync._WARMS_AT_ONCE - 1:
                         workers_ready.set()
                 first_failed.wait(timeout=5.0)
-                threading.Event().wait(0.15)
                 return _orig(ctx)
 
-            monkeypatch.setattr(adapters[aid], "issue_credential", slow)
+            monkeypatch.setattr(
+                adapters[aid], "issue_credential", immediate_after_failure
+            )
 
-        with pytest.raises(ProgramError, match="account-state has ended"):
-            engine.sync("runner", [SyncItem(tok) for _, _, _, tok in leases])
-        assert started < total - 1
+        try:
+            with pytest.raises(ProgramError, match="account-state has ended"):
+                engine.sync("runner", [SyncItem(tok) for _, _, _, tok in leases])
+        finally:
+            first_failed.set()
+        assert started == pool_sync._WARMS_AT_ONCE - 1
         assert not [
             thr
             for thr in threading.enumerate()
