@@ -8,14 +8,19 @@ import json
 import os
 import socket
 import threading
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import pytest
 from _hook_helpers import HookDaemonSpec, live_hook_daemon, write_shim
 from test_daemon_server import RUNNER_KEY
 
+import cliproxycli.hook.container_gc as container_gc_mod
+import cliproxycli.hook.doctor as doctor_mod
+from cliproxycli._forwarder_shared import forwarder_port
 from cliproxycli.hook.cli import main as hook_cli_main
 from cliproxycli.hook.state import EXIT_USAGE
 
@@ -607,3 +612,259 @@ def test_doctor_reclaimable_ephemeral_container_reported_in_summary(
     assert containers["details"]["reclaimable"] == 1
     assert "1 reclaimable" in containers["summary"]
     assert "gc" in containers["hint"]
+
+
+def test_doctor_scans_leases_once_and_counts_all_active_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    croot = home / ".agent-containers"
+    cdir = croot / "term-claude-1"
+    leases = croot / "_leases"
+    cdir.mkdir(parents=True)
+    leases.mkdir(parents=True)
+    future = time.time() + 3600.0
+    (leases / "a1.json").write_text(
+        json.dumps(
+            {
+                "lease_id": "a1",
+                "provider": "claude",
+                "expires_at": future,
+                "container_dir": str(cdir),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (leases / "a2.json").write_text(
+        json.dumps(
+            {
+                "lease_id": "a2",
+                "provider": "claude",
+                "expires_at": future,
+                "container_dir": str(cdir),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (leases / "a3.json").write_text(
+        json.dumps({"lease_id": "a3", "provider": "claude", "expires_at": future}),
+        encoding="utf-8",
+    )
+    (leases / "old.json").write_text(
+        json.dumps({"lease_id": "old", "expires_at": 1.0}),
+        encoding="utf-8",
+    )
+
+    real_scan = container_gc_mod.scan_leases
+    calls = 0
+
+    def counting_scan(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(container_gc_mod, "scan_leases", counting_scan)
+    env = {"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""}
+    rc, out, _ = _run_doctor_cli(
+        ["--home", str(home), "doctor", "--json", "--offline", "--provider", "claude"],
+        env=env,
+    )
+    assert rc == 0
+    assert calls == 1
+    containers = _by_name(json.loads(out))["containers"]
+    assert containers["details"]["active_leases"] == 3
+    assert containers["details"]["stale_leases"] == 1
+    assert containers["details"]["reclaimable"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad_fields",
+    [
+        {"pool_id": "not-a-uuid"},
+        {"pool_id": None},
+        {"pool_id": 12345},
+        {"visibility_scope": "partial"},
+        {"visibility_scope": None},
+        {"visibility_scope": 1},
+    ],
+)
+def test_doctor_rejects_malformed_pool_id_or_visibility_scope(
+    tmp_path: Path, bad_fields: dict[str, Any]
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    usage: dict[str, Any] = {
+        "accounts": [
+            {"id": "c1", "provider": "claude", "health": "healthy", "read_at": 1.0}
+        ],
+        **bad_fields,
+    }
+    env = {"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""}
+    with _stub_http(
+        {"/v1/usage": (200, json.dumps(usage).encode()), "/v1/ca.pem": (404, b"")}
+    ) as url:
+        rc, out, _ = _run_doctor_cli(
+            [
+                "--url",
+                url,
+                "--home",
+                str(home),
+                "doctor",
+                "--json",
+                "--provider",
+                "claude",
+            ],
+            env=env,
+        )
+    assert rc == 1
+    daemon = _by_name(json.loads(out))["daemon"]
+    assert daemon["status"] == "fail"
+    assert "malformed" in daemon["summary"]
+
+
+def test_doctor_missing_containers_allows_wx_only_parent(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    parent = tmp_path / "wx-parent"
+    parent.mkdir()
+    target = parent / "containers"
+    env = {"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""}
+    if os.geteuid() != 0:
+        parent.chmod(0o300)
+        try:
+            rc, out, _ = _run_doctor_cli(
+                [
+                    "--home",
+                    str(home),
+                    "--containers-dir",
+                    str(target),
+                    "doctor",
+                    "--json",
+                    "--offline",
+                    "--provider",
+                    "claude",
+                ],
+                env=env,
+            )
+            assert rc == 0
+            containers = _by_name(json.loads(out))["containers"]
+            assert containers["status"] == "ok"
+            assert containers["details"]["exists"] is False
+        finally:
+            parent.chmod(0o700)
+
+
+def test_doctor_proxy_resolution_delegates_without_reparsing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""}
+    real_resolve = doctor_mod.resolve_proxy_host_port
+    calls: list[str] = []
+
+    def tracking_resolve(cfg: Any, info: Any, provider: str = "") -> tuple[str, int]:
+        calls.append(provider)
+        return real_resolve(cfg, info, provider)
+
+    monkeypatch.setattr(doctor_mod, "resolve_proxy_host_port", tracking_resolve)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    try:
+        with _stub_http(
+            {"/v1/usage": (200, b'{"accounts":[]}'), "/v1/ca.pem": (404, b"")}
+        ) as url:
+            _, out_http, _ = _run_doctor_cli(
+                [
+                    "--url",
+                    url,
+                    "--proxy-url",
+                    f"http://127.0.0.1:{port}",
+                    "--home",
+                    str(home),
+                    "doctor",
+                    "--json",
+                    "--provider",
+                    "claude",
+                    "--provider",
+                    "codex",
+                ],
+                env=env,
+            )
+        assert _by_name(json.loads(out_http))["proxy"]["status"] == "ok"
+        assert len(calls) == 1
+    finally:
+        srv.close()
+
+    calls.clear()
+    rc_bad_path, out_bad_path, _ = _run_doctor_cli(
+        [
+            "--proxy-url",
+            "http://127.0.0.1:8080/prefix",
+            "--home",
+            str(home),
+            "doctor",
+            "--json",
+            "--offline",
+            "--provider",
+            "claude",
+        ],
+        env=env,
+    )
+    assert rc_bad_path == 1
+    assert (
+        "invalid proxy URL" in _by_name(json.loads(out_bad_path))["config"]["summary"]
+    )
+
+    rc_bad_local, out_bad_local, _ = _run_doctor_cli(
+        [
+            "--proxy-url",
+            "local:65535",
+            "--home",
+            str(home),
+            "doctor",
+            "--json",
+            "--offline",
+            "--provider",
+            "claude",
+        ],
+        env=env,
+    )
+    assert rc_bad_local == 1
+    assert (
+        "invalid proxy URL" in _by_name(json.loads(out_bad_local))["config"]["summary"]
+    )
+
+    calls.clear()
+    srv2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv2.bind(("127.0.0.1", 0))
+    srv2.listen(4)
+    base_port = srv2.getsockname()[1]
+    assert forwarder_port(base_port, "claude") == base_port
+    try:
+        with _stub_http(
+            {"/v1/usage": (200, b'{"accounts":[]}'), "/v1/ca.pem": (404, b"")}
+        ) as url:
+            _, out_local, _ = _run_doctor_cli(
+                [
+                    "--url",
+                    url,
+                    "--proxy-url",
+                    f"local:{base_port}",
+                    "--home",
+                    str(home),
+                    "doctor",
+                    "--json",
+                    "--provider",
+                    "claude",
+                ],
+                env=env,
+            )
+        assert _by_name(json.loads(out_local))["proxy"]["status"] == "ok"
+        assert calls == ["claude"]
+    finally:
+        srv2.close()

@@ -486,6 +486,7 @@ class LeaseScan:
     owners: dict[str, str] = field(default_factory=dict)
     stale: dict[str, tuple[LeaseRecord, float]] = field(default_factory=dict)
     cleared: set[str] = field(default_factory=set)
+    active: int = 0
 
     def clear_credentials(self, root: str, record: LeaseRecord) -> None:
         if record.provider is None:
@@ -514,11 +515,13 @@ def scan_leases(directory: int | None, now: float, exclude: str = "") -> LeaseSc
         rec = LeaseRecord.from_dict(doc, default_lease_id=name[:-5])
         if not rec.is_active(now=now):
             scan.stale[name] = rec, mtime
-        elif rec.container_dir is not None:
-            lid = rec.lease_id or name[:-5]
-            scan.owners[os.path.realpath(rec.container_dir)] = lid
-            if (subdir := rec.config_realpath()) is not None:
-                scan.owners[subdir] = lid
+        else:
+            scan.active += 1
+            if rec.container_dir is not None:
+                lid = rec.lease_id or name[:-5]
+                scan.owners[os.path.realpath(rec.container_dir)] = lid
+                if (subdir := rec.config_realpath()) is not None:
+                    scan.owners[subdir] = lid
     return scan
 
 
