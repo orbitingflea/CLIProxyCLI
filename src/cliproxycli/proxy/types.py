@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import socket
 import ssl
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -11,6 +13,25 @@ from cliproxycli.model import Provider
 
 _CTL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _MAX_DETAIL_CHARS = 200
+
+
+def _format_os_error(err: OSError) -> str:
+    msg = err.strerror or str(err)
+    if (
+        isinstance(err, (socket.gaierror, socket.herror))
+        or err.errno is None
+        or err.errno <= 0
+    ):
+        return msg
+    try:
+        os_msg = os.strerror(err.errno)
+    except ValueError:
+        return msg
+    if not msg:
+        return os_msg
+    if os_msg.lower() in msg.lower():
+        return msg
+    return f"{os_msg}: {msg}"
 
 
 def format_transport_error(err: BaseException) -> str:
@@ -28,7 +49,7 @@ def format_transport_error(err: BaseException) -> str:
     elif isinstance(err, ssl.SSLError):
         raw = getattr(err, "reason", None) or err.strerror or str(err)
     elif isinstance(err, OSError):
-        raw = err.strerror or str(err)
+        raw = _format_os_error(err)
     else:
         raw = str(err)
     clean = " ".join(_CTL_RE.sub(" ", raw).split())

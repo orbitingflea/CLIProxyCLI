@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import socket
 import ssl
 import struct
@@ -69,6 +70,17 @@ def test_format_transport_error_extracts_ssl_os_and_bounds_output() -> None:
         format_transport_error(ConnectionRefusedError(111, "Connection refused"))
         == "Connection refused"
     )
+    assert (
+        format_transport_error(
+            ConnectionRefusedError(
+                errno.ECONNREFUSED, "Connect call failed ('203.0.113.10', 443)"
+            )
+        )
+        == "Connection refused: Connect call failed ('203.0.113.10', 443)"
+    )
+    assert format_transport_error(
+        OSError(errno.ENETUNREACH, "Connect call failed ('203.0.113.10', 443)")
+    ).startswith("Network is unreachable: ")
     assert format_transport_error(ConnectionResetError()) == "ConnectionResetError"
     assert (
         format_transport_error(OSError(0, "bad\r\nline\x00\ttext")) == "bad line text"
