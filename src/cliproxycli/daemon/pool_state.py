@@ -98,8 +98,12 @@ def _issue(
         _LOG.warning(
             "account %s: credential issue failed (%s)", aid, format_os_error(err)
         )
-        if is_local_resource_error(err):
-            raise
+        if (
+            isinstance(err, OSError)
+            and err.errno is not None
+            and is_local_resource_error(err)
+        ):
+            raise OSError(err.errno, os.strerror(err.errno)) from None
         return "error"
 
 

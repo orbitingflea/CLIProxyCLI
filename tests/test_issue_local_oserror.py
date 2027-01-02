@@ -93,6 +93,8 @@ def test_acquire_local_oserror_does_not_mark_account_error_or_evict_leases(
             eng.acquire("px", "new-lease", AcquireRequest("agy", "long", "px"))
 
         assert exc_info.value.errno == err_no
+        assert exc_info.value.filename is None
+        assert exc_info.value.__cause__ is None
         assert eng.snapshot().snapshots["ag-1"].health == "healthy"
         assert fakes["ag-2"].issue_calls == ag2_calls_before
         assert not [e for e in events if isinstance(e, ForcedSwitch)]
@@ -202,11 +204,66 @@ def test_sync_and_background_refresh_preserve_account_and_leases_on_emfile(
         assert not [e for e in events if isinstance(e, ForcedSwitch)]
         assert len(eng.active_leases()) == 1
 
-        with pytest.raises(OSError) as refresh_exc:
-            refresh_due_credentials(eng, clock())
-        assert refresh_exc.value.errno == errno.EMFILE
+        acq2 = eng.acquire(
+            "px",
+            "live-2",
+            AcquireRequest(
+                "agy", "long", "px", exclude_account_ids=frozenset({"ag-1"})
+            ),
+        )
+        assert acq2.ok and acq2.lease is not None and acq2.lease.account_id == "ag-2"
+        with eng.lock:
+            eng.token_cache.pop("ag-2")
+        ag2_before = fakes["ag-2"].issue_calls
+
+        refresh_due_credentials(eng, clock())
+
         assert eng.snapshot().snapshots["ag-1"].health == "healthy"
         assert not [e for e in events if isinstance(e, ForcedSwitch)]
+        assert fakes["ag-2"].issue_calls == ag2_before + 1
+        assert "ag-2" in eng.token_cache
+
+
+def test_acquire_local_oserror_persists_request_seq_and_records_select_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+    cfg = parse_config(_agy_pool_cfg(tmp_path))
+    with closing(PoolEngine(cfg, options=PoolOptions(SIGN_KEY, clock=clock))) as eng:
+        fakes = _install_fakes(eng, clock)
+        eng.tick()
+
+        def _emfile(_ctx: LeaseContext | None = None) -> IssuedCredential:
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), "/private/cred")
+
+        monkeypatch.setattr(fakes["ag-1"], "issue_credential", _emfile)
+        with pytest.raises(OSError) as exc_info:
+            eng.acquire(
+                "px", "seq-1", AcquireRequest("agy", "long", "px", request_seq=5)
+            )
+        assert exc_info.value.errno == errno.EMFILE
+        assert exc_info.value.filename is None
+
+        event_path = Path(cfg.state_dir) / "events.jsonl"
+        select_events = [
+            json.loads(line)
+            for line in event_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert any(
+            ev.get("event") == "select"
+            and ev.get("lease_id") == "seq-1"
+            and ev.get("error") == "internal_error"
+            for ev in select_events
+        )
+
+    with closing(PoolEngine(cfg, options=PoolOptions(SIGN_KEY, clock=clock))) as eng2:
+        _install_fakes(eng2, clock)
+        eng2.tick()
+        older = eng2.acquire(
+            "px", "seq-1", AcquireRequest("agy", "long", "px", request_seq=4)
+        )
+        assert not older.ok
 
 
 def test_non_resource_oserror_still_marks_account_error_and_logs_errno(
