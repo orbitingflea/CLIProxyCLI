@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import logging
 import threading
+from dataclasses import dataclass, field
 from functools import partial
 from queue import Empty, SimpleQueue
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from cliproxycli.config import Config
 from cliproxycli.daemon.account_state import Look
-from cliproxycli.daemon.pool_ops import refresh_due_credentials
+from cliproxycli.daemon.pool_ops import (
+    RefreshOutcome,
+    apply_credential_refresh,
+    is_credential_refresh_due,
+    issue_credential_refresh,
+    take_due_credentials,
+)
 from cliproxycli.daemon.pool_state import (
     AccountRead,
     next_wake_time,
@@ -34,12 +41,35 @@ if TYPE_CHECKING:
 _logger = logging.getLogger("cliproxycli.daemon.loop")
 
 _POLLS_AT_ONCE = 4
+_REFRESHES_AT_ONCE = 4
 
 
-class _Ended(NamedTuple):
-    """A poll worker ended, by `error` if there is one."""
+type _WorkerKind = Literal["refresh", "poll"]
 
+
+class _WorkerDone(NamedTuple):
+    """A single-account background worker exited, with `error` if it crashed."""
+
+    kind: _WorkerKind
+    account_id: str
     error: Exception | None = None
+
+
+type _TickNews = UsageSnapshot | RefreshOutcome | _WorkerDone
+
+
+@dataclass(slots=True)
+class _TickState:
+    pending_polls: dict[str, AccountRead]
+    in_flight: dict[_WorkerKind, set[str]] = field(
+        default_factory=lambda: {"refresh": set(), "poll": set()}
+    )
+    failed_refreshes: set[str] = field(default_factory=set)
+    refreshed_at: dict[str, float] = field(default_factory=dict)
+    backoff_until: dict[str, tuple[int, float]] = field(default_factory=dict)
+    news: SimpleQueue[_TickNews] = field(default_factory=SimpleQueue)
+    errors: list[Exception] = field(default_factory=list)
+    error_kinds: set[_WorkerKind] = field(default_factory=set)
 
 
 class PoolLoop:
@@ -85,66 +115,130 @@ class PoolLoop:
 
     def tick(self) -> None:
         """Execute one synchronous poll, refresh, switch-check, and probe pass."""
-        now = self._engine.now()
         prune_and_check_switches(self._engine)
-        self._poll_accounts(_poll_candidates(self._engine, now))
+        now = self._engine.now()
+        self._poll_and_refresh(_poll_candidates(self._engine, now))
         if self._stop.is_set():
             return
         now = self._engine.now()
-        refresh_due_credentials(self._engine, now)
         prune_and_check_switches(self._engine)
         self._step_probes(now)
         self._engine.quota_history.record(self._engine, now)
 
-    def _poll_accounts(self, due: list[AccountRead]) -> None:
-        """Poll `due`, and check for switches once for all answers that are in."""
-        todo: SimpleQueue[AccountRead | None] = SimpleQueue()
-        news: SimpleQueue[UsageSnapshot | _Ended] = SimpleQueue()
-        running = min(_POLLS_AT_ONCE, len(due))
-        for read in (*due, *[None] * running):
-            todo.put(read)
-        # Daemon threads: a provider that hangs must not keep the process alive.
-        for _ in range(running):
-            threading.Thread(
-                target=self._poll_worker,
-                args=(todo, news),
-                name="cliproxycli-usage-poll",
-                daemon=True,
-            ).start()
-        errors: list[Exception] = []
-        while running and not self._closing.is_set():
+    def _poll_and_refresh(self, polls: list[AccountRead]) -> None:
+        """Warm due credentials and poll due usage concurrently."""
+        state = _TickState({read.adapter.account_id: read for read in polls})
+        self._dispatch_work(state)
+        while (
+            state.in_flight["refresh"] or state.in_flight["poll"]
+        ) and not self._closing.is_set():
             try:
-                batch = [news.get(timeout=0.1)]
+                batch = [state.news.get(timeout=0.1)]
             except Empty:
+                if len(state.in_flight["refresh"]) < _REFRESHES_AT_ONCE:
+                    self._dispatch_work(state)
                 continue
-            while not news.empty():
-                batch.append(news.get())
-            ended = [item for item in batch if isinstance(item, _Ended)]
-            running -= len(ended)
-            errors += [item.error for item in ended if item.error is not None]
-            if len(ended) < len(batch) and not self._stop.is_set():
-                prune_and_check_switches(self._engine)
-        if errors:
-            raise ExceptionGroup("usage polls failed", errors)
+            while not state.news.empty():
+                batch.append(state.news.get())
+            self._finish_batch(batch, state)
+            self._dispatch_work(state)
+        if state.errors:
+            msg = (
+                "usage polls failed"
+                if "poll" in state.error_kinds
+                else "credential refreshes failed"
+            )
+            raise ExceptionGroup(msg, state.errors)
 
-    def _poll_worker(
+    def _dispatch_work(self, state: _TickState) -> None:
+        if self._stop.is_set():
+            return
+        now = self._engine.now()
+        refresh_skip = state.failed_refreshes | {
+            aid for aid, at in state.refreshed_at.items() if now <= at
+        }
+        free_refreshes = _REFRESHES_AT_ONCE - len(state.in_flight["refresh"])
+        if free_refreshes > 0:
+            reads = take_due_credentials(
+                self._engine,
+                now,
+                free_refreshes,
+                skip=(
+                    state.in_flight["refresh"] | state.in_flight["poll"] | refresh_skip
+                ),
+                backoff_until=state.backoff_until,
+            )
+            for read in reads:
+                state.in_flight["refresh"].add(read.adapter.account_id)
+                self._spawn_worker("refresh", read, state.news)
+        for aid in list(state.pending_polls):
+            if len(state.in_flight["poll"]) >= _POLLS_AT_ONCE:
+                break
+            if aid in state.in_flight["refresh"]:
+                continue
+            if (
+                len(state.in_flight["refresh"]) >= _REFRESHES_AT_ONCE
+                and aid not in refresh_skip
+                and is_credential_refresh_due(
+                    self._engine, aid, now, backoff_until=state.backoff_until
+                )
+            ):
+                continue
+            read = state.pending_polls.pop(aid)
+            state.in_flight["poll"].add(aid)
+            self._spawn_worker("poll", read, state.news)
+
+    def _finish_batch(self, batch: list[_TickNews], state: _TickState) -> None:
+        saw_poll = False
+        for item in batch:
+            if isinstance(item, _WorkerDone):
+                state.in_flight[item.kind].discard(item.account_id)
+                if item.error is not None:
+                    if item.kind == "refresh":
+                        state.failed_refreshes.add(item.account_id)
+                    state.error_kinds.add(item.kind)
+                    state.errors.append(item.error)
+            elif isinstance(item, RefreshOutcome):
+                aid = item.read.adapter.account_id
+                if item.cred == "needs_login":
+                    state.pending_polls.pop(aid, None)
+                if not self._stop.is_set():
+                    apply_credential_refresh(self._engine, item)
+                state.refreshed_at[aid] = self._engine.now()
+            else:
+                saw_poll = True
+        if saw_poll and not self._stop.is_set():
+            prune_and_check_switches(self._engine)
+
+    def _spawn_worker(
         self,
-        todo: SimpleQueue[AccountRead | None],
-        news: SimpleQueue[UsageSnapshot | _Ended],
+        kind: _WorkerKind,
+        read: AccountRead,
+        news: SimpleQueue[_TickNews],
     ) -> None:
-        end = _Ended()
-        try:
-            while not self._stop.is_set() and (read := todo.get()) is not None:
-                self._poll_account(read, news)
-        except Exception as err:
-            _logger.exception("usage poll worker failed")
-            end = _Ended(err)
-        finally:
-            news.put(end)
+        aid = read.adapter.account_id
 
-    def _poll_account(
-        self, due: AccountRead, news: SimpleQueue[UsageSnapshot | _Ended]
-    ) -> None:
+        def _run() -> None:
+            err: Exception | None = None
+            try:
+                if kind == "refresh":
+                    news.put(issue_credential_refresh(self._engine, read))
+                else:
+                    self._poll_account(read, news)
+            except Exception as exc:
+                _logger.exception("%s worker failed", kind)
+                err = exc
+            finally:
+                news.put(_WorkerDone(kind, aid, err))
+
+        name = (
+            "cliproxycli-cred-refresh"
+            if kind == "refresh"
+            else "cliproxycli-usage-poll"
+        )
+        threading.Thread(target=_run, name=name, daemon=True).start()
+
+    def _poll_account(self, due: AccountRead, news: SimpleQueue[_TickNews]) -> None:
         engine, read = self._engine, due.begin(self._engine)
         adapter = read.adapter
         snap = _safe_read(adapter)
