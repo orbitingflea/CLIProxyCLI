@@ -59,23 +59,50 @@ class _SwitchSnapshots(Mapping[str, UsageSnapshot]):
     """Read each account at most once during one locked switch evaluation."""
 
     def __init__(
-        self, states: AccountStates, *, include_cooldowns: bool = False
+        self,
+        states: AccountStates,
+        *,
+        include_cooldowns: bool = False,
+        plain: dict[str, UsageSnapshot] | None = None,
+        for_use: dict[str, UsageSnapshot] | None = None,
     ) -> None:
         states.check()
         self._states = states
         self._include_cooldowns = include_cooldowns
-        self._read: dict[str, UsageSnapshot] = {}
+        self._plain: dict[str, UsageSnapshot] = {} if plain is None else plain
+        self._for_use: dict[str, UsageSnapshot] = {} if for_use is None else for_use
+
+    def for_use_view(self) -> _SwitchSnapshots:
+        return _SwitchSnapshots(
+            self._states,
+            include_cooldowns=True,
+            plain=self._plain,
+            for_use=self._for_use,
+        )
 
     def __getitem__(self, aid: str) -> UsageSnapshot:
-        if aid not in self._read:
+        if self._include_cooldowns:
+            if aid not in self._for_use:
+                if aid not in self._states:
+                    raise KeyError(aid)
+                plain = self._plain.get(aid)
+                if plain is not None and plain.shut_out:
+                    self._for_use[aid] = plain
+                else:
+                    snap = self._states.for_use(aid)
+                    self._for_use[aid] = snap
+                    if snap.limited_until is None:
+                        self._plain.setdefault(aid, snap)
+            return self._for_use[aid]
+        if aid not in self._plain:
             if aid not in self._states:
                 raise KeyError(aid)
-            self._read[aid] = (
-                self._states.for_use(aid)
-                if self._include_cooldowns
-                else self._states[aid]
-            )
-        return self._read[aid]
+            for_use = self._for_use.get(aid)
+            if for_use is not None and for_use.limited_until is None:
+                self._plain[aid] = for_use
+            else:
+                self._plain[aid] = self._states[aid]
+        return self._plain[aid]
 
     def __contains__(self, aid: object) -> bool:
         return aid in self._states
@@ -294,10 +321,12 @@ def find_switches_locked(
     """Return the switches that the leases of `group` need now."""
     found: dict[tuple[str, str], ForcedSwitch] = {}
     can_start: CanStart = {}
-    start_pool = replace(
-        pool,
-        snapshots=_SwitchSnapshots(engine.snapshots, include_cooldowns=True),
+    start_snapshots = (
+        pool.snapshots.for_use_view()
+        if isinstance(pool.snapshots, _SwitchSnapshots)
+        else _SwitchSnapshots(engine.snapshots, include_cooldowns=True)
     )
+    start_pool = replace(pool, snapshots=start_snapshots)
     for held in group:
         lease = held.lease
         if lease.expires_at <= pool.now:

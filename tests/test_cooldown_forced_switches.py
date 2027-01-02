@@ -24,6 +24,11 @@ from test_daemon_server import (
     _start_fake_upstream,
     _upstream_dialer,
 )
+from test_forced_switch_proxy import (
+    _assert_tunnel_closed,
+    _open_tls_tunnel,
+    _send_tunnel_get,
+)
 
 from cliproxycli import model as m
 from cliproxycli import policy as p
@@ -176,6 +181,29 @@ def test_policy_forced_switch_respects_start_pool_cooldowns() -> None:
         is None
     )
 
+    lease_b = m.Lease("px", "l2", "claude", "a2", "long", 1, NOW - 10, NOW + 600)
+    both_exhausted = m.PoolSnapshot(
+        NOW,
+        (a1, a2),
+        {"a1": _snap("a1", 0.95), "a2": _snap("a2", 0.95)},
+    )
+    only_a1_usable = m.PoolSnapshot(
+        NOW,
+        (a1, a2),
+        {"a1": _snap("a1", 0.10), "a2": _snap("a2", 0.95)},
+    )
+    shared_can_start: p.CanStart = {}
+    sw_b = p.forced_switch(
+        lease_b, None, both_exhausted, shared_can_start, start_pool=only_a1_usable
+    )
+    assert sw_b is not None and sw_b.reason == "cutoff_reached"
+    assert (
+        p.forced_switch(
+            lease, None, both_exhausted, shared_can_start, start_pool=only_a1_usable
+        )
+        is None
+    )
+
 
 @pytest.mark.parametrize("status_code", [403, 429, 503])
 def test_exhausted_lease_stays_while_only_replacement_is_in_passive_cooldown(
@@ -257,10 +285,8 @@ def test_sync_switches_once_replacement_cooldown_expires(tmp_path: Path) -> None
         clock.advance(155.0)
         synced = eng.sync("px", [SyncItem(acq.lease_token)])[0]
         assert synced.status == "restart_required"
-        assert (
-            synced.forced_switch is not None
-            and synced.forced_switch.reason == "cutoff_reached"
-        )
+        assert synced.forced_switch is not None
+        assert synced.forced_switch.reason == "cutoff_reached"
 
 
 def test_exhausted_lease_switches_when_third_account_is_not_cooled_down(
@@ -384,10 +410,53 @@ def test_cooldown_aware_switch_parity_and_lazy_reads(
         clock.advance(125.0)
         synced = eng.sync("px", [SyncItem(acq.lease_token)])[0]
         assert synced.status == "restart_required"
-        assert (
-            synced.forced_switch is not None
-            and synced.forced_switch.reason == "cutoff_reached"
+        assert synced.forced_switch is not None
+        assert synced.forced_switch.reason == "cutoff_reached"
+
+
+def test_shared_switch_cache_avoids_rereading_live_healthy_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+    cfg = _two_account_cfg(tmp_path)
+    with closing(PoolEngine(cfg, options=PoolOptions(SIGN_KEY, clock=clock))) as eng:
+        fakes = _install_fakes(eng, clock)
+        eng.tick()
+        acq1 = eng.acquire(
+            "px",
+            "s1",
+            m.AcquireRequest("claude", "long", "px", current_account_id="a1"),
         )
+        acq2 = eng.acquire(
+            "px",
+            "s2",
+            m.AcquireRequest("claude", "long", "px", current_account_id="a2"),
+        )
+        assert acq1.ok and acq1.lease is not None and acq1.lease.account_id == "a1"
+        assert acq2.ok and acq2.lease is not None and acq2.lease.account_id == "a2"
+
+        fakes["a1"].used_5h = 0.95
+        with eng.lock:
+            eng.snapshots["a1"] = fakes["a1"].read_usage()
+
+        show = Mock(wraps=eng.snapshots._show)
+        monkeypatch.setattr(eng.snapshots, "_show", show)
+        with eng.lock:
+            switches = pool_switches.collect_forced_locked(eng, clock(), [])
+
+        assert [sw.account_id for sw in switches] == ["a1"]
+        assert [(c.args[0], c.args[1]) for c in show.call_args_list] == [
+            ("show", "a1"),
+            ("show_for_use", "a2"),
+        ]
+
+
+def _read_tunnel_json(tls_sock: Any, host: str, path: str) -> tuple[bytes, Any]:
+    resp_raw = _send_tunnel_get(tls_sock, host, path)
+    while chunk := tls_sock.recv(4096):
+        resp_raw += chunk
+    head, _, body_bytes = resp_raw.partition(b"\r\n\r\n")
+    return head, json.loads(body_bytes)
 
 
 def test_e2e_proxy_429_cooldown_prevents_stranding_live_tunnel(tmp_path: Path) -> None:
@@ -452,27 +521,35 @@ def test_e2e_proxy_429_cooldown_prevents_stranding_live_tunnel(tmp_path: Path) -
         )
         assert c1 == 200 and b1["account_id"] == "a1"
 
-        fakes["a1"].used_5h = 0.95
-        rc, rb = _http_json(
-            daemon.base_url,
-            "POST",
-            "/v1/leases/live-a1/report",
-            key=PROXY_KEY,
-            body={
-                "lease_epoch": b1["lease_epoch"],
-                "five_hour": {"used_fraction": 0.95},
-            },
-        )
-        assert rc == 200 and rb["forced_switches"] == []
+        with closing(
+            _open_tls_tunnel(b1["proxy"]["url"], ca.cert_path, "api.anthropic.com")
+        ) as tls_before:
+            fakes["a1"].used_5h = 0.95
+            rc, rb = _http_json(
+                daemon.base_url,
+                "POST",
+                "/v1/leases/live-a1/report",
+                key=PROXY_KEY,
+                body={
+                    "lease_epoch": b1["lease_epoch"],
+                    "five_hour": {"used_fraction": 0.95},
+                },
+            )
+            assert rc == 200 and rb["forced_switches"] == []
 
-        code_ok, raw_ok = _proxy_https_request(
-            b1["proxy"]["url"], ca.cert_path, "api.anthropic.com", "/v1/messages"
-        )
-        assert code_ok == 200
-        assert json.loads(raw_ok)["auth"] == "Bearer real-a1-v1"
+            head, payload = _read_tunnel_json(
+                tls_before, "api.anthropic.com", "/v1/messages"
+            )
+            assert head.startswith(b"HTTP/1.1 200")
+            assert payload["auth"] == "Bearer real-a1-v1"
 
-        clock.t += 125.0
-        eng.tick()
+        with closing(
+            _open_tls_tunnel(b1["proxy"]["url"], ca.cert_path, "api.anthropic.com")
+        ) as tls_expire:
+            clock.t += 125.0
+            eng.tick()
+            _assert_tunnel_closed(tls_expire)
+
         code_revoked, _ = _proxy_https_request(
             b1["proxy"]["url"], ca.cert_path, "api.anthropic.com", "/v1/messages"
         )

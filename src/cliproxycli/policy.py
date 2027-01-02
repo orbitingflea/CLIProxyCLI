@@ -22,7 +22,7 @@ _UNKNOWN_TAU7_H = 84.0
 _LOG_FLOOR = log2(1e-6)
 
 # Whether a new lease could start, by client, cwd, provider and quota family.
-CanStart = dict[tuple[str, str | None, m.Provider, str | None], bool]
+CanStart = dict[tuple[str, str | None, m.Provider, str | None, str], bool]
 
 
 class LeaseUsage(NamedTuple):
@@ -336,7 +336,7 @@ def _switch_reason(
         return judged.failure or lost
     if spec.leave_when_used_up:
         return "cutoff_reached"
-    key = (lease.client_name, lease.cwd, lease.provider, family)
+    key = (lease.client_name, lease.cwd, lease.provider, family, lease.account_id)
     if key not in can_start:
         request = m.AcquireRequest(
             lease.provider, lease.lane, lease.client_name, lease.cwd, lease.model
