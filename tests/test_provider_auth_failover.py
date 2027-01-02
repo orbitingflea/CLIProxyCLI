@@ -468,28 +468,19 @@ def test_pool_fails_over_on_usage_poll_auth_and_disabled_errors(tmp_path: Path) 
         script = script1 if home == str(h1.resolve()) else script2
         return [str(script)], {"CLAUDE_CONFIG_DIR": home}
 
-    cx_home = tmp_path / "cx-1"
-    seed_codex_home(cx_home)
-    cx_state = tmp_path / "cx_state.json"
-    cx_state.write_text(json.dumps({}), encoding="utf-8")
-    cx_script = _codex_script(tmp_path, cx_state, "fake_codex_1.py")
-
     raw = _cfg(
         tmp_path,
+        lease_ttl_s=600.0,
         usage_ttl_s=60.0,
         accounts=[
             {"id": "cl-1", "provider": "claude", "home": str(h1)},
             {"id": "cl-2", "provider": "claude", "home": str(h2)},
-            {"id": "cx-1", "provider": "codex", "home": str(cx_home)},
         ],
     )
     opts = PoolOptions(
         SIGN_KEY,
         clock=clock,
-        commands=ProviderCommands(
-            claude=cl_cmd,
-            codex=lambda h: ([str(cx_script)], {"CODEX_HOME": h}),
-        ),
+        commands=ProviderCommands(claude=cl_cmd),
     )
     with closing(PoolEngine(parse_config(raw), options=opts)) as engine:
         events: list[PoolEvent] = []
@@ -525,7 +516,34 @@ def test_pool_fails_over_on_usage_poll_auth_and_disabled_errors(tmp_path: Path) 
         snap2 = engine.snapshot().snapshots["cl-2"]
         assert snap2.health == "error" and snap2.persistent_error is True
         assert engine.resolve_proxy_lease("px", "l2", acq2.lease.lease_epoch) is None
+        switches2 = [e for e in events if isinstance(e, ForcedSwitch)]
+        assert any(
+            sw.account_id == "cl-2" and sw.reason == "account_error" for sw in switches2
+        )
 
+
+def test_pool_refresh_account_surfaces_codex_usage_auth_failure(tmp_path: Path) -> None:
+    clock = FakeClock(NOW)
+    cx_home = tmp_path / "cx-1"
+    seed_codex_home(cx_home)
+    cx_state = tmp_path / "cx_state.json"
+    cx_state.write_text(json.dumps({}), encoding="utf-8")
+    cx_script = _codex_script(tmp_path, cx_state, "fake_codex_1.py")
+    raw = _cfg(
+        tmp_path,
+        lease_ttl_s=600.0,
+        usage_ttl_s=60.0,
+        accounts=[{"id": "cx-1", "provider": "codex", "home": str(cx_home)}],
+    )
+    opts = PoolOptions(
+        SIGN_KEY,
+        clock=clock,
+        commands=ProviderCommands(
+            codex=lambda h: ([str(cx_script)], {"CODEX_HOME": h}),
+        ),
+    )
+    with closing(PoolEngine(parse_config(raw), options=opts)) as engine:
+        engine.tick()
         cx_acq = engine.acquire("px", "l3", AcquireRequest("codex", "long", "px"))
         assert cx_acq.ok and cx_acq.lease is not None
         assert "cx-1" in engine.token_cache
