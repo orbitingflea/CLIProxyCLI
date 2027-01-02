@@ -16,10 +16,16 @@ from cliproxycli.proxy.rules import (
     build_refresh_stub_body,
     is_host_allowed,
     is_path_denied,
+    is_placeholder_refresh_request,
     is_refresh_endpoint,
     parse_connect_authority,
     rewrite_request_headers,
     validate_tunnel_target_and_host,
+)
+from cliproxycli.tokens import (
+    PLACEHOLDER_AGY_REFRESH_TOKEN,
+    PLACEHOLDER_CLAUDE_REFRESH_TOKEN,
+    PLACEHOLDER_CODEX_REFRESH_TOKEN,
 )
 
 
@@ -288,3 +294,148 @@ def test_refresh_endpoints_and_stub_payloads() -> None:
     assert claims["email"] == "user@example.test"
     assert claims["https://api.openai.com/auth"]["chatgpt_account_id"] == "acct-uuid-9"
     assert claims["exp"] == 1700003600
+
+
+@pytest.mark.parametrize(
+    ("provider", "token"),
+    [
+        ("claude", PLACEHOLDER_CLAUDE_REFRESH_TOKEN),
+        ("codex", PLACEHOLDER_CODEX_REFRESH_TOKEN),
+        ("agy", PLACEHOLDER_AGY_REFRESH_TOKEN),
+    ],
+)
+def test_is_placeholder_refresh_request_accepts_provider_placeholder(
+    provider: Provider, token: str
+) -> None:
+    json_body = json.dumps(
+        {"grant_type": "refresh_token", "refresh_token": token, "client_id": "cid"}
+    ).encode()
+    form_body = f"client_id=cid&grant_type=refresh_token&refresh_token={token}".encode()
+    assert is_placeholder_refresh_request(
+        provider, ((b"Content-Type", b"application/json"),), json_body
+    )
+    assert is_placeholder_refresh_request(
+        provider,
+        (
+            (b"Content-Type", b'application/json; charset="UTF-8"'),
+            (b"Content-Encoding", b"identity"),
+        ),
+        json_body,
+    )
+    assert is_placeholder_refresh_request(
+        provider,
+        ((b"Content-Type", b"application/x-www-form-urlencoded; charset=utf-8"),),
+        form_body,
+    )
+
+
+def test_is_placeholder_refresh_request_rejects_non_placeholder_and_malformed() -> None:
+    agy_form = (
+        f"grant_type=refresh_token&refresh_token={PLACEHOLDER_AGY_REFRESH_TOKEN}"
+    ).encode()
+    claude_json = json.dumps(
+        {
+            "grant_type": "refresh_token",
+            "refresh_token": PLACEHOLDER_CLAUDE_REFRESH_TOKEN,
+        }
+    ).encode()
+    json_ct = ((b"Content-Type", b"application/json"),)
+    form_ct = ((b"Content-Type", b"application/x-www-form-urlencoded"),)
+
+    rejected: list[tuple[Provider, tuple[tuple[bytes, bytes], ...], bytes]] = [
+        (
+            "agy",
+            form_ct,
+            b"grant_type=refresh_token&refresh_token=1//real-google-token",
+        ),
+        (
+            "claude",
+            json_ct,
+            b'{"grant_type":"refresh_token","refresh_token":"sk-ant-ort-real"}',
+        ),
+        (
+            "codex",
+            json_ct,
+            b'{"grant_type":"refresh_token","refresh_token":"rt-real-codex"}',
+        ),
+        ("agy", form_ct, claude_json),
+        ("claude", json_ct, agy_form),
+        (
+            "agy",
+            form_ct,
+            f"grant_type=refresh_token&refresh_token={PLACEHOLDER_CLAUDE_REFRESH_TOKEN}".encode(),
+        ),
+        (
+            "claude",
+            json_ct,
+            json.dumps(
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": PLACEHOLDER_CODEX_REFRESH_TOKEN,
+                }
+            ).encode(),
+        ),
+        (
+            "agy",
+            form_ct,
+            f"refresh_token={PLACEHOLDER_AGY_REFRESH_TOKEN}".encode(),
+        ),
+        (
+            "agy",
+            form_ct,
+            f"grant_type=authorization_code&refresh_token={PLACEHOLDER_AGY_REFRESH_TOKEN}".encode(),
+        ),
+        (
+            "agy",
+            form_ct,
+            (
+                f"grant_type=refresh_token&refresh_token=1//real"
+                f"&refresh_token={PLACEHOLDER_AGY_REFRESH_TOKEN}"
+            ).encode(),
+        ),
+        (
+            "agy",
+            form_ct,
+            (
+                f"grant_type=authorization_code&grant_type=refresh_token"
+                f"&refresh_token={PLACEHOLDER_AGY_REFRESH_TOKEN}"
+            ).encode(),
+        ),
+        (
+            "claude",
+            json_ct,
+            (
+                '{"grant_type":"refresh_token","refresh_token":"sk-ant-ort-real",'
+                f'"refresh_token":"{PLACEHOLDER_CLAUDE_REFRESH_TOKEN}"}}'
+            ).encode(),
+        ),
+        ("agy", (), agy_form),
+        ("agy", form_ct + form_ct, agy_form),
+        ("agy", ((b"Content-Type", b"text/plain"),), agy_form),
+        (
+            "agy",
+            ((b"Content-Type", b"application/x-www-form-urlencoded; charset=utf-16"),),
+            agy_form,
+        ),
+        (
+            "agy",
+            (*form_ct, (b"Content-Encoding", b"gzip")),
+            agy_form,
+        ),
+        (
+            "claude",
+            json_ct,
+            b'[{"grant_type":"refresh_token","refresh_token":"'
+            + PLACEHOLDER_CLAUDE_REFRESH_TOKEN.encode()
+            + b'"}]',
+        ),
+        ("claude", json_ct, b'{"grant_type":"refresh_token","refresh_token":123}'),
+        ("agy", form_ct, b"grant_type=refresh_token&refresh_token=%ff"),
+        ("agy", form_ct, b"\xff\xfe"),
+    ]
+    for provider, headers, body in rejected:
+        assert not is_placeholder_refresh_request(provider, headers, body), (
+            provider,
+            headers,
+            body,
+        )

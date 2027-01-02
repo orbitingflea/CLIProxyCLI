@@ -5,13 +5,17 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import socket
 from pathlib import Path
+from urllib.parse import urlencode
 
+import pytest
 from _http_helpers import (
     RawRequestHead,
     StubLeaseResolver,
     read_request_head,
+    read_response_head,
 )
 from _proxy_helpers import (
     HOST,
@@ -25,11 +29,17 @@ from _proxy_helpers import (
     send,
     serve_leases,
     tls_upstream,
+    wait_zero_active,
 )
 
 from cliproxycli.proxy.ca import CertificateAuthority
 from cliproxycli.proxy.http_wire import validate_request_framing
 from cliproxycli.proxy.limits import UpstreamObservation, cooldown_end
+from cliproxycli.tokens import (
+    PLACEHOLDER_AGY_REFRESH_TOKEN,
+    PLACEHOLDER_CLAUDE_REFRESH_TOKEN,
+    PLACEHOLDER_CODEX_REFRESH_TOKEN,
+)
 
 
 def _leases() -> StubLeaseResolver:
@@ -158,18 +168,59 @@ def test_e2e_offline_refresh_stubs_all_three_providers(tmp_path: Path) -> None:
     async def _run() -> None:
         ca = CertificateAuthority.ensure(tmp_path / "proxy-state")
         async with running_proxy(proxy_config(), _leases(), ca) as (_, addr):
-            for lease_id, host, path in (
-                ("l-cl", "platform.claude.com", "/v1/oauth/token"),
-                ("l-cx", "auth.openai.com", "/oauth/token"),
-                ("l-ag", "oauth2.googleapis.com", "/token"),
-            ):
+            cases = (
+                (
+                    "l-cl",
+                    "platform.claude.com",
+                    "/v1/oauth/token",
+                    "application/json",
+                    json.dumps(
+                        {
+                            "grant_type": "refresh_token",
+                            "refresh_token": PLACEHOLDER_CLAUDE_REFRESH_TOKEN,
+                            "client_id": "claude-client",
+                        }
+                    ).encode("utf-8"),
+                ),
+                (
+                    "l-cx",
+                    "auth.openai.com",
+                    "/oauth/token",
+                    "application/json",
+                    json.dumps(
+                        {
+                            "client_id": "codex-client",
+                            "grant_type": "refresh_token",
+                            "refresh_token": PLACEHOLDER_CODEX_REFRESH_TOKEN,
+                        }
+                    ).encode("utf-8"),
+                ),
+                (
+                    "l-ag",
+                    "oauth2.googleapis.com",
+                    "/token",
+                    "application/x-www-form-urlencoded",
+                    urlencode(
+                        {
+                            "client_id": "agy-client",
+                            "grant_type": "refresh_token",
+                            "refresh_token": PLACEHOLDER_AGY_REFRESH_TOKEN,
+                        }
+                    ).encode("utf-8"),
+                ),
+            )
+            for lease_id, host, path, content_type, req_body in cases:
                 r, w = await open_tls(addr, host, credential(lease_id), ca)
                 head = await send(
                     r,
                     w,
-                    f"POST {path} HTTP/1.1\r\n"
-                    f"Host: {host}\r\n"
-                    f"Content-Length: 15\r\n\r\ngrant_type=test".encode("ascii"),
+                    (
+                        f"POST {path} HTTP/1.1\r\n"
+                        f"Host: {host}\r\n"
+                        f"Content-Type: {content_type}\r\n"
+                        f"Content-Length: {len(req_body)}\r\n\r\n"
+                    ).encode("ascii")
+                    + req_body,
                 )
                 assert head.status_code == 200
                 length = int(dict(head.headers)[b"Content-Length"])
@@ -177,6 +228,237 @@ def test_e2e_offline_refresh_stubs_all_three_providers(tmp_path: Path) -> None:
                 assert "placeholder" in json.loads(body)["access_token"]
                 assert "real-" not in body
                 w.close()
+
+            r, w = await open_tls(addr, "oauth2.googleapis.com", credential("l-ag"), ca)
+            form = urlencode(
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": PLACEHOLDER_AGY_REFRESH_TOKEN,
+                }
+            ).encode("utf-8")
+            head = await send(
+                r,
+                w,
+                b"POST /token HTTP/1.1\r\n"
+                b"Host: oauth2.googleapis.com\r\n"
+                b"Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+                + f"{len(form):x}\r\n".encode("ascii")
+                + form
+                + b"\r\n0\r\n\r\n",
+            )
+            assert head.status_code == 200
+            length = int(dict(head.headers)[b"Content-Length"])
+            assert (
+                "placeholder" in json.loads(await r.readexactly(length))["access_token"]
+            )
+
+            w.write(
+                (
+                    "POST /token HTTP/1.1\r\n"
+                    "Host: oauth2.googleapis.com\r\n"
+                    "Content-Type: application/x-www-form-urlencoded\r\n"
+                    "Expect: 100-continue\r\n"
+                    f"Content-Length: {len(form)}\r\n\r\n"
+                ).encode("ascii")
+            )
+            await w.drain()
+            h100 = await asyncio.wait_for(read_response_head(r), timeout=2.0)
+            assert h100.status_code == 100
+            w.write(form)
+            await w.drain()
+            h200 = await asyncio.wait_for(read_response_head(r), timeout=2.0)
+            assert h200.status_code == 200
+            length = int(dict(h200.headers)[b"Content-Length"])
+            assert (
+                "placeholder" in json.loads(await r.readexactly(length))["access_token"]
+            )
+            w.close()
+
+    asyncio.run(_run())
+
+
+def test_e2e_non_placeholder_refresh_rejected_fail_closed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def _run() -> None:
+        dial_calls: list[tuple[str, int]] = []
+
+        async def _forbid_dial(host: str, port: int) -> Streams:
+            dial_calls.append((host, port))
+            raise AssertionError(f"unexpected upstream dial to {host}:{port}")
+
+        ca = CertificateAuthority.ensure(tmp_path / "proxy-state")
+        secrets = (
+            "1//real-rclone-refresh-secret-999",
+            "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8",
+            "sk-ant-ort-real-claude-secret-777",
+            "rt-real-codex-secret-666",
+            "real-auth-code-secret-555",
+        )
+        rejected_cases = (
+            (
+                "l-ag",
+                "oauth2.googleapis.com",
+                "/token",
+                "application/x-www-form-urlencoded",
+                urlencode(
+                    {
+                        "client_id": "rclone-client",
+                        "client_secret": secrets[1],
+                        "grant_type": "refresh_token",
+                        "refresh_token": secrets[0],
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                "l-cl",
+                "platform.claude.com",
+                "/v1/oauth/token",
+                "application/json",
+                json.dumps(
+                    {
+                        "grant_type": "refresh_token",
+                        "refresh_token": secrets[2],
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                "l-cx",
+                "auth.openai.com",
+                "/oauth/token",
+                "application/json",
+                json.dumps(
+                    {
+                        "grant_type": "refresh_token",
+                        "refresh_token": secrets[3],
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                "l-ag",
+                "oauth2.googleapis.com",
+                "/token",
+                "application/x-www-form-urlencoded",
+                urlencode(
+                    {
+                        "grant_type": "refresh_token",
+                        "refresh_token": PLACEHOLDER_CLAUDE_REFRESH_TOKEN,
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                "l-ag",
+                "oauth2.googleapis.com",
+                "/token",
+                "application/x-www-form-urlencoded",
+                urlencode(
+                    {
+                        "grant_type": "authorization_code",
+                        "code": secrets[4],
+                    }
+                ).encode("utf-8"),
+            ),
+            (
+                "l-ag",
+                "oauth2.googleapis.com",
+                "/token",
+                "application/x-www-form-urlencoded",
+                (
+                    f"grant_type=refresh_token&refresh_token={secrets[0]}"
+                    f"&refresh_token={PLACEHOLDER_AGY_REFRESH_TOKEN}"
+                ).encode(),
+            ),
+        )
+        with caplog.at_level(logging.DEBUG, logger="cliproxycli"):
+            async with running_proxy(
+                proxy_config(), _leases(), ca, upstream_dialer=_forbid_dial
+            ) as (proxy, addr):
+                for lease_id, host, path, content_type, req_body in rejected_cases:
+                    r, w = await open_tls(addr, host, credential(lease_id), ca)
+                    head = await send(
+                        r,
+                        w,
+                        (
+                            f"POST {path} HTTP/1.1\r\n"
+                            f"Host: {host}\r\n"
+                            f"Content-Type: {content_type}\r\n"
+                            f"Content-Length: {len(req_body)}\r\n\r\n"
+                        ).encode("ascii")
+                        + req_body,
+                    )
+                    assert head.status_code == 403
+                    length = int(dict(head.headers)[b"Content-Length"])
+                    err_body = json.loads(await r.readexactly(length))
+                    assert err_body["error"] == "refresh_token_not_allowed"
+                    assert "access_token" not in err_body
+                    assert all(secret not in json.dumps(err_body) for secret in secrets)
+                    w.close()
+
+                chunk_body = urlencode(
+                    {"grant_type": "refresh_token", "refresh_token": secrets[0]}
+                ).encode("utf-8")
+                r, w = await open_tls(
+                    addr, "oauth2.googleapis.com", credential("l-ag"), ca
+                )
+                head = await send(
+                    r,
+                    w,
+                    b"POST /token HTTP/1.1\r\n"
+                    b"Host: oauth2.googleapis.com\r\n"
+                    b"Content-Type: application/x-www-form-urlencoded\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                    + f"{len(chunk_body):x}\r\n".encode("ascii")
+                    + chunk_body
+                    + b"\r\n0\r\n\r\n",
+                )
+                assert head.status_code == 403
+                w.close()
+
+                r, w = await open_tls(
+                    addr, "oauth2.googleapis.com", credential("l-ag"), ca
+                )
+                w.write(
+                    (
+                        "POST /token HTTP/1.1\r\n"
+                        "Host: oauth2.googleapis.com\r\n"
+                        "Content-Type: application/x-www-form-urlencoded\r\n"
+                        "Expect: 100-continue\r\n"
+                        f"Content-Length: {len(chunk_body)}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                await w.drain()
+                assert (
+                    await asyncio.wait_for(read_response_head(r), timeout=2.0)
+                ).status_code == 100
+                w.write(chunk_body)
+                await w.drain()
+                assert (
+                    await asyncio.wait_for(read_response_head(r), timeout=2.0)
+                ).status_code == 403
+                w.close()
+
+                r, w = await open_tls(
+                    addr, "oauth2.googleapis.com", credential("l-ag"), ca
+                )
+                head = await send(
+                    r,
+                    w,
+                    b"POST /token HTTP/1.1\r\n"
+                    b"Host: oauth2.googleapis.com\r\n"
+                    b"Content-Type: application/x-www-form-urlencoded\r\n"
+                    b"Content-Length: 70000\r\n\r\n",
+                )
+                assert head.status_code == 413
+                w.close()
+
+                await wait_zero_active(proxy)
+
+        assert dial_calls == []
+        messages = [rec.getMessage() for rec in caplog.records]
+        assert any("code=refresh_token_not_allowed" in m for m in messages)
+        for secret in secrets:
+            assert all(secret not in m for m in messages)
 
     asyncio.run(_run())
 

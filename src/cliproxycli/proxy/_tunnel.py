@@ -285,15 +285,30 @@ async def _handle_refresh_stub(
     req: h11.Request,
     expect_continue: bool,
 ) -> bool:
+    raw_headers = tuple(req.headers.raw_items())
+    max_body = min(auth.cfg.proxy.max_request_body_bytes, rules.MAX_REFRESH_BODY_BYTES)
+    content_len = wire.validate_request_framing(raw_headers)
+    if content_len is not None and content_len > max_body:
+        raise wire.PayloadTooLargeError(max_body)
     client_conn = runtime.client_h11
     if expect_continue and req.http_version == b"1.1":
         await _send_100_continue(runtime)
+    raw_body = bytearray()
     await relay.relay_request_body(
         client_conn,
         runtime.client_r,
         None,
-        auth.cfg.proxy.max_request_body_bytes,
+        max_body,
+        collect=raw_body,
     )
+    if not rules.is_placeholder_refresh_request(
+        auth.lease.provider, raw_headers, bytes(raw_body)
+    ):
+        raise rules.PolicyError(
+            403,
+            "refresh_token_not_allowed",
+            "refresh endpoint only accepts proxy placeholder refresh tokens",
+        )
     body = rules.build_refresh_stub_body(
         auth.lease.provider,
         chatgpt_account_id=auth.lease.chatgpt_account_id,
