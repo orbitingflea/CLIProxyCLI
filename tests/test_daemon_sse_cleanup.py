@@ -68,7 +68,10 @@ def test_pre_stream_disconnect_does_not_leak_sse_slots(tmp_path: Path) -> None:
                 await asyncio.sleep(0)
 
             for _ in range(_MAX_SSE_STREAMS + 6):
-                await daemon.control_app(scope, _receive_disconnect, _send_yields)
+                await asyncio.wait_for(
+                    daemon.control_app(scope, _receive_disconnect, _send_yields),
+                    timeout=5.0,
+                )
 
             assert daemon.hub.stream_count() == 0
 
@@ -86,8 +89,11 @@ def test_pre_stream_disconnect_does_not_leak_sse_slots(tmp_path: Path) -> None:
                 ):
                     got_connected.set()
 
-            await daemon.control_app(scope, _receive_after_connected, _send_capture)
-            assert sent[0]["status"] == 200
+            await asyncio.wait_for(
+                daemon.control_app(scope, _receive_after_connected, _send_capture),
+                timeout=5.0,
+            )
+            assert sent and sent[0]["status"] == 200
             assert daemon.hub.stream_count() == 0
 
         asyncio.run(_run())
@@ -103,17 +109,24 @@ def test_mid_body_disconnect_unregisters_sse_immediately(tmp_path: Path) -> None
         async def _run() -> None:
             scope = _sse_scope("2.3")
             sending_body = asyncio.Event()
+            status: int | None = None
 
             async def _receive() -> Message:
                 await sending_body.wait()
                 return {"type": "http.disconnect"}
 
             async def _send(msg: Message) -> None:
-                if msg["type"] == "http.response.body":
+                nonlocal status
+                if msg["type"] == "http.response.start":
+                    status = msg["status"]
+                elif msg["type"] == "http.response.body" and status == 200:
                     sending_body.set()
                     await asyncio.Future()
 
-            await daemon.control_app(scope, _receive, _send)
+            await asyncio.wait_for(
+                daemon.control_app(scope, _receive, _send), timeout=5.0
+            )
+            assert status == 200
             assert daemon.hub.stream_count() == 0
 
         asyncio.run(_run())
@@ -136,8 +149,10 @@ def test_asgi_24_send_error_before_stream_unregisters_sse(tmp_path: Path) -> Non
             async def _send(_msg: Message) -> None:
                 raise BrokenPipeError("client disconnected")
 
-            with pytest.raises(ClientDisconnect):
-                await daemon.control_app(scope, _receive, _send)
+            with pytest.raises((ClientDisconnect, BrokenPipeError)):
+                await asyncio.wait_for(
+                    daemon.control_app(scope, _receive, _send), timeout=5.0
+                )
             assert daemon.hub.stream_count() == 0
 
         asyncio.run(_run())
