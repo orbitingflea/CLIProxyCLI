@@ -104,21 +104,61 @@ def _read_key_file(path: str) -> str:
         ) from err
 
 
-def _read_hook_file(host_home: str, env: Mapping[str, str]) -> dict[str, Any]:
-    cfg_path = env.get("CLIPROXYCLI_HOOK_CONFIG")
-    if not cfg_path:
-        xdg = env.get("XDG_CONFIG_HOME") or os.path.join(host_home, ".config")
-        cfg_path = os.path.join(xdg, "cliproxycli", "hook.json")
+def hook_config_path(host_home: str, env: Mapping[str, str]) -> tuple[str, bool]:
+    """Return `(expanded_path, explicit)` for the `hook.json` config file."""
+    explicit = env.get("CLIPROXYCLI_HOOK_CONFIG")
+    if explicit:
+        return os.path.expanduser(explicit), True
+    xdg = env.get("XDG_CONFIG_HOME") or os.path.join(host_home, ".config")
+    return os.path.expanduser(os.path.join(xdg, "cliproxycli", "hook.json")), False
+
+
+def read_hook_file(host_home: str, env: Mapping[str, str]) -> dict[str, Any]:
+    """Read and validate `hook.json`, failing loud on malformed or unreadable files."""
+    path, explicit = hook_config_path(host_home, env)
     try:
-        with open(os.path.expanduser(cfg_path), encoding="utf-8") as stream:
-            doc = json.load(stream)
+        with open(path, encoding="utf-8") as stream:
+            try:
+                doc = json.load(stream)
+            except json.JSONDecodeError as err:
+                raise HookError(
+                    EXIT_USAGE,
+                    "invalid_hook_config",
+                    {
+                        "path": path,
+                        "detail": (
+                            f"invalid JSON: {err.msg} "
+                            f"(line {err.lineno}, column {err.colno})"
+                        ),
+                    },
+                ) from err
+            except ValueError as err:
+                raise HookError(
+                    EXIT_USAGE,
+                    "invalid_hook_config",
+                    {"path": path, "detail": f"invalid JSON: {err}"},
+                ) from err
             if not isinstance(doc, dict):
-                return {}
+                raise HookError(
+                    EXIT_USAGE,
+                    "invalid_hook_config",
+                    {"path": path, "detail": "expected a JSON object"},
+                )
             if doc.get("key"):
-                _require_private(cfg_path, stream)
+                _require_private(path, stream)
             return doc
-    except (OSError, ValueError):
+    except FileNotFoundError as err:
+        if explicit:
+            raise HookError(
+                EXIT_USAGE, "hook_config_not_found", {"path": path}
+            ) from err
         return {}
+    except OSError as err:
+        raise HookError(
+            EXIT_USAGE,
+            "hook_config_unreadable",
+            {"path": path, "detail": str(err)},
+        ) from err
 
 
 def parse_credential(provider: str, cred: Any) -> dict[str, Any] | None:
@@ -136,6 +176,27 @@ def parse_credential(provider: str, cred: Any) -> dict[str, Any] | None:
     return cred
 
 
+def resolve_key_info(
+    opts: Mapping[str, str],
+    src_env: Mapping[str, str],
+    file_cfg: Mapping[str, Any],
+) -> tuple[str | None, str]:
+    """Resolve `(source_label, client_key)` using CLI, env, and `hook.json` order."""
+    if opts.get("key_file"):
+        return "--key-file", _read_key_file(opts["key_file"])
+    if src_env.get("CLIPROXYCLI_KEY"):
+        return "CLIPROXYCLI_KEY", src_env["CLIPROXYCLI_KEY"]
+    if src_env.get("CLIPROXYCLI_KEY_FILE"):
+        return "CLIPROXYCLI_KEY_FILE", _read_key_file(src_env["CLIPROXYCLI_KEY_FILE"])
+    kf = opt_str(file_cfg.get("key_file"))
+    if kf:
+        return "hook.json:key_file", _read_key_file(kf)
+    inline = opt_str(file_cfg.get("key"))
+    if inline:
+        return "hook.json:key", inline
+    return None, ""
+
+
 def _resolve_key(
     opts: Mapping[str, str],
     src_env: Mapping[str, str],
@@ -145,15 +206,7 @@ def _resolve_key(
 ) -> str:
     if not require_key:
         return ""
-    if opts.get("key_file"):
-        key = _read_key_file(opts["key_file"])
-    elif src_env.get("CLIPROXYCLI_KEY"):
-        key = src_env["CLIPROXYCLI_KEY"]
-    elif src_env.get("CLIPROXYCLI_KEY_FILE"):
-        key = _read_key_file(src_env["CLIPROXYCLI_KEY_FILE"])
-    else:
-        kf = opt_str(file_cfg.get("key_file"))
-        key = _read_key_file(kf) if kf else (opt_str(file_cfg.get("key")) or "")
+    _, key = resolve_key_info(opts, src_env, file_cfg)
     if not key:
         raise HookError(EXIT_USAGE, "missing_client_key")
     return key
@@ -200,7 +253,7 @@ def resolve_hook_config(
         or src_env.get("HOME")
         or os.path.expanduser("~")
     )
-    file_cfg = _read_hook_file(home, src_env)
+    file_cfg = read_hook_file(home, src_env)
     url = (
         opts.get("url")
         or src_env.get("CLIPROXYCLI_URL")

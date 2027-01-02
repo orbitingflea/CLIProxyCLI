@@ -2,8 +2,9 @@
 """Stdlib-only Linux CLI for `cliproxycli-hook`.
 
 Defers `watch` (`threading`), `exec` (`subprocess`/`shutil`), `gc` (`shutil`),
-`templates` (`shutil`/`fcntl`), and `terminal` (`fcntl`/`sqlite3`) imports so
-`prepare` stays fast and `watch` RSS stays small.
+`templates` (`shutil`/`fcntl`), `terminal` (`fcntl`/`sqlite3`), and `doctor`
+(`shutil`/`socket`/`sqlite3`) imports so `prepare` stays fast and `watch` RSS
+stays small.
 """
 
 from __future__ import annotations
@@ -145,6 +146,58 @@ def _cmd_templates(cfg: HookConfig, rest: list[str], out_stream: TextIO) -> int:
     return 0 if res["ok"] else 1
 
 
+def _cmd_doctor(
+    opts: dict[str, str],
+    rest: list[str],
+    out_stream: TextIO,
+    env: Mapping[str, str] | None,
+) -> int:
+    human = False
+    offline = False
+    providers: list[str] = []
+    idx = 0
+    while idx < len(rest):
+        arg = rest[idx]
+        if arg in ("--help", "-h"):
+            out_stream.write(
+                "usage: cliproxycli-hook [GLOBAL FLAGS] doctor"
+                " [--provider {claude|codex|agy}] [--offline] [--human]\n"
+            )
+            out_stream.flush()
+            return 0
+        if arg == "--human":
+            human = True
+            idx += 1
+        elif arg == "--offline":
+            offline = True
+            idx += 1
+        elif arg == "--provider":
+            if idx + 1 >= len(rest):
+                raise HookError(EXIT_USAGE, "missing_flag_value", {"flag": arg})
+            prov = rest[idx + 1]
+            if prov not in PROVIDERS:
+                raise HookError(
+                    EXIT_USAGE, "invalid_provider", {"supported": list(PROVIDERS)}
+                )
+            providers.append(prov)
+            idx += 2
+        else:
+            raise HookError(EXIT_USAGE, "unknown_flag")
+    doctor_mod = importlib.import_module("cliproxycli.hook.doctor")
+    report = doctor_mod.run_doctor(
+        opts,
+        env=env,
+        providers=providers or None,
+        offline=offline,
+    )
+    if human:
+        out_stream.write(doctor_mod.format_doctor_human(report))
+        out_stream.flush()
+    else:
+        write_json_line(out_stream, report)
+    return 0 if report["ok"] else 1
+
+
 def _dispatch_keyed(
     cfg: HookConfig,
     sub: str,
@@ -177,9 +230,11 @@ def _dispatch(
             "usage: cliproxycli-hook [--url URL] [--proxy-url URL|local:PORT]"
             " [--key-file FILE] [--containers-dir DIR] [--home HOME]"
             " [--timeout-s SECONDS]"
-            " {prepare|watch|release|exec|gc|templates|terminal}\n"
+            " {prepare|watch|release|exec|gc|templates|terminal|doctor}\n"
         )
         return 0
+    if sub == "doctor":
+        return _cmd_doctor(opts, rest, stdout, env)
     if sub == "terminal":
         term_mod = importlib.import_module("cliproxycli.hook.terminal")
         return int(term_mod.run_terminal(opts, rest, streams, env))

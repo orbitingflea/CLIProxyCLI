@@ -1,0 +1,540 @@
+"""Unit and end-to-end tests for `cliproxycli-hook doctor` and config diagnostics."""
+
+from __future__ import annotations
+
+import asyncio
+import http.server
+import io
+import json
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from _hook_helpers import HookDaemonSpec, hook_cfg, live_hook_daemon, write_shim
+from test_daemon_server import RUNNER_KEY
+
+from cliproxycli.hook.cli import main as hook_cli_main
+from cliproxycli.hook.doctor import format_doctor_human, run_doctor
+from cliproxycli.hook.forwarder import listeners as forwarder_listeners
+from cliproxycli.hook.state import (
+    EXIT_USAGE,
+    HookError,
+    resolve_hook_config,
+    save_lease_record,
+)
+
+_SRC_DIR = str((Path(__file__).resolve().parents[1] / "src").resolve())
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _free_contiguous_ports(count: int = 3) -> int:
+    for _ in range(50):
+        base = _free_port()
+        if base > 65535 - count:
+            continue
+        socks: list[socket.socket] = []
+        try:
+            for offset in range(count):
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.bind(("127.0.0.1", base + offset))
+                socks.append(s)
+            return base
+        except OSError:
+            continue
+        finally:
+            for s in socks:
+                s.close()
+    raise RuntimeError("could not find contiguous free loopback ports")
+
+
+def _by_name(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {c["name"]: c for c in report["checks"]}
+
+
+def test_hook_config_fails_loud_on_malformed_or_explicit_missing(
+    tmp_path: Path,
+) -> None:
+    cfg_dir = tmp_path / ".config" / "cliproxycli"
+    cfg_dir.mkdir(parents=True)
+    hook_json = cfg_dir / "hook.json"
+
+    hook_json.write_text('{"key": "top-secret-key", broken}', encoding="utf-8")
+    hook_json.chmod(0o600)
+    with pytest.raises(HookError) as err:
+        resolve_hook_config({"home": str(tmp_path)}, env={})
+    assert (err.value.exit_code, err.value.error) == (EXIT_USAGE, "invalid_hook_config")
+    assert err.value.details["path"] == str(hook_json)
+    assert "top-secret-key" not in json.dumps(err.value.to_payload())
+
+    hook_json.write_text("[]", encoding="utf-8")
+    with pytest.raises(HookError) as arr_err:
+        resolve_hook_config({"home": str(tmp_path)}, env={})
+    assert arr_err.value.error == "invalid_hook_config"
+    assert "JSON object" in arr_err.value.details["detail"]
+
+    missing_explicit = tmp_path / "custom-hook.json"
+    with pytest.raises(HookError) as miss_err:
+        resolve_hook_config(
+            {"home": str(tmp_path)},
+            env={"CLIPROXYCLI_HOOK_CONFIG": str(missing_explicit)},
+        )
+    assert (miss_err.value.exit_code, miss_err.value.error) == (
+        EXIT_USAGE,
+        "hook_config_not_found",
+    )
+    assert miss_err.value.details["path"] == str(missing_explicit)
+
+    hook_json.unlink()
+    hook_json.mkdir()
+    with pytest.raises(HookError) as dir_err:
+        resolve_hook_config({"home": str(tmp_path)}, env={})
+    assert dir_err.value.error == "hook_config_unreadable"
+
+    fresh_home = tmp_path / "no-file-home"
+    fresh_home.mkdir()
+    cfg = resolve_hook_config(
+        {"home": str(fresh_home)}, env={"CLIPROXYCLI_KEY": "env-only-key"}
+    )
+    assert cfg.client_key == "env-only-key"
+
+
+def test_doctor_end_to_end_healthy_daemon_read_only_and_secret_free(
+    tmp_path: Path,
+) -> None:
+    accounts = [
+        {"id": "cl-1", "provider": "claude", "home": str(tmp_path / "cl-1")},
+        {"id": "cx-1", "provider": "codex", "home": str(tmp_path / "cx-1")},
+        {"id": "ag-1", "provider": "agy", "home": str(tmp_path / "ag-1")},
+    ]
+    spec = HookDaemonSpec(use_fake_clock=False, refresh=("cl-1", "cx-1", "ag-1"))
+    home = tmp_path / "client-home"
+    home.mkdir()
+    fake_bin = tmp_path / "bin"
+    for tool in ("claude", "codex", "agy", "bwrap"):
+        write_shim(fake_bin / tool, "pass\n")
+    cfg_dir = home / ".config" / "cliproxycli"
+    cfg_dir.mkdir(parents=True)
+    containers_dir = home / ".agent-containers"
+
+    with live_hook_daemon(tmp_path / "d", accounts, spec) as (_, _, daemon):
+        assert daemon.proxy_address is not None
+        px_host, px_port = daemon.proxy_address
+        hook_json = cfg_dir / "hook.json"
+        hook_json.write_text(
+            json.dumps(
+                {
+                    "url": daemon.base_url,
+                    "proxy_url": f"http://{px_host}:{px_port}",
+                    "key": RUNNER_KEY,
+                }
+            ),
+            encoding="utf-8",
+        )
+        hook_json.chmod(0o600)
+
+        out, err = io.StringIO(), io.StringIO()
+        rc = hook_cli_main(
+            ["--home", str(home), "doctor"],
+            in_stream=io.StringIO(),
+            out_stream=out,
+            err_stream=err,
+            env={"HOME": str(home), "PATH": str(fake_bin)},
+        )
+        assert rc == 0
+        assert err.getvalue() == ""
+        raw_json = out.getvalue()
+        assert RUNNER_KEY not in raw_json
+        assert "@example.com" not in raw_json
+        assert not containers_dir.exists()
+
+        report = json.loads(raw_json)
+        assert report["v"] == 1
+        assert report["ok"] is True
+        assert report["offline"] is False
+        checks = _by_name(report)
+        assert checks["config"]["status"] == "ok"
+        assert checks["config"]["key_source"] == "hook.json:key"
+        assert checks["daemon"]["status"] == "ok"
+        for prov in ("claude", "codex", "agy"):
+            assert checks["daemon"]["accounts_by_provider"][prov]["total"] == 1
+            assert checks["daemon"]["accounts_by_provider"][prov]["usable"] == 1
+        assert checks["proxy_ca"]["status"] == "ok"
+        assert checks["proxy_ca"]["bytes"] > 100
+        assert checks["proxy"]["status"] == "ok"
+        assert checks["proxy"]["mode"] == "direct"
+        assert checks["binaries"]["status"] == "ok"
+        assert checks["containers"]["status"] == "ok"
+        assert checks["containers"]["exists"] is False
+        assert checks["templates"]["status"] == "ok"
+        assert checks["terminal"]["status"] == "skip"
+
+        human_out, human_err = io.StringIO(), io.StringIO()
+        assert (
+            hook_cli_main(
+                ["--home", str(home), "doctor", "--human"],
+                in_stream=io.StringIO(),
+                out_stream=human_out,
+                err_stream=human_err,
+                env={"HOME": str(home), "PATH": str(fake_bin)},
+            )
+            == 0
+        )
+        text = human_out.getvalue()
+        assert human_err.getvalue() == ""
+        assert "cliproxycli-hook doctor: OK" in text and "[OK]" in text
+        assert RUNNER_KEY not in text and "@example.com" not in text
+
+
+def test_doctor_local_forwarder_live_and_unreachable(tmp_path: Path) -> None:
+    accounts = [{"id": "cl-1", "provider": "claude", "home": str(tmp_path / "cl-1")}]
+    spec = HookDaemonSpec(use_fake_clock=False, refresh=("cl-1",))
+    home = tmp_path / "home"
+    home.mkdir()
+    base_port = _free_contiguous_ports(3)
+    dead_base = _free_contiguous_ports(3)
+
+    with live_hook_daemon(tmp_path / "d", accounts, spec) as (_, _, daemon):
+        assert daemon.proxy_address is not None
+        ready = threading.Event()
+        stop_loop: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+        def _run_fwd() -> None:
+            async def _main() -> None:
+                stop = asyncio.Event()
+                stop_loop.append((asyncio.get_running_loop(), stop))
+                async with forwarder_listeners(daemon.proxy_address, base_port):
+                    ready.set()
+                    await stop.wait()
+
+            asyncio.run(_main())
+
+        thr = threading.Thread(target=_run_fwd, daemon=True)
+        thr.start()
+        try:
+            assert ready.wait(timeout=5.0)
+            rep_ok = run_doctor(
+                {
+                    "home": str(home),
+                    "url": daemon.base_url,
+                    "proxy_url": f"local:{base_port}",
+                },
+                env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
+            )
+            assert rep_ok["ok"] is True
+            proxy_ok = _by_name(rep_ok)["proxy"]
+            assert proxy_ok["status"] == "ok"
+            assert proxy_ok["mode"] == "local_forwarder"
+            assert all(info["reachable"] for info in proxy_ok["ports"].values())
+            assert "local forwarder" in format_doctor_human(rep_ok)
+        finally:
+            if stop_loop:
+                loop, ev = stop_loop[0]
+                loop.call_soon_threadsafe(ev.set)
+            thr.join(timeout=5.0)
+
+        rep_fail = run_doctor(
+            {
+                "home": str(home),
+                "url": daemon.base_url,
+                "proxy_url": f"local:{dead_base}",
+            },
+            env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
+            providers=("claude",),
+        )
+        assert rep_fail["ok"] is False
+        proxy_fail = _by_name(rep_fail)["proxy"]
+        assert proxy_fail["status"] == "fail"
+        assert proxy_fail["error"] == "forwarder_unreachable"
+        assert list(proxy_fail["ports"]) == ["claude"]
+        assert f"--port {dead_base}" in proxy_fail["detail"]
+
+
+def test_doctor_daemon_auth_unreachable_and_exhausted_warnings(tmp_path: Path) -> None:
+    accounts = [
+        {"id": "cl-1", "provider": "claude", "home": str(tmp_path / "cl-1")},
+        {
+            "id": "cx-1",
+            "provider": "codex",
+            "home": str(tmp_path / "cx-1"),
+            "disabled": True,
+        },
+    ]
+    spec = HookDaemonSpec(use_fake_clock=False, refresh=("cl-1",))
+    home = tmp_path / "home"
+    home.mkdir()
+
+    with live_hook_daemon(tmp_path / "d", accounts, spec) as (_, _, daemon):
+        rep_unauth = run_doctor(
+            {"home": str(home), "url": daemon.base_url},
+            env={"HOME": str(home), "CLIPROXYCLI_KEY": "wrong-secret-key", "PATH": ""},
+        )
+        assert rep_unauth["ok"] is False
+        checks = _by_name(rep_unauth)
+        assert checks["daemon"]["status"] == "fail"
+        assert checks["daemon"]["error"] == "unauthorized"
+        assert checks["daemon"]["http_status"] == 401
+        assert checks["proxy_ca"]["status"] == "skip"
+        assert "wrong-secret-key" not in json.dumps(rep_unauth)
+
+        rep_warn = run_doctor(
+            {"home": str(home), "url": daemon.base_url},
+            env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
+            providers=("claude", "codex"),
+        )
+        assert rep_warn["ok"] is True
+        dchk = _by_name(rep_warn)["daemon"]
+        assert dchk["status"] == "warn"
+        assert dchk["accounts_by_provider"]["codex"]["disabled"] == 1
+        assert dchk["accounts_by_provider"]["codex"]["usable"] == 0
+        assert "codex" in dchk["detail"]
+
+    dead_port = _free_port()
+    rep_down = run_doctor(
+        {"home": str(home), "url": f"http://127.0.0.1:{dead_port}", "timeout_s": "1"},
+        env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
+    )
+    assert rep_down["ok"] is False
+    down_checks = _by_name(rep_down)
+    assert down_checks["daemon"]["error"] == "daemon_unreachable"
+    assert down_checks["proxy_ca"]["status"] == "skip"
+
+
+def test_doctor_proxy_ca_503_and_invalid_pem_via_stub(tmp_path: Path) -> None:
+    ca_reply: list[tuple[int, bytes]] = [(503, b'{"error":"proxy_unavailable"}')]
+
+    class _Stub(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/usage":
+                payload = json.dumps(
+                    {
+                        "now": time.time(),
+                        "pool_id": "p1",
+                        "visibility_scope": "full",
+                        "accounts": [
+                            {
+                                "provider": "claude",
+                                "disabled": False,
+                                "health": "healthy",
+                                "limited_until": time.time() + 120.0,
+                                "active_leases": 2,
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if self.path == "/v1/ca.pem":
+                status, body = ca_reply[0]
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Stub)
+    thr = threading.Thread(target=server.serve_forever, daemon=True)
+    thr.start()
+    home = tmp_path / "home"
+    home.mkdir()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        rep1 = run_doctor(
+            {"home": str(home), "url": url},
+            env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
+            providers=("claude",),
+        )
+        assert rep1["ok"] is False
+        c1 = _by_name(rep1)
+        assert c1["daemon"]["status"] == "warn"
+        assert c1["daemon"]["accounts_by_provider"]["claude"]["limited"] == 1
+        assert c1["daemon"]["accounts_by_provider"]["claude"]["active_leases"] == 2
+        assert c1["proxy_ca"]["status"] == "fail"
+        assert c1["proxy_ca"]["error"] == "proxy_unavailable"
+
+        ca_reply[0] = (200, b"not-a-certificate")
+        rep2 = run_doctor(
+            {"home": str(home), "url": url},
+            env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
+            providers=("claude",),
+        )
+        assert _by_name(rep2)["proxy_ca"]["error"] == "invalid_proxy_ca"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thr.join(timeout=3.0)
+
+
+def test_doctor_config_issues_accumulate_without_leaking_secrets(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    cfg_dir = home / ".config" / "cliproxycli"
+    cfg_dir.mkdir(parents=True)
+    hook_json = cfg_dir / "hook.json"
+    hook_json.write_text('{"key": "inline-secret-value"}', encoding="utf-8")
+    hook_json.chmod(0o644)
+
+    rep_bad = run_doctor(
+        {
+            "home": str(home),
+            "url": "http://user:url-secret@127.0.0.1:8731",
+            "proxy_url": "local:99999",
+            "timeout_s": "0",
+        },
+        env={"HOME": str(home), "PATH": ""},
+    )
+    assert rep_bad["ok"] is False
+    dumped = json.dumps(rep_bad)
+    assert "inline-secret-value" not in dumped and "url-secret" not in dumped
+    checks_bad = _by_name(rep_bad)
+    issue_codes = {item["error"] for item in checks_bad["config"]["issues"]}
+    assert {
+        "unsafe_file_mode",
+        "invalid_server_url",
+        "invalid_proxy_url",
+        "invalid_timeout_s",
+    }.issubset(issue_codes)
+    assert checks_bad["config"]["server_url"] is None
+    assert checks_bad["config"]["proxy_url"] is None
+    assert checks_bad["daemon"]["status"] == "skip"
+    assert checks_bad["proxy"]["status"] == "skip"
+
+
+def test_doctor_offline_and_local_checks(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    cfg_dir = home / ".config" / "cliproxycli"
+    cfg_dir.mkdir(parents=True)
+    hook_json = cfg_dir / "hook.json"
+    hook_json.write_text('{"key": "inline-secret-value"}', encoding="utf-8")
+    hook_json.chmod(0o600)
+
+    containers = home / ".agent-containers"
+    containers.mkdir(mode=0o755)
+    containers.chmod(0o755)
+    active_cdir = containers / "sess-active"
+    active_cdir.mkdir(mode=0o700)
+    save_lease_record(
+        str(containers),
+        "sess-active",
+        {
+            "lease_id": "sess-active",
+            "lease_epoch": 1,
+            "lease_token": "tok-a",
+            "provider": "claude",
+            "container_dir": str(active_cdir),
+            "expires_at": time.time() + 3600.0,
+        },
+    )
+    save_lease_record(
+        str(containers),
+        "sess-stale",
+        {
+            "lease_id": "sess-stale",
+            "lease_epoch": 1,
+            "lease_token": "tok-s",
+            "provider": "claude",
+            "container_dir": str(containers / "sess-stale"),
+            "expires_at": time.time() - 60.0,
+        },
+    )
+    (home / ".claude").mkdir()
+    (home / ".claude" / "CLAUDE.md").write_text("# rules\n", encoding="utf-8")
+    (cfg_dir / "terminal.bashrc").write_text("# partial\n", encoding="utf-8")
+    fake_bin = tmp_path / "bin"
+    write_shim(fake_bin / "agy", "pass\n")
+
+    rep_off = run_doctor(
+        {"home": str(home), "url": f"http://127.0.0.1:{_free_port()}"},
+        env={"HOME": str(home), "PATH": str(fake_bin)},
+        offline=True,
+    )
+    assert rep_off["ok"] is True and rep_off["offline"] is True
+    c_off = _by_name(rep_off)
+    assert c_off["daemon"]["status"] == "skip"
+    assert c_off["proxy_ca"]["status"] == "skip"
+    assert c_off["proxy"]["status"] == "skip"
+    assert (
+        c_off["binaries"]["status"] == "warn" and "bwrap" in c_off["binaries"]["detail"]
+    )
+    assert c_off["containers"]["status"] == "warn"
+    assert c_off["containers"]["active_leases"] == 1
+    assert c_off["containers"]["stale_leases"] == 1
+    assert c_off["templates"]["status"] == "warn"
+    assert c_off["templates"]["drift_count"] >= 1
+    assert c_off["terminal"]["status"] == "warn"
+
+    symlink_root = tmp_path / "sym-containers"
+    symlink_root.symlink_to(containers)
+    rep_sym = run_doctor(
+        {"home": str(home), "containers_dir": str(symlink_root)},
+        env={"HOME": str(home), "PATH": str(fake_bin)},
+        offline=True,
+    )
+    assert rep_sym["ok"] is False
+    sym_checks = _by_name(rep_sym)
+    assert sym_checks["containers"]["error"] == "invalid_containers_dir"
+    assert sym_checks["templates"]["status"] == "skip"
+
+
+def test_doctor_cli_flags_help_errors_and_lazy_import(tmp_path: Path) -> None:
+    out, err = io.StringIO(), io.StringIO()
+    assert hook_cli_main(["doctor", "--help"], out_stream=out, err_stream=err) == 0
+    assert "doctor" in out.getvalue() and "--offline" in out.getvalue()
+
+    out2, err2 = io.StringIO(), io.StringIO()
+    rc = hook_cli_main(
+        ["doctor", "--provider", "bogus"], out_stream=out2, err_stream=err2
+    )
+    assert rc == EXIT_USAGE
+    assert json.loads(err2.getvalue())["error"] == "invalid_provider"
+    with pytest.raises(HookError) as api_err:
+        run_doctor(providers=["bogus"], offline=True)
+    assert api_err.value.error == "invalid_provider"
+
+    out3, err3 = io.StringIO(), io.StringIO()
+    rc3 = hook_cli_main(
+        ["doctor", "--secret-flag=dont-echo"], out_stream=out3, err_stream=err3
+    )
+    assert rc3 == EXIT_USAGE
+    assert "dont-echo" not in err3.getvalue()
+    assert json.loads(err3.getvalue()) == {"v": 1, "error": "unknown_flag"}
+
+    script = (
+        f"import sys; sys.path.insert(0, {_SRC_DIR!r})\n"
+        "import cliproxycli.hook.cli as cli\n"
+        "assert 'cliproxycli.hook.doctor' not in sys.modules\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    hcfg = hook_cfg(tmp_path, "http://127.0.0.1:1")
+    out4, err4 = io.StringIO(), io.StringIO()
+    rc4 = hook_cli_main(
+        ["--home", hcfg.host_home, "--url", hcfg.server_url, "doctor", "--offline"],
+        out_stream=out4,
+        err_stream=err4,
+        env={"HOME": hcfg.host_home, "CLIPROXYCLI_KEY": hcfg.client_key, "PATH": ""},
+    )
+    assert rc4 == 0
+    assert json.loads(out4.getvalue())["ok"] is True

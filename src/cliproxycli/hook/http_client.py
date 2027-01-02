@@ -41,26 +41,47 @@ class HttpClient:
         self._key = key
         self.timeout_s = timeout_s
 
-    def request_json(
-        self, method: str, path: str, body: dict[str, Any] | None = None
-    ) -> tuple[int, dict[str, Any]]:
-        """Send one JSON request and return `(status_code, decoded_object)`."""
-        headers = {"Accept": "application/json", "Connection": "close"}
+    def request_bytes(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        accept: str = "*/*",
+        content_type: str | None = None,
+    ) -> tuple[int, bytes]:
+        """Send one HTTP/1.1 request and return `(status_code, raw_body)`."""
+        headers = {"Accept": accept, "Connection": "close"}
         if self._key:
             headers["Authorization"] = f"Bearer {self._key}"
-        raw_body = None
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-            raw_body = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
+        if content_type is not None:
+            headers["Content-Type"] = content_type
         conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_s)
         try:
-            conn.request(method, f"{self.prefix}{path}", body=raw_body, headers=headers)
+            conn.request(method, f"{self.prefix}{path}", body=body, headers=headers)
             resp = conn.getresponse()
-            status, data = resp.status, resp.read()
+            return resp.status, resp.read()
         except (http.client.HTTPException, OSError) as err:
             raise HttpError(str(err)) from err
         finally:
             conn.close()
+
+    def request_json(
+        self, method: str, path: str, body: dict[str, Any] | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        """Send one JSON request and return `(status_code, decoded_object)`."""
+        raw_body = (
+            json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
+            if body is not None
+            else None
+        )
+        status, data = self.request_bytes(
+            method,
+            path,
+            body=raw_body,
+            accept="application/json",
+            content_type="application/json" if raw_body is not None else None,
+        )
         if not data:
             return status, {}
         try:
