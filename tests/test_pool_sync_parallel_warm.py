@@ -250,9 +250,7 @@ def test_sync_parallel_warm_propagates_program_error_and_skips_unsubmitted(
 
         orig_wait = pool_sync.wait
 
-        def release_after_failure(
-            fs: Any, **kwargs: Any
-        ) -> tuple[set[Any], set[Any]]:
+        def release_after_failure(fs: Any, **kwargs: Any) -> tuple[set[Any], set[Any]]:
             done, not_done = orig_wait(fs, **kwargs)
             first_failed.set()
             return done, not_done
