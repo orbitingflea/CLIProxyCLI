@@ -11,7 +11,11 @@ import threading
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 
-from cliproxycli.files import atomic_write_bytes, read_regular_bytes
+from cliproxycli.files import (
+    atomic_write_bytes,
+    format_os_error,
+    read_regular_bytes,
+)
 from cliproxycli.providers.base import Outcome
 from cliproxycli.providers.login_files import parse_agy_token
 
@@ -204,10 +208,18 @@ def _stage_agy_home(agy_home: str, alias: str) -> _AgyStage:
     return _AgyStage(src_gemini, src_cli, dst_cli, orig_token, had_init)
 
 
+def _read_stage_bytes(dst_cli: str, name: str) -> bytes | None:
+    try:
+        return read_regular_bytes(os.path.join(dst_cli, name))
+    except OSError as err:
+        _LOG.warning("agy probe sync failed for %s: %s", name, format_os_error(err))
+        return None
+
+
 def _sync_agy_home(stage: _AgyStage) -> None:
     if os.path.islink(stage.src_gemini) or os.path.islink(stage.src_cli):
         return
-    new_tok = read_regular_bytes(os.path.join(stage.dst_cli, _AGY_TOKEN_NAME))
+    new_tok = _read_stage_bytes(stage.dst_cli, _AGY_TOKEN_NAME)
     if (
         stage.orig_token is not None
         and new_tok is not None
@@ -218,7 +230,7 @@ def _sync_agy_home(stage: _AgyStage) -> None:
     for name, existed in stage.had_init.items():
         if existed:
             continue
-        created = read_regular_bytes(os.path.join(stage.dst_cli, name))
+        created = _read_stage_bytes(stage.dst_cli, name)
         if created:
             _sync_file(stage.src_cli, name, created)
 
@@ -231,7 +243,7 @@ def _sync_file(src_cli: str, name: str, data: bytes) -> None:
         os.makedirs(src_cli, mode=0o700, exist_ok=True)
         atomic_write_bytes(dst, data, fsync=True)
     except OSError as err:
-        _LOG.warning("agy probe sync failed for %s: %s", name, type(err).__name__)
+        _LOG.warning("agy probe sync failed for %s: %s", name, format_os_error(err))
 
 
 @contextlib.contextmanager

@@ -24,10 +24,19 @@ from test_daemon_pool import (
 
 from cliproxycli.config import AccountConfig, parse_config
 from cliproxycli.daemon import CLIProxyDaemon, DaemonOptions, PoolEngine, PoolOptions
-from cliproxycli.daemon.pool_ops import refresh_due_credentials
+from cliproxycli.daemon.pool_ops import (
+    apply_credential_refresh,
+    issue_credential_refresh,
+    refresh_due_credentials,
+)
 from cliproxycli.daemon.pool_state import next_wake_time
 from cliproxycli.daemon.types import PoolEvent, SyncItem
-from cliproxycli.files import read_regular_file as _real_read_regular_file
+from cliproxycli.files import (
+    read_regular_bytes as _real_read_regular_bytes,
+)
+from cliproxycli.files import (
+    read_regular_file as _real_read_regular_file,
+)
 from cliproxycli.model import AccountSpec, AcquireRequest, ForcedSwitch
 from cliproxycli.providers.agy import TOKEN_FILE as AGY_TOKEN_FILE
 from cliproxycli.providers.agy import AgyAdapter
@@ -587,3 +596,143 @@ def test_management_refresh_logs_errno_when_usage_read_hits_emfile(
     finally:
         daemon.stop()
         eng.close()
+
+
+def test_failed_refresh_uses_turn_ticket_after_waiting_for_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+    cfg = parse_config(_agy_pool_cfg(tmp_path))
+    with closing(PoolEngine(cfg, options=PoolOptions(SIGN_KEY, clock=clock))) as eng:
+        fakes = _install_fakes(eng, clock)
+        eng.tick()
+
+        with eng.lock:
+            waiting_read = eng.account_read_locked("ag-1")
+            competing_read = eng.account_read_locked("ag-1")
+
+        orig_issue = fakes["ag-1"].issue_credential
+        ran_competing = False
+
+        def _wait_then_emfile(ctx: LeaseContext | None = None) -> IssuedCredential:
+            nonlocal ran_competing
+            if not ran_competing:
+                ran_competing = True
+                monkeypatch.setattr(fakes["ag-1"], "issue_credential", orig_issue)
+                competing = issue_credential_refresh(eng, competing_read)
+                assert apply_credential_refresh(eng, competing) is not None
+                if ctx is not None:
+                    ctx.on_turn()
+                raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+            return orig_issue(ctx)
+
+        monkeypatch.setattr(fakes["ag-1"], "issue_credential", _wait_then_emfile)
+        outcome = issue_credential_refresh(eng, waiting_read)
+        assert apply_credential_refresh(eng, outcome) is None
+        with eng.lock:
+            login_due = eng.snapshots.login_due("ag-1")
+        assert login_due > clock()
+
+
+def test_codex_reset_credit_consume_returns_502_retryable_on_emfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+    codex_home = tmp_path / "cx-1"
+    codex_home.mkdir(mode=0o700)
+    (codex_home / "auth.json").write_text(
+        json.dumps({"tokens": {"access_token": "at-cx", "refresh_token": "rt-cx"}}),
+        encoding="utf-8",
+    )
+    cfg = parse_config(
+        _cfg(
+            tmp_path,
+            accounts=[{"id": "cx-1", "provider": "codex", "home": str(codex_home)}],
+            management={"key": MGMT_KEY},
+        )
+    )
+    eng = PoolEngine(cfg, options=PoolOptions(SIGN_KEY, clock=clock))
+    daemon = CLIProxyDaemon(
+        eng,
+        options=DaemonOptions(
+            port=0, proxy_port=0, management_port=0, start_pool=False
+        ),
+    ).start()
+    try:
+        emfile = OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+        monkeypatch.setattr(
+            "cliproxycli.providers.codex.CodexServer",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(emfile),
+        )
+        assert daemon.management_url is not None
+        code, body = http_json(
+            daemon.management_url,
+            "POST",
+            "/v1/management/accounts/cx-1/reset-credits/consume",
+            MGMT_KEY,
+            {},
+        )
+        assert code == 502
+        assert body["error"] == "upstream_error"
+        assert body["retryable"] is True
+    finally:
+        daemon.stop()
+        eng.close()
+
+
+def test_agy_probe_preserves_rate_limit_when_sync_agy_home_hits_emfile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = 1_750_000_000.0
+    agy_home = tmp_path / "agy-home"
+    agy_tok = agy_home / AGY_TOKEN_FILE
+    agy_tok.parent.mkdir(parents=True, mode=0o700)
+    agy_tok.write_text(
+        json.dumps(
+            {
+                "token": {
+                    "access_token": "at",
+                    "refresh_token": "rt",
+                    "expiry": "2030-01-01T00:00:00Z",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    agy_tok.chmod(0o600)
+    agy = AgyAdapter(
+        AccountConfig(AccountSpec("ag", "agy"), str(agy_home)),
+        parse_config({}),
+        clock=lambda: now,
+    )
+
+    probe_ran = False
+
+    def _rate_limited_probe(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        nonlocal probe_ran
+        probe_ran = True
+        return 1, json.dumps({"error": "rate limit exceeded"})
+
+    def _read_bytes_emfile_on_sync(
+        path: str, *, follow_symlinks: bool = False
+    ) -> bytes | None:
+        if probe_ran:
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), path)
+        return _real_read_regular_bytes(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(agy, "_run_argv", _rate_limited_probe)
+    monkeypatch.setattr(agy, "_run_usage_read", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        "cliproxycli.providers.probes.read_regular_bytes", _read_bytes_emfile_on_sync
+    )
+    with caplog.at_level(logging.WARNING, logger="cliproxycli.probes"):
+        outcome, snap, why = agy.probe("gemini-3-pro", "gemini-pro")
+
+    assert outcome == LIMITED
+    assert why is not None
+    assert snap is not None
+    assert snap.family_limited_until.get("gemini") is not None
+    assert snap.family_limited_until["gemini"] > now
+    assert any("EMFILE" in rec.getMessage() for rec in caplog.records)

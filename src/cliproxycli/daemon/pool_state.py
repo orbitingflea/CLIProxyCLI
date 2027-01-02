@@ -123,12 +123,21 @@ class AccountRead:
         return replace(self, ticket=engine.snapshots.ticket())
 
     def issue(
-        self, engine: PoolEngine, ctx: LeaseContext
+        self,
+        engine: PoolEngine,
+        ctx: LeaseContext,
+        *,
+        catch_resource_error: bool = False,
     ) -> tuple[AccountRead, IssuedCredential | IssueFailure]:
         """Issue a credential, with the operation that began at its turn."""
         turns = [self.begin(engine)]
         ctx = replace(ctx, on_turn=lambda: turns.append(self.begin(engine)))
-        cred = _issue(self.adapter, ctx)
+        try:
+            cred = _issue(self.adapter, ctx)
+        except OSError as err:
+            if not catch_resource_error or not is_local_resource_error(err):
+                raise
+            cred = "error"
         return turns[-1], cred
 
     def mark_failure(self, engine: PoolEngine, health: IssueFailure) -> bool:

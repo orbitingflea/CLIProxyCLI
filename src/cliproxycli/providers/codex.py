@@ -111,7 +111,9 @@ class CodexAdapter(BaseAdapter):
             reply: dict[str, Any] | None = None
             last_reply: dict[str, Any] | None = None
             ran = False
-            with self._app_server(lock_fd, cwd=self.home) as (proc, end):
+            with self._app_server(
+                lock_fd, cwd=self.home, propagate_resource_error=True
+            ) as (proc, end):
                 if proc is not None:
                     ran = True
                     if proc.started:
@@ -332,7 +334,9 @@ class CodexAdapter(BaseAdapter):
 
     def _refresh_locked(self, lock_fd: int, old_sha: str) -> CodexAuth:
         reply: dict[str, Any] | None = None
-        with self._app_server(lock_fd, cwd=self.home) as (proc, end):
+        with self._app_server(
+            lock_fd, cwd=self.home, propagate_resource_error=True
+        ) as (proc, end):
             if proc is not None:
                 if proc.started:
                     cur = self._read_login()
@@ -362,7 +366,12 @@ class CodexAdapter(BaseAdapter):
 
     @contextlib.contextmanager
     def _app_server(
-        self, lock_fd: int, *, cwd: str, timeout_s: float | None = None
+        self,
+        lock_fd: int,
+        *,
+        cwd: str,
+        timeout_s: float | None = None,
+        propagate_resource_error: bool = False,
     ) -> Generator[tuple[CodexServer | None, float], None, None]:
         argv, env = self._command(self.home)
         if tuple(argv[-len(CODEX_TELEMETRY_ARGS) :]) != CODEX_TELEMETRY_ARGS:
@@ -371,7 +380,7 @@ class CodexAdapter(BaseAdapter):
             proc = CodexServer(argv, env, cwd=cwd, lock_fd=lock_fd)
         except OSError as err:
             _LOG.warning("account %s: could not start codex: %s", self.account_id, err)
-            if is_local_resource_error(err):
+            if propagate_resource_error and is_local_resource_error(err):
                 raise
             yield None, 0.0
             return
