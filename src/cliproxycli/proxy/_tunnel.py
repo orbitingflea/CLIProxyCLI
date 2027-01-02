@@ -26,7 +26,7 @@ from cliproxycli.proxy.limits import (
     parse_retry_after,
     should_trigger_cooldown,
 )
-from cliproxycli.proxy.types import ProxyLeaseContext
+from cliproxycli.proxy.types import ProxyLeaseContext, format_transport_error
 
 _logger = logging.getLogger(__name__)
 
@@ -515,7 +515,9 @@ async def _read_upstream_response(
             ) from err
         except OSError as err:
             raise wire.WireError(
-                502, "bad_gateway", "upstream connection failed"
+                502,
+                "bad_gateway",
+                f"upstream connection failed: {format_transport_error(err)}",
             ) from err
         if isinstance(resp.event, h11.InformationalResponse):
             if resp.event.status_code == 101:

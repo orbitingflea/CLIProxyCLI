@@ -2,10 +2,34 @@
 
 from __future__ import annotations
 
+import re
+import ssl
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from cliproxycli.model import Provider
+
+_CTL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_MAX_DETAIL_CHARS = 200
+
+
+def format_transport_error(err: BaseException) -> str:
+    """Return a single-line bounded reason string for an OS or TLS error."""
+    if isinstance(err, ssl.SSLCertVerificationError):
+        parts = [p for p in (err.reason, err.verify_message) if p]
+        raw = ": ".join(parts) if parts else str(err)
+    elif isinstance(err, ssl.SSLError):
+        raw = err.reason or err.strerror or str(err)
+    elif isinstance(err, OSError):
+        raw = err.strerror or str(err)
+    else:
+        raw = str(err)
+    clean = " ".join(_CTL_RE.sub(" ", raw).split())
+    if not clean:
+        return type(err).__name__
+    if len(clean) > _MAX_DETAIL_CHARS:
+        return clean[: _MAX_DETAIL_CHARS - 3].rstrip() + "..."
+    return clean
 
 
 class ProxyError(Exception):
