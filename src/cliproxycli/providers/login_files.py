@@ -118,6 +118,26 @@ def read_codex_auth(home: str) -> CodexAuth | None:
         return None
 
 
+def read_codex_auth_state(home: str) -> tuple[CodexAuth | None, bool]:
+    """Read `<home>/auth.json` and whether credentials are confirmed cleared."""
+    path = os.path.join(home, "auth.json")
+    try:
+        raw, _ = read_regular_file(path, follow_symlinks=True)
+    except FileNotFoundError:
+        return None, True
+    except OSError:
+        return None, False
+    try:
+        doc = _json_object(raw)
+    except (UnicodeDecodeError, ValueError):
+        return None, False
+    tokens = doc.get("tokens")
+    if not isinstance(tokens, dict):
+        return None, True
+    auth = CodexAuth(tokens)
+    return auth, not (auth.access and auth.refresh)
+
+
 @dataclass(frozen=True, slots=True)
 class AgyToken:
     """An `antigravity-oauth-token` file; absent tokens are empty."""

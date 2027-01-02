@@ -333,21 +333,23 @@ class AgyAdapter(BaseAdapter):
         rc, out = self._run_argv(lock_fd, argv, env, cwd=self.home)
         self._prune_cli_logs_locked()
         read = parse_agy_usage(out, self._clock()) if rc == 0 else None
-        if read is not None and expected_who is not None:
+        login_err = needs_login(out)
+        after: AgyToken | None = tok
+        if expected_who is not None or login_err:
             try:
                 after = self._read_token()
             except (OSError, ValueError):
                 after = None
-            if after is None or after.who != expected_who:
-                return None
-        if read is not None:
-            return read
-        if rc != 0 and needs_login(out):
+        if after is not None and after.who != tok.who:
+            return None
+        if login_err:
             raise RefreshError(
                 f"account {self.account_id}: agy needs login for {tok.refresh_sha}",
                 needs_login=True,
             )
-        return None
+        if read is None or (expected_who is not None and after is None):
+            return None
+        return read
 
     def _prune_cli_logs_locked(self) -> None:
         """Delete all but the newest `KEPT_CLI_LOGS` `agy` logs inside the home."""

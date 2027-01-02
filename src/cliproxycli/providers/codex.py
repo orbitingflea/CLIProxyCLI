@@ -31,7 +31,11 @@ from cliproxycli.providers.base import (
     run_lock,
     token_hash,
 )
-from cliproxycli.providers.login_files import CodexAuth, read_codex_auth
+from cliproxycli.providers.login_files import (
+    CodexAuth,
+    read_codex_auth,
+    read_codex_auth_state,
+)
 from cliproxycli.providers.normalize import (
     build_codex_placeholder_payload,
     codex_limits,
@@ -96,17 +100,34 @@ class CodexAdapter(BaseAdapter):
         with run_lock(self.home) as lock_fd:
             self._ensure_machine_ids_locked()
             login = self._stored_login()
+            had_login = login is not None and bool(login.access and login.refresh)
             before = login.owner if login is not None else None
             login_plan = login.plan if login is not None else None
             if login is not None:
                 ident = login.owner or login.email
                 self._set_meta(email=login.email, identity=ident)
                 self._set_plan_credits(fallback_plan=login_plan, identity=ident)
+            reply: dict[str, Any] | None = None
+            last_reply: dict[str, Any] | None = None
+            ran = False
             with self._app_server(lock_fd, cwd=self.home) as (proc, end):
-                reply = self._read_rate_limits_rpc(proc, end)
-            after = self.credit_owner()
+                if proc is not None:
+                    ran = True
+                    if proc.started:
+                        reply = self._read_rate_limits_rpc(proc, end)
+                    last_reply = proc.last_reply
+            after_login, after_cleared = read_codex_auth_state(self.home)
+            after = None if after_cleared or after_login is None else after_login.owner
             now = self._clock()
-        if not isinstance(reply, dict) or before != after:
+        if not after_cleared and after_login is not None and before != after:
+            return UsageSnapshot(self.account_id, "codex", "unknown")
+        if ran and had_login and after_cleared:
+            return self._login_snap(now, "credentials cleared")
+        if not isinstance(reply, dict):
+            if _codex_reply_needs_login(last_reply):
+                return self._login_snap(now, "authentication required")
+            return UsageSnapshot(self.account_id, "codex", "unknown")
+        if before != after:
             return UsageSnapshot(self.account_id, "codex", "unknown")
         return self._record_reply(reply, now, login_plan)
 
@@ -145,8 +166,13 @@ class CodexAdapter(BaseAdapter):
             run_lock(self.home) as lock_fd,
             self._app_server(lock_fd, cwd=self.home, timeout_s=timeout) as (proc, end),
         ):
-            if proc is None:
-                return failed(self.account_id, "codex", "upstream_error", credit_id)
+            if proc is None or not proc.started:
+                error = (
+                    "needs_login"
+                    if proc is not None and _codex_reply_needs_login(proc.last_reply)
+                    else "upstream_error"
+                )
+                return failed(self.account_id, "codex", error, credit_id)
             server = proc
             login = self._stored_login()
             if login is None or login.owner is None:
@@ -235,6 +261,11 @@ class CodexAdapter(BaseAdapter):
                 with self._app_server(lock_fd, cwd=cwd) as (proc, end):
                     if proc is None:
                         return FAILED, None, "could not start codex"
+                    if not proc.started:
+                        if _codex_reply_needs_login(proc.last_reply):
+                            why = "initialize unauthorized"
+                            return LOGIN, self._login_snap(at, why), why
+                        return FAILED, None, "could not start codex"
                     outcome, why = run_codex_turn(proc, cwd, model, end)
                     reply = (
                         self._read_rate_limits_rpc(proc, end)
@@ -302,16 +333,23 @@ class CodexAdapter(BaseAdapter):
         reply: dict[str, Any] | None = None
         with self._app_server(lock_fd, cwd=self.home) as (proc, end):
             if proc is not None:
-                cur = self._read_login()
-                if cur is None or token_hash(cur.access) == old_sha:
-                    proc.call("account/read", {"refreshToken": True}, end)
-                    reply = proc.last_reply
+                if proc.started:
+                    cur = self._read_login()
+                    if cur is None or token_hash(cur.access) == old_sha:
+                        proc.call("account/read", {"refreshToken": True}, end)
+                reply = proc.last_reply
         updated = self._read_login()
         new_sha = token_hash(updated.access) if updated is not None else None
         if updated is None or new_sha == old_sha:
             raise RefreshError(
                 f"account {self.account_id}: codex did not refresh {old_sha}",
-                needs_login=updated is None or rpc_refresh_needs_login(reply),
+                needs_login=updated is None or _codex_reply_needs_login(reply),
+            )
+        exp_s = updated.expires_at
+        if exp_s is not None and exp_s <= self._clock():
+            raise RefreshError(
+                f"account {self.account_id}: codex refreshed token is already expired",
+                needs_login=False,
             )
         _LOG.info(
             "account %s: refreshed codex token %s -> %s",
@@ -336,9 +374,7 @@ class CodexAdapter(BaseAdapter):
             return
         end = time.monotonic() + (self._timeout if timeout_s is None else timeout_s)
         try:
-            if not proc.start(end):
-                yield None, end
-                return
+            proc.start(end)
             yield proc, end
         finally:
             proc.close(end)
@@ -388,6 +424,19 @@ def _error_is_rate_limited(reply: Mapping[str, Any] | None) -> bool:
     reason = message.removeprefix("failed to consume rate limit reset: ")
     clause = re.split(r"[.,](?:\s|$)", reason, maxsplit=1)[0].replace("_", " ")
     return _HTTP_429.search(message) is not None or clause in _LIMIT_REASONS
+
+
+def _codex_reply_needs_login(reply: Mapping[str, Any] | None) -> bool:
+    err = reply.get("error") if reply else None
+    if isinstance(err, Mapping) and (
+        http := _HTTP_FAILURE.match(str_field(err, "message") or "")
+    ):
+        status = int(http[1])
+        if status == 401:
+            return True
+        if status == 429 or status >= 500:
+            return False
+    return rpc_refresh_needs_login(reply)
 
 
 def codex_claim_answer(result: Any, reply: Mapping[str, Any] | None) -> Answer:

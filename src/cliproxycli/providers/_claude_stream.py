@@ -118,7 +118,12 @@ def classify_stream_errors(
 ) -> tuple[Outcome, str] | None:
     """Classify disabled or login-required frames across a Claude stream."""
     errs = _assistant_errors(lines) if errors is None else errors
-    matched = [err for err in errs if err in ACCOUNT_ERRORS]
+    reply_errs = [
+        err
+        for r in replies.values()
+        if r.get("subtype") == "error" and isinstance(err := r.get("error"), str)
+    ]
+    matched = [err for err in (*errs, *reply_errs) if err in ACCOUNT_ERRORS]
     if matched:
         return DISABLED, "error " + ", ".join(matched)
     if "authentication_failed" in errs:
@@ -133,6 +138,30 @@ def classify_stream_errors(
     ):
         return LOGIN, "authentication required"
     return None
+
+
+def stream_error_snapshot(
+    account_id: str,
+    at: float,
+    stream: ClaudeStream | None,
+    errors: list[str] | None = None,
+) -> tuple[Outcome, UsageSnapshot, str] | None:
+    """Classify disabled or login-required stream errors into a `UsageSnapshot`."""
+    if stream is None:
+        return None
+    classified = classify_stream_errors(stream.lines, stream.replies, errors)
+    if classified is None:
+        return None
+    outcome, why = classified
+    snap = UsageSnapshot(
+        account_id,
+        "claude",
+        "needs_login" if outcome == LOGIN else "error",
+        at,
+        error_detail=why,
+        persistent_error=outcome == DISABLED,
+    )
+    return outcome, snap, why
 
 
 def _valid_reset(val: Any) -> float | None:
@@ -188,18 +217,8 @@ def parse_probe_lines(
             error_detail=ltype,
         )
         return LIMITED, snap, ltype
-    classified = classify_stream_errors(lines, stream.replies, errors)
-    if classified is not None:
-        outcome, why = classified
-        snap = UsageSnapshot(
-            account_id,
-            "claude",
-            "needs_login" if outcome == LOGIN else "error",
-            at,
-            error_detail=why,
-            persistent_error=outcome == DISABLED,
-        )
-        return outcome, snap, why
+    if (failed := stream_error_snapshot(account_id, at, stream, errors)) is not None:
+        return failed
     succeeded = result.get("subtype") == "success" and not result.get("is_error")
     if succeeded and (windows.five_hour or windows.seven_day):
         return OK, UsageSnapshot(account_id, "claude", "healthy", at, windows), None

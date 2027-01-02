@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import math
 import os
@@ -14,11 +15,12 @@ from typing import Any
 
 from cliproxycli._validate import finite
 from cliproxycli.config import AccountConfig, Config
-from cliproxycli.files import atomic_write_json, read_json_object
+from cliproxycli.files import atomic_write_json, read_json_object, read_regular_file
 from cliproxycli.model import Provider, UsageSnapshot
 from cliproxycli.providers._claude_stream import (
     ClaudeStream,
     parse_probe_lines,
+    stream_error_snapshot,
 )
 from cliproxycli.providers.base import (
     AccountMeta,
@@ -122,25 +124,32 @@ class ClaudeAdapter(BaseAdapter):
             ensure_claude_ids_in_doc(self._cfg_path, doc)
             acct = _oauth_account_from_doc(doc)
             self._bind_claude_login(acct)
+            had_oauth = self._read_oauth() is not None
             before = math.floor(self._clock() * 1000.0) / 1000.0
             if force and not self._clear_usage_cache(doc):
                 return unknown
             reply: dict[str, Any] | None = None
             init_reply: dict[str, Any] | None = None
+            stream: ClaudeStream | None = None
             with self._open_stream(lock_fd) as (proc, end):
+                stream = proc
                 if proc is not None and (init_reply := proc.init(end)) is not None:
                     reply = proc.ask(
                         "usage", {"subtype": "get_usage", "skip_behaviors": True}, end
                     )
             now = self._clock()
             fetched = self._snapshot_time()
-            oauth = self._read_oauth()
+            oauth, oauth_cleared = self._read_oauth_state()
             init_acct = (
                 init_reply.get("account") if isinstance(init_reply, dict) else None
             )
             live_plan, fallback_plan = _resolve_claude_plans(init_acct, oauth)
             self._set_meta(email=str_field(init_acct, "email"))
             self._set_plan_credits(plan=live_plan, fallback_plan=fallback_plan)
+        if (
+            failed := self._usage_auth_failure(now, stream, had_oauth, oauth_cleared)
+        ) is not None:
+            return failed
         if reply is None:
             return unknown
         if force and fetched is not None and fetched < before:
@@ -150,8 +159,20 @@ class ClaudeAdapter(BaseAdapter):
             )
             return unknown
         read_at = fetched if fetched is not None else now
-        snap = normalize_claude_usage(self.account_id, reply, read_at)
-        return snap
+        return normalize_claude_usage(self.account_id, reply, read_at)
+
+    def _usage_auth_failure(
+        self,
+        now: float,
+        stream: ClaudeStream | None,
+        had_oauth: bool,
+        oauth_cleared: bool,
+    ) -> UsageSnapshot | None:
+        if (failed := stream_error_snapshot(self.account_id, now, stream)) is not None:
+            return failed[1]
+        if stream is not None and had_oauth and oauth_cleared:
+            return self._login_snap(now, "credentials cleared")
+        return None
 
     def update_config(self, cfg: Config) -> None:
         super().update_config(cfg)
@@ -278,15 +299,30 @@ class ClaudeAdapter(BaseAdapter):
                     proc.wait_for("result", end)
         return parse_probe_lines(self.account_id, at, proc)
 
-    def _read_oauth(self) -> dict[str, Any] | None:
-        oauth = read_json_object(self._cred_path).get("claudeAiOauth")
+    def _read_oauth_state(self) -> tuple[dict[str, Any] | None, bool]:
+        try:
+            raw, _ = read_regular_file(self._cred_path, follow_symlinks=True)
+        except FileNotFoundError:
+            return None, True
+        except OSError:
+            return None, False
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return None, False
+        if not isinstance(doc, dict):
+            return None, False
+        oauth = doc.get("claudeAiOauth")
         if (
             isinstance(oauth, dict)
             and isinstance(oauth.get("accessToken"), str)
             and oauth["accessToken"]
         ):
-            return dict(oauth)
-        return None
+            return dict(oauth), False
+        return None, True
+
+    def _read_oauth(self) -> dict[str, Any] | None:
+        return self._read_oauth_state()[0]
 
     def _snapshot_time(self) -> float | None:
         snap = read_json_object(self._cfg_path).get("cachedUsageUtilization")
@@ -346,6 +382,12 @@ class ClaudeAdapter(BaseAdapter):
             raise RefreshError(
                 f"account {self.account_id}: claude did not refresh {old_sha}",
                 needs_login=updated is None or auth_err,
+            )
+        exp_s = _oauth_expiry_s(updated)
+        if exp_s is not None and exp_s <= self._clock():
+            raise RefreshError(
+                f"account {self.account_id}: claude refreshed token is already expired",
+                needs_login=False,
             )
         _LOG.info(
             "account %s: refreshed claude token %s -> %s",
