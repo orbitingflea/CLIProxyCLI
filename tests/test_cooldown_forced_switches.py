@@ -204,6 +204,18 @@ def test_policy_forced_switch_respects_start_pool_cooldowns() -> None:
         is None
     )
 
+    reverse_can_start: p.CanStart = {}
+    assert (
+        p.forced_switch(
+            lease, None, both_exhausted, reverse_can_start, start_pool=only_a1_usable
+        )
+        is None
+    )
+    sw_b_rev = p.forced_switch(
+        lease_b, None, both_exhausted, reverse_can_start, start_pool=only_a1_usable
+    )
+    assert sw_b_rev is not None and sw_b_rev.reason == "cutoff_reached"
+
 
 @pytest.mark.parametrize("status_code", [403, 429, 503])
 def test_exhausted_lease_stays_while_only_replacement_is_in_passive_cooldown(
@@ -449,6 +461,36 @@ def test_shared_switch_cache_avoids_rereading_live_healthy_replacement(
             ("show", "a1"),
             ("show_for_use", "a2"),
         ]
+
+
+def test_healthy_cooled_lease_before_exhausted_lease_prevents_eviction(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock()
+    cfg = _two_account_cfg(tmp_path)
+    with closing(PoolEngine(cfg, options=PoolOptions(SIGN_KEY, clock=clock))) as eng:
+        fakes = _install_fakes(eng, clock)
+        eng.tick()
+        acq2 = eng.acquire(
+            "px",
+            "s2",
+            m.AcquireRequest("claude", "long", "px", current_account_id="a2"),
+        )
+        acq1 = eng.acquire(
+            "px",
+            "s1",
+            m.AcquireRequest("claude", "long", "px", current_account_id="a1"),
+        )
+        assert acq2.ok and acq2.lease is not None and acq2.lease.account_id == "a2"
+        assert acq1.ok and acq1.lease is not None and acq1.lease.account_id == "a1"
+
+        _cool_down(eng, "a2", status_code=429)
+        fakes["a1"].used_5h = 0.95
+        with eng.lock:
+            eng.snapshots["a1"] = fakes["a1"].read_usage()
+            switches = pool_switches.collect_forced_locked(eng, clock(), [])
+
+        assert switches == ()
 
 
 def _read_tunnel_json(tls_sock: Any, host: str, path: str) -> tuple[bytes, Any]:

@@ -56,7 +56,7 @@ def _log_acker_locked(engine: PoolEngine) -> Callable[[int], None]:
 
 
 class _SwitchSnapshots(Mapping[str, UsageSnapshot]):
-    """Read each account at most once during one locked switch evaluation."""
+    """Cache account snapshots lazily during one locked switch evaluation."""
 
     def __init__(
         self,
@@ -97,11 +97,7 @@ class _SwitchSnapshots(Mapping[str, UsageSnapshot]):
         if aid not in self._plain:
             if aid not in self._states:
                 raise KeyError(aid)
-            for_use = self._for_use.get(aid)
-            if for_use is not None and for_use.limited_until is None:
-                self._plain[aid] = for_use
-            else:
-                self._plain[aid] = self._states[aid]
+            self._plain[aid] = self._states[aid]
         return self._plain[aid]
 
     def __contains__(self, aid: object) -> bool:
@@ -131,8 +127,8 @@ def snapshot_locked(
     states = engine.snapshots
     snapshots: Mapping[str, UsageSnapshot]
     include_cooldowns = flags.get("include_cooldowns", False)
-    if flags.get("lazy"):
-        snapshots = _SwitchSnapshots(states, include_cooldowns=include_cooldowns)
+    if flags.get("lazy") and not include_cooldowns:
+        snapshots = _SwitchSnapshots(states)
     else:
         show = states.for_use if include_cooldowns else states.__getitem__
         if provider is None:

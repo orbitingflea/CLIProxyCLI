@@ -21,8 +21,17 @@ _LANE_EXP: dict[m.Lane, tuple[float, float]] = {
 _UNKNOWN_TAU7_H = 84.0
 _LOG_FLOOR = log2(1e-6)
 
-# Whether a new lease could start, by client, cwd, provider and quota family.
-CanStart = dict[tuple[str, str | None, m.Provider, str | None, str], bool]
+
+class _StartCache:
+    __slots__ = ("skipped", "usable")
+
+    def __init__(self, skipped: str | None, usable: set[str]) -> None:
+        self.skipped = skipped
+        self.usable = usable
+
+
+# Cached replacement availability, by client, cwd, provider and quota family.
+CanStart = dict[tuple[str, str | None, m.Provider, str | None], _StartCache]
 
 
 class LeaseUsage(NamedTuple):
@@ -320,6 +329,52 @@ def forced_switch(
     return m.ForcedSwitch(*lease.key, lease.lease_epoch, lease.account_id, reason)
 
 
+def _has_replacement(
+    lease: m.Lease,
+    family: str | None,
+    can_start: CanStart,
+    start_pool: m.PoolSnapshot,
+) -> bool:
+    key = (lease.client_name, lease.cwd, lease.provider, family)
+    entry = can_start.get(key)
+    if entry is None:
+        request = m.AcquireRequest(
+            lease.provider, lease.lane, lease.client_name, lease.cwd, lease.model
+        )
+        client = _client(start_pool, lease.client_name)
+        others = replace(
+            start_pool,
+            accounts=tuple(a for a in start_pool.accounts if a.id != lease.account_id),
+        )
+        usable = {c.spec.id for c in _candidates(request, others, client) if c.usable}
+        entry = _StartCache(lease.account_id, usable)
+        can_start[key] = entry
+    elif (
+        entry.skipped is not None
+        and entry.skipped != lease.account_id
+        and not any(aid != lease.account_id for aid in entry.usable)
+    ):
+        skipped = tuple(a for a in start_pool.accounts if a.id == entry.skipped)
+        if skipped:
+            request = m.AcquireRequest(
+                lease.provider,
+                lease.lane,
+                lease.client_name,
+                lease.cwd,
+                lease.model,
+            )
+            client = _client(start_pool, lease.client_name)
+            if any(
+                c.usable
+                for c in _candidates(
+                    request, replace(start_pool, accounts=skipped), client
+                )
+            ):
+                entry.usable.add(entry.skipped)
+        entry.skipped = None
+    return any(aid != lease.account_id for aid in entry.usable)
+
+
 def _switch_reason(
     lease: m.Lease,
     lost: m.ForcedSwitchReason | None,
@@ -336,17 +391,8 @@ def _switch_reason(
         return judged.failure or lost
     if spec.leave_when_used_up:
         return "cutoff_reached"
-    key = (lease.client_name, lease.cwd, lease.provider, family, lease.account_id)
-    if key not in can_start:
-        request = m.AcquireRequest(
-            lease.provider, lease.lane, lease.client_name, lease.cwd, lease.model
-        )
-        client = _client(start_pool, lease.client_name)
-        replacement_pool = replace(
-            start_pool,
-            accounts=tuple(a for a in start_pool.accounts if a.id != lease.account_id),
-        )
-        can_start[key] = any(
-            c.usable for c in _candidates(request, replacement_pool, client)
-        )
-    return "cutoff_reached" if can_start[key] else None
+    return (
+        "cutoff_reached"
+        if _has_replacement(lease, family, can_start, start_pool)
+        else None
+    )
