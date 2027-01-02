@@ -295,7 +295,7 @@ def test_adapters_propagate_emfile_instead_of_turning_it_into_auth_or_refresh_er
         clock=lambda: now,
     )
     monkeypatch.setattr(
-        "cliproxycli.files.read_regular_file",
+        "cliproxycli.providers.claude.read_regular_file",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(emfile),
     )
     with pytest.raises(OSError) as cl_read_exc:

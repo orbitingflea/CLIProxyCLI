@@ -344,7 +344,9 @@ class AgyAdapter(BaseAdapter):
         if expected_who is not None or login_err:
             try:
                 after = self._read_token()
-            except (OSError, ValueError):
+            except (OSError, ValueError) as err:
+                if is_local_resource_error(err):
+                    raise
                 after = None
         if after is not None and after.who != tok.who:
             return None

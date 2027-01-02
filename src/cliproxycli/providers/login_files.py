@@ -9,7 +9,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from cliproxycli._validate import finite, iso_time
-from cliproxycli.files import escape_surrogates, read_regular_file
+from cliproxycli.files import (
+    escape_surrogates,
+    is_local_resource_error,
+    read_regular_file,
+)
 from cliproxycli.providers.base import token_hash
 from cliproxycli.providers.normalize import str_field
 
@@ -125,7 +129,9 @@ def read_codex_auth_state(home: str) -> tuple[CodexAuth | None, bool]:
         raw, _ = read_regular_file(path, follow_symlinks=True)
     except FileNotFoundError:
         return None, True
-    except OSError:
+    except OSError as err:
+        if is_local_resource_error(err):
+            raise
         return None, False
     try:
         doc = _json_object(raw)
