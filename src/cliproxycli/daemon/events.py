@@ -213,7 +213,7 @@ class EventLogger:
 
     def _begin_flush(self) -> list[_RowPayload]:
         with self._queue_lock:
-            if self._qid is None:
+            if self._qid is None or not self._rows:
                 return []
             reply = self._ask_queue_locked("eventlog_take_ready")
             if reply == "none":

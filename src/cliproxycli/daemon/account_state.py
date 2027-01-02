@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
-from collections.abc import Callable, Iterator, MutableMapping
-from dataclasses import replace
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from types import MappingProxyType
 from typing import Literal, NamedTuple, cast
 
@@ -13,6 +11,9 @@ from cliproxycli.model import AccountHealth, QuotaWindows, UsageSnapshot, Window
 from cliproxycli.programs import Program
 
 PROGRAM = Program("cliproxycli-account-state", "CLIPROXYCLI_ACCOUNT_STATE_BIN")
+_EMPTY_WINDOWS = QuotaWindows()
+_EMPTY_FAMILIES: Mapping[str, QuotaWindows] = MappingProxyType({})
+_EMPTY_LIMITS: Mapping[str, float] = MappingProxyType({})
 
 type Question = Literal["poll", "login"]
 type Reach = Literal["nothing", "windows", "quota", "login", "account"]
@@ -39,6 +40,7 @@ class AccountStates(MutableMapping[str, UsageSnapshot]):
         self._max_age = max_age
         self._program = PROGRAM.start()
         self._blanks: dict[str, UsageSnapshot] = {}
+        self._encoded: dict[str, str] = {}
 
     @property
     def program(self):
@@ -105,12 +107,15 @@ class AccountStates(MutableMapping[str, UsageSnapshot]):
         return self._show("show", account_id)
 
     def __setitem__(self, account_id: str, snap: UsageSnapshot) -> None:
-        self._ask("open", _text(account_id), *_answer(snap))
+        encoded = _text(account_id)
+        self._ask("open", encoded, *_answer(snap))
         self._blanks[account_id] = UsageSnapshot(account_id, snap.provider)
+        self._encoded[account_id] = encoded
 
     def __delitem__(self, account_id: str) -> None:
         del self._blanks[account_id]
-        self._ask("close", _text(account_id))
+        encoded = self._encoded.pop(account_id)
+        self._ask("close", encoded)
 
     def __contains__(self, account_id: object) -> bool:
         return account_id in self._blanks
@@ -127,26 +132,47 @@ class AccountStates(MutableMapping[str, UsageSnapshot]):
 
     def _show(self, verb: str, account_id: str) -> UsageSnapshot:
         blank = self._blanks[account_id]
-        words = iter(self._ask(verb, _text(account_id)).split("\t"))
-        health, persistent, detail, read_at = (next(words) for _ in range(4))
+        parts = self._ask(verb, self._encoded[account_id]).split("\t")
+        health, persistent, detail, read_at = parts[0], parts[1], parts[2], parts[3]
         limits: dict[str, float] = {}
-        usage: defaultdict[str, dict[str, WindowUsage]] = defaultdict(dict)
-        for kind in words:
-            family = json.loads(next(words) or '""')
+        usage: dict[str, dict[str, WindowUsage]] = {}
+        idx = 4
+        total = len(parts)
+        while idx < total:
+            kind = parts[idx]
+            raw_family = parts[idx + 1]
+            family = json.loads(raw_family) if raw_family else ""
             if kind == "limit":
-                limits[family] = float(next(words))
+                limits[family] = float(parts[idx + 2])
+                idx += 3
             else:
-                window, used, reset = (next(words) for _ in range(3))
-                usage[family][window] = WindowUsage(float(used), _number(reset))
-        families = {family: QuotaWindows(**use) for family, use in usage.items()}
-        return replace(
-            blank,
+                win_map = usage.get(family)
+                if win_map is None:
+                    win_map = {}
+                    usage[family] = win_map
+                reset = parts[idx + 4]
+                win_map[parts[idx + 2]] = WindowUsage(
+                    float(parts[idx + 3]), float(reset) if reset else None
+                )
+                idx += 5
+        main_win = usage.pop("", None)
+        windows = QuotaWindows(**main_win) if main_win else _EMPTY_WINDOWS
+        families = (
+            MappingProxyType({fam: QuotaWindows(**use) for fam, use in usage.items()})
+            if usage
+            else _EMPTY_FAMILIES
+        )
+        main_limit = limits.pop("", None)
+        family_limits = MappingProxyType(limits) if limits else _EMPTY_LIMITS
+        return UsageSnapshot(
+            account_id=blank.account_id,
+            provider=blank.provider,
             health=cast(AccountHealth, health),
-            read_at=_number(read_at),
-            windows=families.pop("", QuotaWindows()),
-            families=MappingProxyType(families),
-            limited_until=limits.pop("", None),
-            family_limited_until=MappingProxyType(limits),
+            read_at=float(read_at) if read_at else None,
+            windows=windows,
+            families=families,
+            limited_until=main_limit,
+            family_limited_until=family_limits,
             error_detail=json.loads(detail) if detail else None,
             persistent_error=bool(persistent),
         )

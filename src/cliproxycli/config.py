@@ -91,6 +91,7 @@ DEFAULT_DENIED_PATH_PREFIXES: Mapping[Provider, tuple[str, ...]] = MappingProxyT
 )
 
 _EMPTY_STR_MAP: Mapping[str, str] = MappingProxyType({})
+_EMPTY_CLIENT_SPECS: Mapping[str, ClientSpec] = MappingProxyType({})
 
 _POS: tuple[str, Callable[[float], bool]] = ("> 0", lambda v: v > 0.0)
 _UNIT: tuple[str, Callable[[float], bool]] = ("in [0, 1]", lambda v: 0.0 <= v <= 1.0)
@@ -210,15 +211,26 @@ class Config:
     clients: tuple[ClientConfig, ...] = ()
     accounts: tuple[AccountConfig, ...] = ()
     client_timeout_s: float = DEFAULT_CLIENT_TIMEOUT_S
+    _client_specs: Mapping[str, ClientSpec] = field(
+        init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        specs = (
+            MappingProxyType({c.spec.name: c.spec for c in self.clients})
+            if self.clients
+            else _EMPTY_CLIENT_SPECS
+        )
+        object.__setattr__(self, "_client_specs", specs)
 
     @property
     def client_specs(self) -> Mapping[str, ClientSpec]:
         """Secret-free mapping from client name to `ClientSpec`."""
-        return MappingProxyType({c.spec.name: c.spec for c in self.clients})
+        return self._client_specs
 
 
 _DEFAULT_CONFIG = Config()
-_TOP_KEYS = {f.name for f in fields(Config)}
+_TOP_KEYS = {f.name for f in fields(Config) if f.init}
 
 
 def format_base_url(host: str, port: int) -> str:
