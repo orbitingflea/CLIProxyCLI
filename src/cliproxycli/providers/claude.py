@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import math
 import os
@@ -14,7 +15,7 @@ from typing import Any
 
 from cliproxycli._validate import finite
 from cliproxycli.config import AccountConfig, Config
-from cliproxycli.files import atomic_write_json, read_json_object
+from cliproxycli.files import atomic_write_json, read_json_object, read_regular_file
 from cliproxycli.model import Provider, UsageSnapshot
 from cliproxycli.providers._claude_stream import (
     ClaudeStream,
@@ -138,7 +139,7 @@ class ClaudeAdapter(BaseAdapter):
                     )
             now = self._clock()
             fetched = self._snapshot_time()
-            oauth = self._read_oauth()
+            oauth, oauth_cleared = self._read_oauth_state()
             init_acct = (
                 init_reply.get("account") if isinstance(init_reply, dict) else None
             )
@@ -146,7 +147,10 @@ class ClaudeAdapter(BaseAdapter):
             self._set_meta(email=str_field(init_acct, "email"))
             self._set_plan_credits(plan=live_plan, fallback_plan=fallback_plan)
         if reply is None:
-            return self._usage_auth_failure(now, stream, had_oauth, oauth) or unknown
+            return (
+                self._usage_auth_failure(now, stream, had_oauth, oauth_cleared)
+                or unknown
+            )
         if force and fetched is not None and fetched < before:
             _LOG.warning(
                 "account %s: ignoring stale forced Claude usage snapshot",
@@ -156,7 +160,9 @@ class ClaudeAdapter(BaseAdapter):
         read_at = fetched if fetched is not None else now
         snap = normalize_claude_usage(self.account_id, reply, read_at)
         if snap.health == "unknown":
-            return self._usage_auth_failure(now, stream, had_oauth, oauth) or snap
+            return (
+                self._usage_auth_failure(now, stream, had_oauth, oauth_cleared) or snap
+            )
         return snap
 
     def _usage_auth_failure(
@@ -164,11 +170,11 @@ class ClaudeAdapter(BaseAdapter):
         now: float,
         stream: ClaudeStream | None,
         had_oauth: bool,
-        oauth: Mapping[str, Any] | None,
+        oauth_cleared: bool,
     ) -> UsageSnapshot | None:
         if (failed := stream_error_snapshot(self.account_id, now, stream)) is not None:
             return failed[1]
-        if stream is not None and had_oauth and oauth is None:
+        if stream is not None and had_oauth and oauth_cleared:
             return self._login_snap(now, "credentials cleared")
         return None
 
@@ -297,15 +303,30 @@ class ClaudeAdapter(BaseAdapter):
                     proc.wait_for("result", end)
         return parse_probe_lines(self.account_id, at, proc)
 
-    def _read_oauth(self) -> dict[str, Any] | None:
-        oauth = read_json_object(self._cred_path).get("claudeAiOauth")
+    def _read_oauth_state(self) -> tuple[dict[str, Any] | None, bool]:
+        try:
+            raw, _ = read_regular_file(self._cred_path, follow_symlinks=True)
+        except FileNotFoundError:
+            return None, True
+        except OSError:
+            return None, False
+        try:
+            doc = json.loads(raw)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return None, False
+        if not isinstance(doc, dict):
+            return None, False
+        oauth = doc.get("claudeAiOauth")
         if (
             isinstance(oauth, dict)
             and isinstance(oauth.get("accessToken"), str)
             and oauth["accessToken"]
         ):
-            return dict(oauth)
-        return None
+            return dict(oauth), False
+        return None, True
+
+    def _read_oauth(self) -> dict[str, Any] | None:
+        return self._read_oauth_state()[0]
 
     def _snapshot_time(self) -> float | None:
         snap = read_json_object(self._cfg_path).get("cachedUsageUtilization")
