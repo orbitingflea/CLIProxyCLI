@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from collections.abc import Collection
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
+from cliproxycli.daemon.lease_core import HeldLease
 from cliproxycli.daemon.pool_state import (
     AccountRead,
+    IssueFailure,
     cache_access_token_locked,
     learn_locked,
     proxy_token_due_locked,
@@ -29,6 +32,14 @@ from cliproxycli.providers.base import IssuedCredential, LeaseContext
 
 if TYPE_CHECKING:
     from cliproxycli.daemon.pool import PoolEngine
+
+
+class RefreshOutcome(NamedTuple):
+    """Completed credential issue waiting to be applied on the caller thread."""
+
+    read: AccountRead
+    issued: AccountRead
+    cred: IssuedCredential | IssueFailure
 
 
 def release_lease(
@@ -90,20 +101,92 @@ def report_lease(
     return LeaseOpResult("accepted", aid, lease_epoch, switches)
 
 
-def refresh_due_credentials(engine: PoolEngine, now: float) -> None:
-    """Refresh each due account once for all active leases."""
+def _refresh_due_state_locked(
+    engine: PoolEngine,
+    held: HeldLease,
+    now: float,
+    backoff_until: dict[str, tuple[int, float]] | None,
+) -> float | None:
+    aid = held.lease.account_id
+    version = engine.login_versions.get(aid, 0)
+    if backoff_until is not None:
+        cached = backoff_until.get(aid)
+        if cached is not None and cached[0] == version and cached[1] > now:
+            return cached[1]
+    due = refresh_due_locked(engine, held, now, horizon=now)
+    if due is not None and backoff_until is not None:
+        if due > now:
+            backoff_until[aid] = (version, due)
+        else:
+            backoff_until.pop(aid, None)
+    return due
+
+
+def take_due_credentials(
+    engine: PoolEngine,
+    now: float,
+    limit: int | None = None,
+    *,
+    skip: Collection[str] = (),
+    backoff_until: dict[str, tuple[int, float]] | None = None,
+) -> list[AccountRead]:
+    """Take up to `limit` due credential reads for live leases without ticket churn."""
+    if limit is not None and limit <= 0:
+        return []
     with engine.lock:
         now = max(now, engine.now())
-        reads: dict[str, AccountRead] = {}
+        due_reads: list[AccountRead] = []
+        seen: set[str] = set()
         for held in engine.held.values():
             aid = held.lease.account_id
-            if aid in reads:
+            if aid in seen or aid in skip:
                 continue
-            due = refresh_due_locked(engine, held, now, horizon=now)
-            if due is not None and due <= now:
-                reads[aid] = engine.account_read_locked(aid)
-    for read in reads.values():
-        _refresh_credentials(engine, read)
+            due = _refresh_due_state_locked(engine, held, now, backoff_until)
+            if due is None:
+                continue
+            seen.add(aid)
+            if due <= now:
+                due_reads.append(engine.account_read_locked(aid))
+                if limit is not None and len(due_reads) >= limit:
+                    break
+    return due_reads
+
+
+def is_credential_refresh_due(
+    engine: PoolEngine,
+    account_id: str,
+    now: float,
+    *,
+    backoff_until: dict[str, tuple[int, float]] | None = None,
+) -> bool:
+    """Return whether any live lease on `account_id` currently needs a refresh."""
+    with engine.lock:
+        now = max(now, engine.now())
+        return any(
+            held.lease.account_id == account_id
+            and (due := _refresh_due_state_locked(engine, held, now, backoff_until))
+            is not None
+            and due <= now
+            for held in engine.held.values()
+        )
+
+
+def issue_credential_refresh(engine: PoolEngine, read: AccountRead) -> RefreshOutcome:
+    """Issue credentials for `read` without holding the pool lock."""
+    started = read.begin(engine)
+    try:
+        issued, cred = read.issue(engine, LeaseContext())
+    except OSError as err:
+        if not is_local_resource_error(err):
+            raise
+        issued, cred = started, "error"
+    return RefreshOutcome(read, issued, cred)
+
+
+def refresh_due_credentials(engine: PoolEngine, now: float) -> None:
+    """Refresh each due account once for all active leases."""
+    for read in take_due_credentials(engine, now):
+        apply_credential_refresh(engine, issue_credential_refresh(engine, read))
 
 
 def refresh_account(engine: PoolEngine, account_id: str) -> UsageSnapshot:
@@ -115,7 +198,9 @@ def refresh_account(engine: PoolEngine, account_id: str) -> UsageSnapshot:
         record_poll(engine, read, usage, engine.now())
         stored = None
     else:
-        stored = _refresh_credentials(engine, read, usage)
+        stored = apply_credential_refresh(
+            engine, issue_credential_refresh(engine, read), usage
+        )
     if stored is None:
         raise RuntimeError(f"credential refresh failed for account {account_id!r}")
     if stored.provider == "claude" and stored.health in ("healthy", "rate_limited"):
@@ -123,17 +208,14 @@ def refresh_account(engine: PoolEngine, account_id: str) -> UsageSnapshot:
     return stored
 
 
-def _refresh_credentials(
-    engine: PoolEngine, read: AccountRead, usage: UsageSnapshot | None = None
+def apply_credential_refresh(
+    engine: PoolEngine,
+    outcome: RefreshOutcome,
+    usage: UsageSnapshot | None = None,
 ) -> UsageSnapshot | None:
+    """Commit a completed credential refresh outcome onto `engine`."""
+    read, issued, cred = outcome
     aid = read.adapter.account_id
-    started = read.begin(engine)
-    try:
-        issued, cred = read.issue(engine, LeaseContext())
-    except OSError as err:
-        if not is_local_resource_error(err):
-            raise
-        issued, cred = started, "error"
     if cred == "needs_login":
         issued.mark_failure(engine, cred)
         return None
