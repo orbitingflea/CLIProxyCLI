@@ -103,6 +103,22 @@ def test_hook_config_fails_loud_on_malformed_or_explicit_missing(
         resolve_hook_config({"home": str(tmp_path)}, env={})
     assert dir_err.value.error == "hook_config_unreadable"
 
+    hook_json.rmdir()
+    hook_json.symlink_to(tmp_path / "missing-target.json")
+    with pytest.raises(HookError) as sym_err:
+        resolve_hook_config({"home": str(tmp_path)}, env={})
+    assert sym_err.value.error == "hook_config_not_found"
+
+    bad_key = tmp_path / "bad.key"
+    bad_key.write_bytes(b"\xff\xfe")
+    bad_key.chmod(0o600)
+    with pytest.raises(HookError) as key_err:
+        resolve_hook_config(
+            {"home": str(tmp_path / "no-file-home"), "key_file": str(bad_key)},
+            env={},
+        )
+    assert key_err.value.error == "key_file_unreadable"
+
     fresh_home = tmp_path / "no-file-home"
     fresh_home.mkdir()
     cfg = resolve_hook_config(
@@ -339,6 +355,7 @@ def test_doctor_daemon_auth_unreachable_and_exhausted_warnings(tmp_path: Path) -
 
 def test_doctor_proxy_ca_503_and_invalid_pem_via_stub(tmp_path: Path) -> None:
     ca_reply: list[tuple[int, bytes]] = [(503, b'{"error":"proxy_unavailable"}')]
+    usage_status: list[int] = [200]
 
     class _Stub(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args: Any, **kwargs: Any) -> None:
@@ -346,23 +363,26 @@ def test_doctor_proxy_ca_503_and_invalid_pem_via_stub(tmp_path: Path) -> None:
 
         def do_GET(self) -> None:
             if self.path == "/v1/usage":
-                payload = json.dumps(
-                    {
-                        "now": time.time(),
-                        "pool_id": "p1",
-                        "visibility_scope": "full",
-                        "accounts": [
-                            {
-                                "provider": "claude",
-                                "disabled": False,
-                                "health": "healthy",
-                                "limited_until": time.time() + 120.0,
-                                "active_leases": 2,
-                            }
-                        ],
-                    }
-                ).encode("utf-8")
-                self.send_response(200)
+                if usage_status[0] != 200:
+                    payload = b'{"error":"leaked-server-secret"}'
+                else:
+                    payload = json.dumps(
+                        {
+                            "now": time.time(),
+                            "pool_id": "p1",
+                            "visibility_scope": "full",
+                            "accounts": [
+                                {
+                                    "provider": "claude",
+                                    "disabled": False,
+                                    "health": "healthy",
+                                    "limited_until": time.time() + 120.0,
+                                    "active_leases": 2,
+                                }
+                            ],
+                        }
+                    ).encode("utf-8")
+                self.send_response(usage_status[0])
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
@@ -405,6 +425,15 @@ def test_doctor_proxy_ca_503_and_invalid_pem_via_stub(tmp_path: Path) -> None:
             providers=("claude",),
         )
         assert _by_name(rep2)["proxy_ca"]["error"] == "invalid_proxy_ca"
+
+        usage_status[0] = 500
+        rep3 = run_doctor(
+            {"home": str(home), "url": url},
+            env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
+            providers=("claude",),
+        )
+        assert _by_name(rep3)["daemon"]["error"] == "http_500"
+        assert "leaked-server-secret" not in json.dumps(rep3)
     finally:
         server.shutdown()
         server.server_close()
@@ -422,6 +451,12 @@ def test_doctor_usage_semantics_unknown_quota_and_malformed_entry(
         "client_role": "runner",
         "accounts": [
             {"provider": ["bad-unhashable"], "health": "healthy"},
+            {
+                "provider": "claude",
+                "disabled": False,
+                "health": "needs_login",
+                "read_at": None,
+            },
             {
                 "provider": "claude",
                 "disabled": False,
@@ -474,7 +509,7 @@ def test_doctor_usage_semantics_unknown_quota_and_malformed_entry(
         assert dchk["status"] == "warn"
         by_prov = dchk["accounts_by_provider"]
         assert by_prov["claude"]["unknown"] == 1
-        assert by_prov["claude"]["unhealthy"] == 0
+        assert by_prov["claude"]["unhealthy"] == 1
         assert by_prov["claude"]["usable"] == 1
         assert by_prov["codex"]["limited"] == 1
         assert by_prov["codex"]["usable"] == 0

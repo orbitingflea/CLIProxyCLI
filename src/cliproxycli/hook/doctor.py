@@ -316,10 +316,10 @@ def _classify_account(acc: Mapping[str, Any], now_ts: float) -> tuple[str, bool]
         or (cool is not None and cool > now_ts)
     ):
         return "limited", False
+    if health not in ("healthy", "unknown"):
+        return "unhealthy", False
     if health == "unknown" or opt_finite_float(acc.get("read_at")) is None:
         return "unknown", acc.get("leave_when_used_up") is not True
-    if health != "healthy":
-        return "unhealthy", False
     if _account_quota_exhausted(acc, now_ts):
         return "limited", False
     return "healthy", True
@@ -404,9 +404,7 @@ def _check_daemon(
         )
     ms = _ms(t0)
     if status != 200:
-        return client, _http_fail(
-            "daemon", status, ms, error=opt_str(resp.get("error"))
-        )
+        return client, _http_fail("daemon", status, ms)
     accounts = resp.get("accounts")
     if not isinstance(accounts, list):
         return client, _fail(

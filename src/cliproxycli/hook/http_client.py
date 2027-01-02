@@ -60,15 +60,19 @@ class HttpClient:
             headers["Authorization"] = f"Bearer {self._key}"
         if content_type is not None:
             headers["Content-Type"] = content_type
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_s)
+        conn: http.client.HTTPConnection | None = None
         try:
+            conn = http.client.HTTPConnection(
+                self.host, self.port, timeout=self.timeout_s
+            )
             conn.request(method, f"{self.prefix}{path}", body=body, headers=headers)
             resp = conn.getresponse()
             return resp.status, resp.read()
         except (http.client.HTTPException, OSError) as err:
             raise HttpError(str(err)) from err
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     def request_json(
         self, method: str, path: str, body: dict[str, Any] | None = None

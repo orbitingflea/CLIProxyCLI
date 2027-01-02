@@ -98,7 +98,7 @@ def _read_key_file(path: str) -> str:
         with open(os.path.expanduser(path), encoding="utf-8") as stream:
             _require_private(path, stream)
             return stream.read().strip()
-    except OSError as err:
+    except (OSError, UnicodeError) as err:
         raise HookError(
             EXIT_USAGE, "key_file_unreadable", {"detail": str(err)}
         ) from err
@@ -148,7 +148,7 @@ def read_hook_file(host_home: str, env: Mapping[str, str]) -> dict[str, Any]:
                 _require_private(path, stream)
             return doc
     except FileNotFoundError as err:
-        if explicit:
+        if explicit or os.path.islink(path):
             raise HookError(
                 EXIT_USAGE, "hook_config_not_found", {"path": path}
             ) from err
