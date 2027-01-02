@@ -168,13 +168,33 @@ def test_doctor_config_failure_skips_network_and_hides_secrets(
     assert "client key format invalid" in checks2["config"]["summary"]
 
     rc3, out3, _ = _run_doctor_cli(
+        [
+            "--url",
+            f"http://127.0.0.1:8731/gw/{secret}",
+            "--home",
+            str(home),
+            "doctor",
+            "--json",
+            "--offline",
+            "--provider",
+            "claude",
+        ],
+        env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
+    )
+    assert rc3 == 0
+    assert secret not in out3
+    assert _by_name(json.loads(out3))["config"]["details"]["server_origin"] == (
+        "http://127.0.0.1:8731"
+    )
+
+    rc4, out4, _ = _run_doctor_cli(
         ["--key-file", secret, "--home", str(home), "doctor", "--json", "--offline"],
         env={"HOME": str(home), "PATH": ""},
     )
-    assert rc3 == 1
-    assert secret not in out3
+    assert rc4 == 1
+    assert secret not in out4
     assert (
-        _by_name(json.loads(out3))["config"]["details"]["error"]
+        _by_name(json.loads(out4))["config"]["details"]["error"]
         == "key_file_unreadable"
     )
 

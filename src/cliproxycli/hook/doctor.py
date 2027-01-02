@@ -73,6 +73,12 @@ def _validate_proxy_url(proxy_url: str) -> bool:
     return not prefix
 
 
+def _url_origin(url: str) -> str:
+    host, port, _ = parse_base_url(url)
+    fmt_host = f"[{host}]" if ":" in host else host
+    return f"http://{fmt_host}:{port:d}"
+
+
 def _check_config(
     opts: Mapping[str, str], env: Mapping[str, str]
 ) -> tuple[dict[str, Any], HookConfig | None]:
@@ -98,30 +104,25 @@ def _check_config(
             None,
         )
     issues: list[str] = []
+    origin = ""
     try:
-        parse_base_url(cfg.server_url)
+        origin = _url_origin(cfg.server_url)
     except ValueError:
-        issues.append(
-            "invalid server URL (expected http://host[:port][/prefix]"
-            " without credentials or query)"
-        )
+        issues.append("invalid server URL")
     if cfg.proxy_url is not None and not _validate_proxy_url(cfg.proxy_url):
-        issues.append(
-            "invalid proxy URL (expected http://host[:port] or local:PORT"
-            " without credentials or path)"
-        )
+        issues.append("invalid proxy URL")
     if not is_key(cfg.client_key):
         issues.append("client key format invalid (16-4096 visible ASCII chars)")
     if issues:
         return _item("config", "fail", "; ".join(issues)), None
     details: dict[str, Any] = {
-        "server_url": cfg.server_url,
+        "server_origin": origin,
         "containers_root": cfg.containers_root,
         "timeout_s": cfg.timeout_s,
     }
     if cfg.proxy_url is not None:
         details["proxy_url"] = cfg.proxy_url
-    return _item("config", "ok", f"server={cfg.server_url}", details=details), cfg
+    return _item("config", "ok", f"server={origin}", details=details), cfg
 
 
 def _canonical_uuid(raw: Any) -> str | None:
@@ -525,7 +526,7 @@ def run_doctor(
         cfg_item,
         _check_daemon(
             client,
-            cfg.server_url if cfg else "",
+            _url_origin(cfg.server_url) if cfg else "",
             selected,
             skip_msg,
             explicit_providers=explicit_providers,
