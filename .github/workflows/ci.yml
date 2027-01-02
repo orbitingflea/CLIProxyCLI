@@ -26,5 +26,6 @@ jobs:
       - run: ruff check src tests
       - run: black --check src tests
       - run: pyrefly check
+      - run: lint-imports --no-cache
       - run: python -m build
       - run: scripts/test-all.sh

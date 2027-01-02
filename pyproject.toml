@@ -29,7 +29,7 @@ Repository = "https://github.com/orbitingflea/CLIProxyCLI"
 Issues = "https://github.com/orbitingflea/CLIProxyCLI/issues"
 
 [project.optional-dependencies]
-dev = ["black", "pyrefly", "pytest", "ruff"]
+dev = ["black", "import-linter", "pyrefly", "pytest", "ruff"]
 
 [project.scripts]
 cliproxyclid = "cliproxycli.daemon.cli:main"
@@ -70,3 +70,79 @@ testpaths = ["tests"]
 project-includes = ["src", "tests"]
 search-path = ["src", "tests"]
 python-version = "3.12"
+
+[tool.importlinter]
+root_package = "cliproxycli"
+
+[[tool.importlinter.contracts]]
+name = "Top-level runtime applications and subsystems respect architectural layers"
+type = "layers"
+layers = [
+    "cliproxycli.daemon | cliproxycli.hook | cliproxycli.contribute",
+    "cliproxycli.providers | cliproxycli.proxy",
+]
+
+[[tool.importlinter.contracts]]
+name = "Client hook stays isolated from daemon, proxy, providers, and contribute"
+type = "forbidden"
+source_modules = ["cliproxycli.hook"]
+forbidden_modules = [
+    "cliproxycli.daemon",
+    "cliproxycli.proxy",
+    "cliproxycli.providers",
+    "cliproxycli.contribute",
+]
+
+[[tool.importlinter.contracts]]
+name = "Contribute does not import proxy internals"
+type = "forbidden"
+source_modules = ["cliproxycli.contribute"]
+forbidden_modules = ["cliproxycli.proxy"]
+
+[[tool.importlinter.contracts]]
+name = "Shared root modules do not import runtime subpackages"
+type = "forbidden"
+source_modules = [
+    "cliproxycli._config_entries",
+    "cliproxycli._config_features",
+    "cliproxycli._forwarder_shared",
+    "cliproxycli._validate",
+    "cliproxycli.config",
+    "cliproxycli.config_store",
+    "cliproxycli.files",
+    "cliproxycli.model",
+    "cliproxycli.policy",
+    "cliproxycli.programs",
+    "cliproxycli.reset_claims",
+    "cliproxycli.reset_credits",
+    "cliproxycli.telemetry",
+    "cliproxycli.tokens",
+]
+forbidden_modules = [
+    "cliproxycli.daemon",
+    "cliproxycli.hook",
+    "cliproxycli.contribute",
+    "cliproxycli.providers",
+    "cliproxycli.proxy",
+]
+
+[[tool.importlinter.contracts]]
+name = "Pure domain model and policy stay free of config, I/O, and helper modules"
+type = "forbidden"
+source_modules = [
+    "cliproxycli.model",
+    "cliproxycli.policy",
+]
+forbidden_modules = [
+    "cliproxycli._config_entries",
+    "cliproxycli._config_features",
+    "cliproxycli._forwarder_shared",
+    "cliproxycli.config",
+    "cliproxycli.config_store",
+    "cliproxycli.files",
+    "cliproxycli.programs",
+    "cliproxycli.reset_claims",
+    "cliproxycli.reset_credits",
+    "cliproxycli.telemetry",
+    "cliproxycli.tokens",
+]
