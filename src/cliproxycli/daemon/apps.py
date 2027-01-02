@@ -248,7 +248,9 @@ class _Control:
         if scoped is None:
             return json_response(401, {"error": "unauthorized"})
         statuses, visibility_scope = scoped
-        meta = UsageResponseMeta(self._engine.pool_id, visibility_scope)
+        meta = UsageResponseMeta(
+            self._engine.pool_id, visibility_scope, client_role=client.role
+        )
         return json_response(
             200, format_usage_statuses(statuses, self._engine.now(), meta=meta)
         )

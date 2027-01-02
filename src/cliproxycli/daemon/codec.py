@@ -29,6 +29,7 @@ from cliproxycli.model import (
     LANES,
     PROVIDERS,
     AcquireRequest,
+    ClientRole,
     ClientSpec,
     ForcedSwitch,
     Lane,
@@ -274,6 +275,7 @@ class UsageResponseMeta:
 
     pool_id: str
     visibility_scope: VisibilityScope
+    client_role: ClientRole | None = None
 
 
 def format_usage_statuses(
@@ -283,12 +285,15 @@ def format_usage_statuses(
     meta: UsageResponseMeta,
 ) -> dict[str, Any]:
     """Serialize pre-filtered `AccountRuntimeStatus` entries for `/v1/usage`."""
-    return {
+    payload: dict[str, Any] = {
         "now": now,
         "pool_id": meta.pool_id,
         "visibility_scope": meta.visibility_scope,
         "accounts": [_format_account_status(st, now) for st in statuses],
     }
+    if meta.client_role is not None:
+        payload["client_role"] = meta.client_role
+    return payload
 
 
 def format_lease(lease: Lease) -> dict[str, Any]:

@@ -53,6 +53,10 @@ class HttpClient:
         """Send one HTTP/1.1 request and return `(status_code, raw_body)`."""
         headers = {"Accept": accept, "Connection": "close"}
         if self._key:
+            if not self._key.isascii() or any(
+                ord(ch) < 0x20 or ord(ch) == 0x7F for ch in self._key
+            ):
+                raise HttpError("invalid client key")
             headers["Authorization"] = f"Bearer {self._key}"
         if content_type is not None:
             headers["Content-Type"] = content_type

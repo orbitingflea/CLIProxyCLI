@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import socket
+import ssl
 import stat
 import time
 from collections.abc import Mapping, Sequence
@@ -35,6 +36,16 @@ from cliproxycli.hook.state import (
 )
 from cliproxycli.hook.template_sync import check_templates
 from cliproxycli.hook.terminal import BASHRC_SOURCE_LINE, SNIPPET_REL
+from cliproxycli.model import (
+    DEFAULT_FLOOR_5H,
+    DEFAULT_FLOOR_7D,
+    DEFAULT_FLOOR_STEP,
+    FIVE_HOUR_S,
+    NEAR_CUTOFF,
+    SEVEN_DAY_S,
+    RemainingFloor,
+    WindowUsage,
+)
 
 _TCP_PROBE_MAX_TIMEOUT_S = 3.0
 _AUTH_ERRORS = {
@@ -45,10 +56,19 @@ _ACCOUNT_BUCKETS = (
     "total",
     "usable",
     "healthy",
+    "unknown",
     "limited",
     "unhealthy",
     "disabled",
     "active_leases",
+)
+_BAD_SERVER_URL = (
+    "invalid server URL (expected http://host[:port][/prefix] "
+    "without credentials or query)"
+)
+_BAD_PROXY_URL = (
+    "invalid proxy URL (expected http://host[:port] "
+    "without credentials, query, or path, or local:PORT)"
 )
 
 
@@ -57,7 +77,8 @@ class _ConfigState:
     host_home: str
     containers_dir: str
     server_url: str
-    server_url_valid: bool
+    config_ok: bool
+    hook_config_ok: bool
     proxy_url: str | None
     proxy_target: tuple[str, int] | tuple[str, dict[str, int]] | None
     timeout_s: float
@@ -78,6 +99,10 @@ def _ms(t0: float) -> float:
 
 def _issue(error: str, detail: str) -> dict[str, str]:
     return {"error": error, "detail": detail}
+
+
+def _is_valid_client_key(key: str) -> bool:
+    return key.isascii() and not any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in key)
 
 
 def _resolve_timeout(
@@ -111,16 +136,46 @@ def _parse_proxy_target(
         if proxy_url.startswith("local:"):
             base_str = proxy_url.removeprefix("local:")
             if not base_str.isdecimal() or len(base_str) > 5:
-                raise ValueError("expected local:PORT")
+                raise ValueError
             base = int(base_str)
             return ("local", {p: forwarder_port(base, p) for p in providers})
         host, port, prefix = parse_base_url(proxy_url)
         if prefix:
-            raise ValueError("proxy_url must not include a path")
+            raise ValueError
         return (host, port)
-    except ValueError as err:
-        issues.append(_issue("invalid_proxy_url", str(err)))
+    except ValueError:
+        issues.append(_issue("invalid_proxy_url", _BAD_PROXY_URL))
         return None
+
+
+def _inspect_key(
+    opts: Mapping[str, str],
+    env: Mapping[str, str],
+    file_cfg: Mapping[str, Any],
+    issues: list[dict[str, str]],
+) -> tuple[str | None, str]:
+    try:
+        key_source, client_key = resolve_key_info(opts, env, file_cfg)
+    except HookError as err:
+        issues.append(_issue(err.error, str(err.details.get("detail") or err.error)))
+        return None, ""
+    if not client_key:
+        detail = (
+            f"empty client key from {key_source}"
+            if key_source is not None
+            else "configure key in hook.json, CLIPROXYCLI_KEY, or --key-file"
+        )
+        issues.append(_issue("missing_client_key", detail))
+        return key_source, ""
+    if not _is_valid_client_key(client_key):
+        issues.append(
+            _issue(
+                "invalid_client_key",
+                "client key must be printable ASCII without whitespace",
+            )
+        )
+        return key_source, ""
+    return key_source, client_key
 
 
 def _inspect_config(
@@ -135,9 +190,11 @@ def _inspect_config(
     cfg_path, _ = hook_config_path(home, env)
     issues: list[dict[str, str]] = []
     file_cfg: dict[str, Any] = {}
+    hook_config_ok = True
     try:
         file_cfg = read_hook_file(home, env)
     except HookError as err:
+        hook_config_ok = False
         issues.append(_issue(err.error, str(err.details.get("detail") or err.error)))
 
     def pick(opt_key: str, env_key: str, file_key: str) -> str | None:
@@ -147,9 +204,9 @@ def _inspect_config(
     server_url_valid = True
     try:
         parse_base_url(server_url)
-    except ValueError as err:
+    except ValueError:
         server_url_valid = False
-        issues.append(_issue("invalid_server_url", str(err)))
+        issues.append(_issue("invalid_server_url", _BAD_SERVER_URL))
 
     proxy_url = pick("proxy_url", "CLIPROXYCLI_PROXY_URL", "proxy_url")
     proxy_target = _parse_proxy_target(proxy_url, providers, issues)
@@ -158,25 +215,14 @@ def _inspect_config(
         or os.path.join(home, ".agent-containers")
     )
     timeout_s = _resolve_timeout(opts, env, file_cfg, issues)
-    key_source, client_key = None, ""
-    try:
-        key_source, client_key = resolve_key_info(opts, env, file_cfg)
-    except HookError as err:
-        issues.append(_issue(err.error, str(err.details.get("detail") or err.error)))
-    else:
-        if not client_key:
-            detail = (
-                f"empty client key from {key_source}"
-                if key_source is not None
-                else "configure key in hook.json, CLIPROXYCLI_KEY, or --key-file"
-            )
-            issues.append(_issue("missing_client_key", detail))
+    key_source, client_key = _inspect_key(opts, env, file_cfg, issues)
 
     state = _ConfigState(
         home,
         containers_dir,
         server_url,
-        server_url_valid,
+        not issues,
+        hook_config_ok,
         proxy_url,
         proxy_target,
         timeout_s,
@@ -187,8 +233,8 @@ def _inspect_config(
         "fail" if issues else "ok",
         hook_config=cfg_path,
         hook_config_exists=os.path.lexists(cfg_path),
-        server_url=server_url if server_url_valid else None,
-        proxy_url=proxy_url if proxy_target is not None else None,
+        server_url=server_url if (hook_config_ok and server_url_valid) else None,
+        proxy_url=proxy_url if (hook_config_ok and proxy_target is not None) else None,
         containers_dir=containers_dir,
         timeout_s=timeout_s,
         key_source=key_source,
@@ -200,30 +246,104 @@ def _inspect_config(
     return state, check
 
 
+def _parse_floor(raw: Any, default: RemainingFloor) -> RemainingFloor:
+    if not isinstance(raw, dict):
+        return default
+    start = opt_finite_float(raw.get("start"))
+    end = opt_finite_float(raw.get("end"))
+    if start is None or end is None:
+        return default
+    step = opt_finite_float(raw.get("step"))
+    return RemainingFloor(
+        start, end, step if step is not None and step > 0.0 else DEFAULT_FLOOR_STEP
+    )
+
+
+def _windows_exhausted(
+    raw: Any, f5: RemainingFloor, f7: RemainingFloor, now_ts: float
+) -> tuple[bool, bool]:
+    if not isinstance(raw, dict):
+        return False, False
+    has_win = False
+    for key, floor, dur in (
+        ("five_hour", f5, FIVE_HOUR_S),
+        ("seven_day", f7, SEVEN_DAY_S),
+    ):
+        entry = raw.get(key)
+        if not isinstance(entry, dict):
+            continue
+        used = opt_finite_float(entry.get("used_fraction"))
+        if used is None:
+            continue
+        has_win = True
+        win = WindowUsage(used, opt_finite_float(entry.get("reset_at")))
+        if floor.headroom(win, now_ts, dur) == 0.0:
+            return True, True
+    return has_win, False
+
+
+def _account_quota_exhausted(acc: Mapping[str, Any], now_ts: float) -> bool:
+    margin = NEAR_CUTOFF if acc.get("leave_when_used_up") is True else 0.0
+    f5 = _parse_floor(acc.get("remaining_floor_5h"), DEFAULT_FLOOR_5H).shifted(margin)
+    f7 = _parse_floor(acc.get("remaining_floor_7d"), DEFAULT_FLOOR_7D).shifted(margin)
+    has_top, top_exhausted = _windows_exhausted(acc.get("windows"), f5, f7, now_ts)
+    if top_exhausted:
+        return True
+    families = acc.get("families")
+    if has_top or not isinstance(families, dict) or not families:
+        return False
+    fam_limits = acc.get("family_limited_until")
+    fam_map = fam_limits if isinstance(fam_limits, dict) else {}
+    for fam, raw_wins in families.items():
+        lim = opt_finite_float(fam_map.get(fam))
+        if lim is not None and lim > now_ts:
+            continue
+        _, exhausted = _windows_exhausted(raw_wins, f5, f7, now_ts)
+        if not exhausted:
+            return False
+    return True
+
+
+def _classify_account(acc: Mapping[str, Any], now_ts: float) -> tuple[str, bool]:
+    if acc.get("disabled") is True:
+        return "disabled", False
+    health = opt_str(acc.get("health")) or "unknown"
+    lim = opt_finite_float(acc.get("limited_until"))
+    cool = opt_finite_float(acc.get("cooldown_until"))
+    if (
+        health == "rate_limited"
+        or (lim is not None and lim > now_ts)
+        or (cool is not None and cool > now_ts)
+    ):
+        return "limited", False
+    if health == "unknown" or opt_finite_float(acc.get("read_at")) is None:
+        return "unknown", acc.get("leave_when_used_up") is not True
+    if health != "healthy":
+        return "unhealthy", False
+    if _account_quota_exhausted(acc, now_ts):
+        return "limited", False
+    return "healthy", True
+
+
 def _summarize_accounts(
     accounts: Sequence[Any], providers: tuple[str, ...], now_ts: float
 ) -> dict[str, dict[str, int]]:
     summary = {p: dict.fromkeys(_ACCOUNT_BUCKETS, 0) for p in providers}
     for acc in accounts:
-        if not isinstance(acc, dict) or acc.get("provider") not in summary:
+        if not isinstance(acc, dict):
             continue
-        b = summary[acc["provider"]]
+        prov = opt_str(acc.get("provider"))
+        if prov is None or prov not in summary:
+            continue
+        b = summary[prov]
         b["total"] += 1
         active = acc.get("active_leases")
         if isinstance(active, int) and not isinstance(active, bool) and active > 0:
             b["active_leases"] += active
-        if acc.get("disabled"):
-            b["disabled"] += 1
-        elif acc.get("health") != "healthy":
-            b["unhealthy"] += 1
-        else:
-            b["healthy"] += 1
-            lim = opt_finite_float(acc.get("limited_until"))
-            cool = opt_finite_float(acc.get("cooldown_until"))
-            blocked = (lim is not None and lim > now_ts) or (
-                cool is not None and cool > now_ts
-            )
-            b["limited" if blocked else "usable"] += 1
+        bucket, usable = _classify_account(acc, now_ts)
+        b[bucket] += 1
+        if usable:
+            b["usable"] += 1
     return summary
 
 
@@ -242,10 +362,30 @@ def _http_fail(
     return _fail(name, code, msg, http_status=status, latency_ms=latency_ms)
 
 
+def _daemon_warn_detail(
+    by_prov: Mapping[str, Mapping[str, int]], *, explicit_providers: bool
+) -> str | None:
+    if sum(b["total"] for b in by_prov.values()) == 0:
+        return "no accounts visible to this client"
+    notes: list[str] = []
+    if explicit_providers:
+        missing = [p for p, b in by_prov.items() if b["total"] == 0]
+        if missing:
+            notes.append(f"no visible accounts for: {', '.join(missing)}")
+    exhausted = [p for p, b in by_prov.items() if b["total"] > 0 and b["usable"] == 0]
+    if exhausted:
+        notes.append(f"no immediately usable accounts for: {', '.join(exhausted)}")
+    return "; ".join(notes) if notes else None
+
+
 def _check_daemon(
-    state: _ConfigState, providers: tuple[str, ...], *, offline: bool
+    state: _ConfigState,
+    providers: tuple[str, ...],
+    *,
+    offline: bool,
+    explicit_providers: bool,
 ) -> tuple[HttpClient | None, dict[str, Any]]:
-    if offline or not state.server_url_valid or not state.client_key:
+    if offline or not state.config_ok:
         reason = "skipped (--offline)" if offline else "skipped due to config failure"
         return None, _check("daemon", "skip", detail=reason)
     client = HttpClient(
@@ -275,10 +415,20 @@ def _check_daemon(
             "daemon /v1/usage response missing accounts list",
             latency_ms=ms,
         )
+    client_role = opt_str(resp.get("client_role"))
+    if client_role == "usage":
+        return client, _fail(
+            "daemon",
+            "insufficient_role",
+            "client key has role 'usage' and cannot acquire leases "
+            "(requires 'runner' or 'admin')",
+            url=state.server_url,
+            client_role=client_role,
+            latency_ms=ms,
+        )
     by_prov = _summarize_accounts(
         accounts, providers, opt_finite_float(resp.get("now")) or time.time()
     )
-    exhausted = [p for p, b in by_prov.items() if b["total"] > 0 and b["usable"] == 0]
     check = _check(
         "daemon",
         "ok",
@@ -288,14 +438,25 @@ def _check_daemon(
         latency_ms=ms,
         accounts_by_provider=by_prov,
     )
-    if sum(b["total"] for b in by_prov.values()) == 0:
-        check.update(status="warn", detail="no accounts visible to this client")
-    elif exhausted:
-        check.update(
-            status="warn",
-            detail=f"no immediately usable accounts for: {', '.join(exhausted)}",
-        )
+    if client_role is not None:
+        check["client_role"] = client_role
+    if warn := _daemon_warn_detail(by_prov, explicit_providers=explicit_providers):
+        check.update(status="warn", detail=warn)
     return client, check
+
+
+def _is_valid_pem_cert(raw: bytes) -> bool:
+    try:
+        pem = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return False
+    if "PRIVATE KEY" in pem:
+        return False
+    try:
+        der = ssl.PEM_cert_to_DER_cert(pem.strip())
+    except ValueError:
+        return False
+    return bool(der)
 
 
 def _check_proxy_ca(
@@ -332,8 +493,7 @@ def _check_proxy_ca(
                 else f"daemon returned HTTP {status:d} for /v1/ca.pem"
             ),
         )
-    pem = raw.decode("utf-8", errors="ignore")
-    if "-----BEGIN CERTIFICATE-----" not in pem or "PRIVATE KEY" in pem:
+    if not _is_valid_pem_cert(raw):
         return _fail(
             "proxy_ca",
             "invalid_proxy_ca",
@@ -375,7 +535,7 @@ def _probe_forwarder(
             error="forwarder_unreachable",
             detail=(
                 f"unreachable forwarder ports for: {', '.join(unreachable)}; "
-                f"start cliproxycli-forwarder --port {base}"
+                f"start cliproxycli-forwarder --upstream <proxy-url> --port {base}"
             ),
         )
     return check
@@ -384,6 +544,8 @@ def _probe_forwarder(
 def _check_proxy(state: _ConfigState, *, offline: bool) -> dict[str, Any]:
     if offline:
         return _check("proxy", "skip", detail="skipped (--offline)")
+    if not state.hook_config_ok:
+        return _check("proxy", "skip", detail="skipped due to config failure")
     if state.proxy_url is None:
         return _check(
             "proxy",
@@ -414,7 +576,10 @@ def _check_proxy(state: _ConfigState, *, offline: bool) -> dict[str, Any]:
 
 
 def _check_binaries(
-    providers: tuple[str, ...], env: Mapping[str, str]
+    providers: tuple[str, ...],
+    env: Mapping[str, str],
+    *,
+    explicit_providers: bool,
 ) -> dict[str, Any]:
     path_env = env.get("PATH")
     found = {p: shutil.which(p, path=path_env) for p in providers}
@@ -422,16 +587,27 @@ def _check_binaries(
     check = _check("binaries", "ok", providers=found)
     if "agy" in providers:
         check["bwrap"] = bwrap
+    notes: list[str] = []
+    missing = [p for p, path in found.items() if not path]
+    if not any(found.values()):
+        notes.append("no selected provider CLI found on PATH")
+    elif explicit_providers and missing:
+        notes.append(f"missing provider CLI on PATH: {', '.join(missing)}")
     if "agy" in providers and found.get("agy") and not bwrap:
-        check.update(
-            status="warn", detail="bwrap not found (required for agy CLI mode)"
-        )
-    elif not any(found.values()):
-        check.update(status="warn", detail="no selected provider CLI found on PATH")
+        notes.append("bwrap not found (required for agy CLI mode)")
+    if notes:
+        check.update(status="warn", detail="; ".join(notes))
     return check
 
 
 def _check_missing_containers(containers_dir: str) -> dict[str, Any]:
+    if os.path.islink(containers_dir):
+        return _fail(
+            "containers",
+            "invalid_containers_dir",
+            "containers_dir is a broken symlink",
+            path=containers_dir,
+        )
     cur = containers_dir
     while not os.path.lexists(cur) and (parent := os.path.dirname(cur)) != cur:
         cur = parent
@@ -453,7 +629,7 @@ def _check_missing_containers(containers_dir: str) -> dict[str, Any]:
 
 def _check_containers(containers_dir: str) -> dict[str, Any]:
     try:
-        info = os.lstat(containers_dir)
+        info = os.stat(containers_dir)
     except FileNotFoundError:
         return _check_missing_containers(containers_dir)
     except OSError as err:
@@ -464,7 +640,7 @@ def _check_containers(containers_dir: str) -> dict[str, Any]:
         return _fail(
             "containers",
             "invalid_containers_dir",
-            "containers_dir must be a real directory",
+            "containers_dir must be a directory",
             path=containers_dir,
         )
     if not os.access(containers_dir, os.R_OK | os.W_OK | os.X_OK):
@@ -545,13 +721,18 @@ def _check_terminal(host_home: str) -> dict[str, Any]:
         snippet_exists=snippet_exists,
         bashrc_hooked=bashrc_hooked,
     )
-    if snippet_exists != bashrc_hooked:
+    if bashrc_hooked and not snippet_exists:
         check.update(
             status="warn",
             detail=(
-                "partial terminal hook; run `cliproxycli-hook terminal install` "
-                "or `uninstall`"
+                "~/.bashrc sources missing terminal snippet; "
+                "run `cliproxycli-hook terminal install` or `uninstall`"
             ),
+        )
+    elif snippet_exists and not bashrc_hooked:
+        check["detail"] = (
+            "snippet exists but is not sourced from ~/.bashrc "
+            "(if installed with --bashrc, verify that file)"
         )
     elif not installed:
         check["detail"] = (
@@ -569,19 +750,22 @@ def run_doctor(
 ) -> dict[str, Any]:
     """Run read-only, secret-free client diagnostics and return a v1 report."""
     ensure_linux()
+    explicit_providers = bool(providers)
     selected = tuple(dict.fromkeys(providers or PROVIDERS))
     if any(p not in PROVIDERS for p in selected):
         raise HookError(EXIT_USAGE, "invalid_provider", {"supported": list(PROVIDERS)})
     src_env = os.environ if env is None else env
     state, cfg_check = _inspect_config(overrides or {}, src_env, selected)
-    client, daemon_check = _check_daemon(state, selected, offline=offline)
+    client, daemon_check = _check_daemon(
+        state, selected, offline=offline, explicit_providers=explicit_providers
+    )
     containers_check = _check_containers(state.containers_dir)
     checks = [
         cfg_check,
         daemon_check,
         _check_proxy_ca(client, daemon_check, offline=offline),
         _check_proxy(state, offline=offline),
-        _check_binaries(selected, src_env),
+        _check_binaries(selected, src_env, explicit_providers=explicit_providers),
         containers_check,
         _check_templates(
             state.host_home, state.containers_dir, selected, containers_check
