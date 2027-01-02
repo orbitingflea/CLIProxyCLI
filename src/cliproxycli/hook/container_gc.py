@@ -104,9 +104,13 @@ def prune_stale_leases(
     cutoff = now - max_age_s
     removed = 0
     for name, (record, mtime) in scan.stale.items():
+        stale_since = max(
+            mtime,
+            record.expiry if record.expiry is not None else (record.updated_at or 0.0),
+        )
         if (
             mtime <= 0
-            or mtime > cutoff
+            or stale_since > cutoff
             or not record.has_safe_container(containers_root)
         ):
             continue

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import time
 from pathlib import Path
@@ -35,6 +36,33 @@ def _write_aged_lease(
     return path
 
 
+def _seed_codex_lease(
+    root: str,
+    lease_id: str,
+    auth_text: str,
+    expires_at: float,
+    mtime: float | None = None,
+) -> tuple[Path, Path]:
+    cdir = Path(root) / lease_id
+    auth = cdir / "codex" / "auth.json"
+    auth.parent.mkdir(parents=True)
+    auth.write_text(auth_text, encoding="utf-8")
+    record: dict[str, object] = {
+        "lease_id": lease_id,
+        "lease_epoch": 1,
+        "provider": "codex",
+        "container_dir": str(cdir),
+        "host_config_dir": str(cdir / "codex"),
+        "expires_at": expires_at,
+        "local_expires_at": expires_at,
+    }
+    if mtime is None:
+        save_lease_record(root, lease_id, record)
+    else:
+        _write_aged_lease(root, lease_id, record, mtime)
+    return cdir, auth
+
+
 def test_prepare_prunes_old_expired_leases_and_preserves_recent_active_and_nonregular(
     tmp_path: Path,
 ) -> None:
@@ -49,25 +77,9 @@ def test_prepare_prunes_old_expired_leases_and_preserves_recent_active_and_nonre
         now = time.time()
         old_ts = now - DEFAULT_GC_MAX_AGE_S - 600.0
 
-        old_dir = Path(root) / "old-crashed"
-        old_auth = old_dir / "codex" / "auth.json"
-        old_auth.parent.mkdir(parents=True)
-        old_auth.write_text("stale-cred", encoding="utf-8")
-        _write_aged_lease(
-            root,
-            "old-crashed",
-            {
-                "lease_id": "old-crashed",
-                "lease_epoch": 1,
-                "provider": "codex",
-                "container_dir": str(old_dir),
-                "host_config_dir": str(old_dir / "codex"),
-                "expires_at": old_ts,
-                "local_expires_at": old_ts,
-            },
-            old_ts,
+        old_dir, old_auth = _seed_codex_lease(
+            root, "old-crashed", "stale-cred", old_ts, old_ts
         )
-
         _write_aged_lease(
             root,
             "old-missing",
@@ -81,42 +93,14 @@ def test_prepare_prunes_old_expired_leases_and_preserves_recent_active_and_nonre
             },
             old_ts,
         )
-
-        recent_dir = Path(root) / "recent-expired"
-        recent_auth = recent_dir / "codex" / "auth.json"
-        recent_auth.parent.mkdir(parents=True)
-        recent_auth.write_text("recent-cred", encoding="utf-8")
-        save_lease_record(
-            root,
-            "recent-expired",
-            {
-                "lease_id": "recent-expired",
-                "lease_epoch": 1,
-                "provider": "codex",
-                "container_dir": str(recent_dir),
-                "host_config_dir": str(recent_dir / "codex"),
-                "expires_at": now - 60.0,
-                "local_expires_at": now - 60.0,
-            },
+        _, recent_auth = _seed_codex_lease(
+            root, "recent-expired", "recent-cred", now - 60.0
         )
-
-        active_dir = Path(root) / "still-active"
-        active_auth = active_dir / "codex" / "auth.json"
-        active_auth.parent.mkdir(parents=True)
-        active_auth.write_text("live-cred", encoding="utf-8")
-        _write_aged_lease(
-            root,
-            "still-active",
-            {
-                "lease_id": "still-active",
-                "lease_epoch": 1,
-                "provider": "codex",
-                "container_dir": str(active_dir),
-                "host_config_dir": str(active_dir / "codex"),
-                "expires_at": now + 3600.0,
-                "local_expires_at": now + 3600.0,
-            },
-            old_ts,
+        _, long_ttl_auth = _seed_codex_lease(
+            root, "long-ttl-recently-expired", "long-ttl-cred", now - 60.0, old_ts
+        )
+        _, active_auth = _seed_codex_lease(
+            root, "still-active", "live-cred", now + 3600.0, old_ts
         )
 
         leases_dir = Path(root) / LEASES_DIR
@@ -140,6 +124,8 @@ def test_prepare_prunes_old_expired_leases_and_preserves_recent_active_and_nonre
 
             assert load_lease_record(root, "recent-expired") is not None
             assert recent_auth.read_text(encoding="utf-8") == "recent-cred"
+            assert load_lease_record(root, "long-ttl-recently-expired") is not None
+            assert long_ttl_auth.read_text(encoding="utf-8") == "long-ttl-cred"
             assert load_lease_record(root, "still-active") is not None
             assert active_auth.read_text(encoding="utf-8") == "live-cred"
             assert corrupt.exists()
@@ -377,20 +363,18 @@ def test_prune_keeps_lease_on_fs_error_and_deduplicates_cred_clears(
     )
 
     real_clear = hook_state.clear_staged_creds
+    blocked_real = os.path.realpath(blocked / "codex")
     calls: list[str] = []
 
     def _counting_clear(containers_root: str, provider: str, path: str) -> bool:
-        calls.append(os.path.realpath(path))
+        real = os.path.realpath(path)
+        if real == blocked_real:
+            raise OSError(errno.EIO, "transient fs error")
+        calls.append(real)
         return real_clear(containers_root, provider, path)
 
-    os.chmod(blocked, 0o000)
-    try:
-        with patch.object(
-            hook_state, "clear_staged_creds", side_effect=_counting_clear
-        ):
-            cleanup_local_release(root, LeaseOwner("own", 1, None))
-    finally:
-        os.chmod(blocked, 0o700)
+    with patch.object(hook_state, "clear_staged_creds", side_effect=_counting_clear):
+        cleanup_local_release(root, LeaseOwner("own", 1, None))
 
     assert load_lease_record(root, "old-blocked") is not None
     assert blocked_auth.read_text(encoding="utf-8") == "must-stay"
