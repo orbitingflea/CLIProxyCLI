@@ -383,9 +383,9 @@ def link_templates_and_collect_mounts(
     private = {mount_dst, join(root, LEASES_DIR)}
     if options.host_home:
         private |= provider_homes(options.host_home)
-    forbidden = PrivatePaths.covering(private, root)
     tpl = join(root, TEMPLATES_DIR, subdir)
     with templates_lock(root, exclusive=False):
+        forbidden = PrivatePaths.covering(private, root)
         directory = _template_path(tpl, forbidden, os.path.isdir)
         if provider == "codex":
             cfg = (
