@@ -1430,3 +1430,104 @@ def test_terminal_sessions_ignores_vanishing_cwd_marker(
             in_stream=io.StringIO(),
             out_stream=io.StringIO(),
         )
+
+
+def test_titles_for_dir_retains_only_wanted_truncated_titles(tmp_path: Path) -> None:
+    """Title lookup retains only requested sessions truncated to 72 characters."""
+    long_keep = "A" * 200
+    long_later = "B" * 200
+    long_skip = "X" * 2000
+
+    cl_dir = tmp_path / "term-claude-1"
+    (cl_dir / "claude").mkdir(parents=True)
+    (cl_dir / "claude/history.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"sessionId": "skip-1", "display": long_skip}),
+                json.dumps({"sessionId": "keep-1", "display": long_keep}),
+                json.dumps({"sessionId": "keep-1", "display": long_later}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cl_titles = terminal_sessions._titles_for_dir(cl_dir, "claude", {"keep-1"})
+    assert cl_titles == {"keep-1": long_keep[:72]}
+
+    cx_dir = tmp_path / "term-codex-1"
+    (cx_dir / "codex").mkdir(parents=True)
+    (cx_dir / "codex/session_index.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "skip-1", "thread_name": long_skip}),
+                json.dumps({"id": "keep-1", "thread_name": long_keep}),
+                json.dumps({"id": "keep-1", "thread_name": long_later}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cx_titles = terminal_sessions._titles_for_dir(cx_dir, "codex", {"keep-1"})
+    assert cx_titles == {"keep-1": long_later[:72]}
+
+    ag_dir = tmp_path / "term-agy-1"
+    db_path = ag_dir / "gemini/antigravity-cli/conversation_summaries.db"
+    db_path.parent.mkdir(parents=True)
+    with sqlite3.connect(db_path) as con:
+        con.execute(
+            "create table conversation_summaries (conversation_id text, title text)"
+        )
+        con.execute(
+            "insert into conversation_summaries values (?, ?)", ("skip-1", long_skip)
+        )
+        con.execute(
+            "insert into conversation_summaries values (?, ?)", ("keep-1", long_keep)
+        )
+    ag_titles = terminal_sessions._titles_for_dir(ag_dir, "agy", {"keep-1"})
+    assert ag_titles == {"keep-1": long_keep[:72]}
+
+
+def test_choose_resume_last_skips_concurrent_terminal_call_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resume-last skips a container marked `.terminal-call` during discovery."""
+    root = tmp_path / "containers"
+    cwd = tmp_path / "proj"
+    cwd.mkdir()
+
+    interactive = root / "term-claude-interactive"
+    (interactive / "claude/projects/p").mkdir(parents=True)
+    (interactive / ".terminal-cwd").write_bytes(str(cwd).encode())
+    old_id = "11111111-1111-1111-1111-111111111111"
+    old_file = interactive / "claude/projects/p" / f"{old_id}.jsonl"
+    old_file.write_text("{}\n", encoding="utf-8")
+    os.utime(old_file, (1_000, 1_000))
+
+    raced = root / "term-claude-raced"
+    (raced / "claude/projects/p").mkdir(parents=True)
+    (raced / ".terminal-cwd").write_bytes(str(cwd).encode())
+    new_id = "22222222-2222-2222-2222-222222222222"
+    new_file = raced / "claude/projects/p" / f"{new_id}.jsonl"
+    new_file.write_text("{}\n", encoding="utf-8")
+    os.utime(new_file, (2_000, 2_000))
+
+    orig_history = terminal_sessions.history
+
+    def _race_history(
+        directory: Path, provider: str, native_id: str | None = None
+    ) -> dict[str, int]:
+        if directory == raced:
+            (raced / ".terminal-call").write_bytes(b"")
+        return orig_history(directory, provider, native_id)
+
+    monkeypatch.setattr(terminal_sessions, "history", _race_history)
+    chosen = terminal_sessions.choose(
+        root,
+        "claude",
+        terminal_sessions.Invocation(resume="last", cwd=cwd),
+        in_stream=io.StringIO(),
+        out_stream=io.StringIO(),
+    )
+    assert chosen is not None
+    assert chosen.directory == interactive
+    assert chosen.native == old_id
