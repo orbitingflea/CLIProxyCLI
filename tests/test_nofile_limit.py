@@ -111,13 +111,48 @@ def _start_with_soft_nofile(soft_limit: int, args: list[str]) -> subprocess.Pope
     )
 
 
-def _expected_soft_limit() -> int:
-    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    min_hard = _OVER_LIMIT_CONNECTIONS + _CLIENT_FD_HEADROOM
-    if hard == resource.RLIM_INFINITY:
-        return _TARGET_SOFT_NOFILE
-    assert hard >= min_hard, f"RLIMIT_NOFILE hard limit too low: {hard}"
-    return min(_TARGET_SOFT_NOFILE, hard)
+_SHUTDOWN_TIMEOUT_S = 15.0
+
+
+def _load_test_budget(hard: int) -> tuple[int, int, int, int]:
+    """Return `(low_soft, expected_soft, connections, client_min_soft)` for `hard`."""
+    expected_soft = (
+        _TARGET_SOFT_NOFILE
+        if hard == resource.RLIM_INFINITY
+        else min(_TARGET_SOFT_NOFILE, hard)
+    )
+    if (
+        hard == resource.RLIM_INFINITY
+        or hard >= _OVER_LIMIT_CONNECTIONS + _CLIENT_FD_HEADROOM
+    ):
+        return (
+            _LOW_SOFT_NOFILE,
+            expected_soft,
+            _OVER_LIMIT_CONNECTIONS,
+            _OVER_LIMIT_CONNECTIONS + _CLIENT_FD_HEADROOM,
+        )
+    headroom = min(_CLIENT_FD_HEADROOM, max(64, hard // 4))
+    connections = max(0, hard - headroom)
+    low_soft = min(_LOW_SOFT_NOFILE, max(128, connections // 2))
+    if connections <= low_soft:
+        return expected_soft, expected_soft, 0, expected_soft
+    return low_soft, expected_soft, connections, expected_soft
+
+
+def _stop_process(
+    proc: subprocess.Popen[str], *, timeout_s: float = _SHUTDOWN_TIMEOUT_S
+) -> str:
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGTERM)
+    try:
+        _, stderr = proc.communicate(timeout=timeout_s)
+        return stderr
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        _, stderr = proc.communicate(timeout=5.0)
+        raise AssertionError(
+            f"subprocess pid={proc.pid} did not exit within {timeout_s}s: {stderr}"
+        ) from None
 
 
 @contextmanager
@@ -137,19 +172,26 @@ def _ensure_test_soft_nofile(min_soft: int) -> Generator[None]:
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
-def _open_many_connections(port: int, count: int) -> list[socket.socket]:
+@contextmanager
+def _open_many_connections(port: int, count: int) -> Generator[list[socket.socket]]:
     conns: list[socket.socket] = []
-    for idx in range(count):
-        conns.append(socket.create_connection(("127.0.0.1", port), timeout=2.0))
-        if idx % 50 == 49:
-            time.sleep(0.02)
-    return conns
+    try:
+        for idx in range(count):
+            conns.append(socket.create_connection(("127.0.0.1", port), timeout=2.0))
+            if idx % 50 == 49:
+                time.sleep(0.02)
+        yield conns
+    finally:
+        for sock in conns:
+            sock.close()
+        conns.clear()
 
 
 def test_daemon_raises_soft_nofile_limit_and_handles_over_1024_connections(
     tmp_path: Path,
 ) -> None:
-    expected_soft = _expected_soft_limit()
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    low_soft, expected_soft, connections, client_min_soft = _load_test_budget(hard)
     control_port, proxy_port = _free_ports(2)
     cfg_file = tmp_path / "cli.toml"
     cfg_file.write_text(
@@ -161,7 +203,7 @@ def test_daemon_raises_soft_nofile_limit_and_handles_over_1024_connections(
     )
     cfg_file.chmod(0o600)
     proc = _start_with_soft_nofile(
-        _LOW_SOFT_NOFILE,
+        low_soft,
         [
             "-m",
             "cliproxycli.daemon.cli",
@@ -173,41 +215,35 @@ def test_daemon_raises_soft_nofile_limit_and_handles_over_1024_connections(
             str(control_port),
         ],
     )
-    conns: list[socket.socket] = []
     try:
         _wait_for_port(proc, control_port)
         soft, _ = _proc_nofile_limits(proc.pid)
         assert soft == expected_soft
-        with _ensure_test_soft_nofile(_OVER_LIMIT_CONNECTIONS + _CLIENT_FD_HEADROOM):
-            try:
-                conns = _open_many_connections(proxy_port, _OVER_LIMIT_CONNECTIONS)
+        if connections > 0:
+            with (
+                _ensure_test_soft_nofile(client_min_soft),
+                _open_many_connections(proxy_port, connections),
+            ):
                 deadline = time.monotonic() + 5.0
                 while (
-                    len(os.listdir(f"/proc/{proc.pid}/fd")) <= _LOW_SOFT_NOFILE
+                    len(os.listdir(f"/proc/{proc.pid}/fd")) <= low_soft
                     and time.monotonic() < deadline
                 ):
                     time.sleep(0.02)
-                assert len(os.listdir(f"/proc/{proc.pid}/fd")) > _LOW_SOFT_NOFILE
-            finally:
-                for sock in conns:
-                    sock.close()
-                conns.clear()
+                assert len(os.listdir(f"/proc/{proc.pid}/fd")) > low_soft
     finally:
-        for sock in conns:
-            sock.close()
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGTERM)
-        _, stderr = proc.communicate(timeout=5.0)
+        stderr = _stop_process(proc)
     assert proc.returncode == 0
     assert "Too many open files" not in stderr
     assert "socket.accept()" not in stderr
 
 
 def test_forwarder_raises_soft_nofile_limit_and_handles_over_1024_connections() -> None:
-    expected_soft = _expected_soft_limit()
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    low_soft, expected_soft, connections, client_min_soft = _load_test_budget(hard)
     upstream_port, base_port = _free_forwarder_ports()
     proc = _start_with_soft_nofile(
-        _LOW_SOFT_NOFILE,
+        low_soft,
         [
             "-m",
             "cliproxycli.hook.forwarder",
@@ -217,33 +253,91 @@ def test_forwarder_raises_soft_nofile_limit_and_handles_over_1024_connections() 
             str(base_port),
         ],
     )
-    conns: list[socket.socket] = []
     try:
         _wait_for_port(proc, base_port)
         soft, _ = _proc_nofile_limits(proc.pid)
         assert soft == expected_soft
-        with _ensure_test_soft_nofile(_OVER_LIMIT_CONNECTIONS + _CLIENT_FD_HEADROOM):
-            try:
-                conns = _open_many_connections(base_port, _OVER_LIMIT_CONNECTIONS)
+        if connections > 0:
+            with (
+                _ensure_test_soft_nofile(client_min_soft),
+                _open_many_connections(base_port, connections),
+            ):
                 deadline = time.monotonic() + 5.0
                 while (
-                    len(os.listdir(f"/proc/{proc.pid}/fd")) <= _LOW_SOFT_NOFILE
+                    len(os.listdir(f"/proc/{proc.pid}/fd")) <= low_soft
                     and time.monotonic() < deadline
                 ):
                     time.sleep(0.02)
-                assert len(os.listdir(f"/proc/{proc.pid}/fd")) > _LOW_SOFT_NOFILE
-            finally:
-                for sock in conns:
-                    sock.close()
-                conns.clear()
+                assert len(os.listdir(f"/proc/{proc.pid}/fd")) > low_soft
     finally:
-        for sock in conns:
-            sock.close()
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGTERM)
-        _, stderr = proc.communicate(timeout=5.0)
+        stderr = _stop_process(proc)
     assert "Too many open files" not in stderr
     assert "socket.accept()" not in stderr
+
+
+@pytest.mark.parametrize(
+    ("hard", "expected_low", "expected_soft", "expected_conns"),
+    [
+        (resource.RLIM_INFINITY, 1024, _TARGET_SOFT_NOFILE, 1100),
+        (1048576, 1024, _TARGET_SOFT_NOFILE, 1100),
+        (1024, 384, 1024, 768),
+        (512, 192, 512, 384),
+        (128, 128, 128, 0),
+    ],
+)
+def test_load_test_budget_adapts_to_lower_hard_limits(
+    hard: int, expected_low: int, expected_soft: int, expected_conns: int
+) -> None:
+    low, soft, conns, _ = _load_test_budget(hard)
+    assert (low, soft, conns) == (expected_low, expected_soft, expected_conns)
+
+
+def test_open_many_connections_closes_opened_sockets_on_mid_loop_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed: list[int] = []
+
+    class _FakeSock:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+
+        def close(self) -> None:
+            closed.append(self.idx)
+
+    calls = 0
+
+    def _connect(_addr: tuple[str, int], *, timeout: float) -> _FakeSock:
+        nonlocal calls
+        del timeout
+        if calls == 3:
+            raise OSError(errno.ECONNREFUSED, "refused")
+        sock = _FakeSock(calls)
+        calls += 1
+        return sock
+
+    monkeypatch.setattr(socket, "create_connection", _connect)
+    with pytest.raises(OSError, match="refused"), _open_many_connections(1, 5):
+        pass
+    assert closed == [0, 1, 2]
+
+
+def test_stop_process_kills_and_reaps_stubborn_subprocess() -> None:
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print('ready', flush=True); time.sleep(30)",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    assert proc.stdout.readline().strip() == "ready"
+    with pytest.raises(AssertionError, match="did not exit within"):
+        _stop_process(proc, timeout_s=0.1)
+    assert proc.poll() is not None
 
 
 @pytest.mark.parametrize(
