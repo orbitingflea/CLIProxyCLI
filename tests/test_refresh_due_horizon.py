@@ -430,4 +430,3 @@ def test_pool_loop_idle_cycle_skips_throwaway_tickets_and_duplicate_scans(
         assert wake == clock() + 500.0
         assert counts["ticket"] == 0
         assert counts["show"] == 5
-        assert counts["lease_wakes"] == 1

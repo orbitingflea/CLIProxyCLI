@@ -120,21 +120,19 @@ class PoolLoop:
     def _tick(self) -> float | None:
         prune_and_check_switches(self._engine)
         now = self._engine.now()
-        did_work = self._poll_and_refresh(_poll_candidates(self._engine, now))
+        self._poll_and_refresh(_poll_candidates(self._engine, now))
         if self._stop.is_set():
             return None
         now = self._engine.now()
-        if did_work:
-            prune_and_check_switches(self._engine)
+        prune_and_check_switches(self._engine)
         probe_due = self._step_probes(now)
         self._engine.quota_history.record(self._engine, now)
         return probe_due
 
-    def _poll_and_refresh(self, polls: list[AccountRead]) -> bool:
+    def _poll_and_refresh(self, polls: list[AccountRead]) -> None:
         """Warm due credentials and poll due usage concurrently."""
         state = _TickState({read.adapter.account_id: read for read in polls})
         self._dispatch_work(state)
-        did_work = bool(state.in_flight["refresh"] or state.in_flight["poll"])
         while (
             state.in_flight["refresh"] or state.in_flight["poll"]
         ) and not self._closing.is_set():
@@ -155,7 +153,6 @@ class PoolLoop:
                 else "credential refreshes failed"
             )
             raise ExceptionGroup(msg, state.errors)
-        return did_work
 
     def _dispatch_work(self, state: _TickState) -> None:
         if self._stop.is_set():

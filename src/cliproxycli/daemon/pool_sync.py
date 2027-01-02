@@ -66,14 +66,15 @@ def sync_leases(
         seen: set[str] = set()
         wake = False
         for lease in _good_leases(entries):
-            if lease.account_id in seen:
-                continue
             held = engine.held.get(lease.key)
             if held is None:
                 continue
+            aid = held.lease.account_id
+            if aid in seen:
+                continue
             due = refresh_due_locked(engine, held, now, horizon=now)
             if due is not None:
-                seen.add(lease.account_id)
+                seen.add(aid)
                 if due <= now:
                     wake = True
         engine.snapshots.check()
