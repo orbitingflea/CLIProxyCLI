@@ -29,7 +29,7 @@ from cliproxycli.daemon.types import (
     resolve_display_labels,
 )
 from cliproxycli.files import create_file_if_absent, read_regular_file
-from cliproxycli.model import UsageSnapshot, VisibilityScope
+from cliproxycli.model import ClientRole, UsageSnapshot, VisibilityScope
 from cliproxycli.policy import lease_usage
 from cliproxycli.providers import make_adapter
 from cliproxycli.providers.agy import AGY_REFRESH_MARGIN_S
@@ -293,13 +293,23 @@ def build_scoped_account_statuses(
     engine: PoolEngine, client_name: str, client_key: str
 ) -> tuple[list[AccountRuntimeStatus], VisibilityScope] | None:
     """Verify `client_key` and return visible account statuses and visibility scope."""
+    usage = build_client_usage(engine, client_name, client_key)
+    return None if usage is None else (usage[0], usage[1])
+
+
+def build_client_usage(
+    engine: PoolEngine, client_name: str, client_key: str
+) -> tuple[list[AccountRuntimeStatus], VisibilityScope, ClientRole] | None:
+    """Verify `client_key` and return visible statuses, scope, and live client role."""
     now = engine.now()
     with engine.lock:
-        scoped = visible_accounts_locked(engine, client_name, client_key)
-        if scoped is None:
+        client = client_with_key(engine.clients, client_name, client_key)
+        if client is None:
             return None
-        accts, scope = scoped
-        return _build_statuses_locked(engine, now, accts), scope
+        all_accounts = list(engine.accounts.values())
+        visible = [a for a in all_accounts if client.spec.may_see(a.spec)]
+        scope = client.spec.visibility_scope(a.spec for a in all_accounts)
+        return _build_statuses_locked(engine, now, visible), scope, client.role
 
 
 def next_wake_time(engine: PoolEngine, now: float, probe_due: float | None) -> float:

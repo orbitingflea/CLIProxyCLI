@@ -35,7 +35,7 @@ from cliproxycli.daemon.codec import (
     req_epoch,
 )
 from cliproxycli.daemon.pool import PoolEngine
-from cliproxycli.daemon.pool_state import build_scoped_account_statuses
+from cliproxycli.daemon.pool_state import build_client_usage
 from cliproxycli.daemon.quota_history import scoped_history_accounts
 from cliproxycli.daemon.sse import EventHub, connected_frame
 from cliproxycli.model import VisibilityScope
@@ -243,13 +243,13 @@ class _Control:
 
     async def usage(self, _req: Request, client: ClientConfig) -> Response:
         scoped = await asyncio.to_thread(
-            build_scoped_account_statuses, self._engine, client.name, client.key
+            build_client_usage, self._engine, client.name, client.key
         )
         if scoped is None:
             return json_response(401, {"error": "unauthorized"})
-        statuses, visibility_scope = scoped
+        statuses, visibility_scope, live_role = scoped
         meta = UsageResponseMeta(
-            self._engine.pool_id, visibility_scope, client_role=client.role
+            self._engine.pool_id, visibility_scope, client_role=live_role
         )
         return json_response(
             200, format_usage_statuses(statuses, self._engine.now(), meta=meta)

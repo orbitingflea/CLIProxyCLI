@@ -9,12 +9,14 @@ import socket
 import ssl
 import stat
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from cliproxycli._forwarder_shared import forwarder_port, parse_base_url
+from cliproxycli._validate import KEY_RULE, is_key
 from cliproxycli.hook.container import PROVIDERS
 from cliproxycli.hook.container_links import LEASES_DIR
 from cliproxycli.hook.http_client import HttpClient, HttpError
@@ -53,6 +55,15 @@ _ACCOUNT_BUCKETS = (
     "disabled",
     "active_leases",
 )
+_AVAILABILITY_BUCKET = {
+    "available": "healthy",
+    "unread": "unknown",
+    "limited": "limited",
+    "unhealthy": "unhealthy",
+    "disabled": "disabled",
+}
+_VALID_SCOPES = frozenset({"full", "scoped"})
+_VALID_ROLES = frozenset({"runner", "usage", "admin"})
 _BAD_SERVER_URL = (
     "invalid server URL (expected ASCII http://host[:port][/prefix] "
     "without credentials or query)"
@@ -92,8 +103,14 @@ def _issue(error: str, detail: str) -> dict[str, str]:
     return {"error": error, "detail": detail}
 
 
-def _is_valid_client_key(key: str) -> bool:
-    return key.isascii() and not any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in key)
+def _valid_uuid(raw: Any) -> str | None:
+    text = opt_str(raw)
+    if text is None:
+        return None
+    try:
+        return text if str(uuid.UUID(text)) == text else None
+    except ValueError:
+        return None
 
 
 def _resolve_timeout(
@@ -158,13 +175,8 @@ def _inspect_key(
         )
         issues.append(_issue("missing_client_key", detail))
         return key_source, ""
-    if not _is_valid_client_key(client_key):
-        issues.append(
-            _issue(
-                "invalid_client_key",
-                "client key must be printable ASCII without whitespace",
-            )
-        )
+    if not is_key(client_key):
+        issues.append(_issue("invalid_client_key", f"client key must be {KEY_RULE}"))
         return key_source, ""
     return key_source, client_key
 
@@ -240,6 +252,9 @@ def _inspect_config(
 
 
 def _classify_account(acc: Mapping[str, Any], now_ts: float) -> str:
+    avail = opt_str(acc.get("availability"))
+    if avail is not None and avail in _AVAILABILITY_BUCKET:
+        return _AVAILABILITY_BUCKET[avail]
     if acc.get("disabled") is True:
         return "disabled"
     health = opt_str(acc.get("health")) or "unknown"
@@ -358,7 +373,8 @@ def _check_daemon(
             http_status=200,
             latency_ms=ms,
         )
-    client_role = opt_str(resp.get("client_role"))
+    raw_role = opt_str(resp.get("client_role"))
+    client_role = raw_role if raw_role in _VALID_ROLES else None
     if client_role == "usage":
         return client, _fail(
             "daemon",
@@ -372,12 +388,13 @@ def _check_daemon(
     by_prov = _summarize_accounts(
         resp["accounts"], providers, opt_finite_float(resp.get("now")) or time.time()
     )
+    raw_scope = opt_str(resp.get("visibility_scope"))
     check = _check(
         "daemon",
         "ok",
         url=state.server_url,
-        pool_id=opt_str(resp.get("pool_id")),
-        visibility_scope=opt_str(resp.get("visibility_scope")),
+        pool_id=_valid_uuid(resp.get("pool_id")),
+        visibility_scope=raw_scope if raw_scope in _VALID_SCOPES else None,
         latency_ms=ms,
         accounts_by_provider=by_prov,
     )
@@ -393,13 +410,14 @@ def _is_valid_pem_cert(raw: bytes) -> bool:
         pem = raw.decode("ascii")
     except UnicodeDecodeError:
         return False
-    if "PRIVATE KEY" in pem:
+    if "PRIVATE KEY" in pem or "-----BEGIN CERTIFICATE-----" not in pem:
         return False
     try:
-        der = ssl.PEM_cert_to_DER_cert(pem.strip())
-    except ValueError:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(cadata=pem)
+    except (ssl.SSLError, ValueError):
         return False
-    return bool(der)
+    return True
 
 
 def _check_proxy_ca(
@@ -663,15 +681,19 @@ def _check_templates(
 def _check_terminal(host_home: str) -> dict[str, Any]:
     home = Path(host_home)
     snippet, bashrc = home / SNIPPET_REL, home / ".bashrc"
-    snippet_exists, bashrc_hooked = snippet.is_file(), False
-    if bashrc.is_file():
-        try:
-            bashrc_hooked = any(
-                row.rstrip(b"\r\n") == BASHRC_SOURCE_LINE
-                for row in bashrc.read_bytes().splitlines()
-            )
-        except OSError:
-            bashrc_hooked = False
+    try:
+        snippet_exists = snippet.is_file()
+        bashrc_hooked = bashrc.is_file() and any(
+            row.rstrip(b"\r\n") == BASHRC_SOURCE_LINE
+            for row in bashrc.read_bytes().splitlines()
+        )
+    except OSError as err:
+        return _check(
+            "terminal",
+            "warn",
+            installed=False,
+            detail=f"cannot inspect terminal hook: {err}",
+        )
     installed = snippet_exists and bashrc_hooked
     check = _check(
         "terminal",

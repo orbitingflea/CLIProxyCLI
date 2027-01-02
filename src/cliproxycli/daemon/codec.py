@@ -39,6 +39,7 @@ from cliproxycli.model import (
     VisibilityScope,
     WindowUsage,
 )
+from cliproxycli.policy import evaluate_account
 from cliproxycli.providers.base import IssuedCredential
 from cliproxycli.reset_credits import (
     ConsumeResult,
@@ -329,6 +330,25 @@ def format_client_status(
     }
 
 
+def _account_availability(status: AccountRuntimeStatus, now: float) -> str:
+    spec, snap = status.spec, status.snapshot
+    if spec.disabled:
+        return "disabled"
+    if status.cooldown_until is not None and status.cooldown_until > now:
+        return "limited"
+    cand = evaluate_account(spec, snap, None, now, strict_leave=spec.leave_when_used_up)
+    if cand.quota_status == "unhealthy":
+        return "unhealthy"
+    if cand.quota_status in ("rate_limited", "exhausted"):
+        return "limited"
+    if (
+        spec.max_concurrent_leases is not None
+        and status.active_leases >= spec.max_concurrent_leases
+    ):
+        return "limited"
+    return "unread" if cand.quota_status == "unread" else "available"
+
+
 def _format_account_status(status: AccountRuntimeStatus, now: float) -> dict[str, Any]:
     spec, snap = status.spec, status.snapshot
     return {
@@ -341,6 +361,7 @@ def _format_account_status(status: AccountRuntimeStatus, now: float) -> dict[str
         "weight_5h": spec.weight_5h,
         "weight_7d": spec.weight_7d,
         "health": snap.health,
+        "availability": _account_availability(status, now),
         "read_at": snap.read_at,
         "active_load": status.active_load,
         "active_leases": status.active_leases,

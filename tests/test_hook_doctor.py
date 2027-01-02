@@ -19,6 +19,8 @@ from _hook_helpers import HookDaemonSpec, hook_cfg, live_hook_daemon, write_shim
 from test_daemon_server import RUNNER_KEY, USAGE_KEY
 
 from cliproxycli.config import parse_config
+from cliproxycli.daemon.codec import UsageResponseMeta, format_usage_statuses
+from cliproxycli.daemon.types import AccountRuntimeStatus
 from cliproxycli.hook.cli import main as hook_cli_main
 from cliproxycli.hook.doctor import format_doctor_human, run_doctor
 from cliproxycli.hook.forwarder import listeners as forwarder_listeners
@@ -30,6 +32,8 @@ from cliproxycli.hook.state import (
     save_lease_record,
 )
 from cliproxycli.hook.terminal import BASHRC_SOURCE_LINE
+from cliproxycli.model import AccountSpec, QuotaWindows, UsageSnapshot, WindowUsage
+from cliproxycli.providers.base import AccountMeta
 
 _SRC_DIR = str((Path(__file__).resolve().parents[1] / "src").resolve())
 
@@ -422,7 +426,12 @@ def test_doctor_proxy_ca_503_and_invalid_pem_via_stub(tmp_path: Path) -> None:
         assert c1["proxy_ca"]["status"] == "fail"
         assert c1["proxy_ca"]["error"] == "proxy_unavailable"
 
-        ca_reply[0] = (200, b"-----BEGIN CERTIFICATE-----\ntruncated")
+        ca_reply[0] = (
+            200,
+            b"-----BEGIN CERTIFICATE-----\n"
+            b"bm90LWEtcmVhbC14NTA5LWNlcnRpZmljYXRl\n"
+            b"-----END CERTIFICATE-----\n",
+        )
         rep2 = run_doctor(
             {"home": str(home), "url": url},
             env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
@@ -459,9 +468,9 @@ def test_doctor_usage_semantics_unknown_quota_and_malformed_entry(
     now = time.time()
     usage_payload = {
         "now": now,
-        "pool_id": "p2",
-        "visibility_scope": "full",
-        "client_role": "runner",
+        "pool_id": "leaked-not-a-uuid",
+        "visibility_scope": "leaked-scope",
+        "client_role": "leaked-role",
         "accounts": [
             {"provider": ["bad-unhashable"], "health": "healthy"},
             {
@@ -479,7 +488,8 @@ def test_doctor_usage_semantics_unknown_quota_and_malformed_entry(
             {
                 "provider": "codex",
                 "disabled": False,
-                "health": "rate_limited",
+                "health": "healthy",
+                "availability": "limited",
                 "read_at": now - 5.0,
             },
         ],
@@ -515,6 +525,10 @@ def test_doctor_usage_semantics_unknown_quota_and_malformed_entry(
         )
         dchk = _by_name(rep)["daemon"]
         assert dchk["status"] == "warn"
+        assert dchk["pool_id"] is None
+        assert dchk["visibility_scope"] is None
+        assert "client_role" not in dchk
+        assert "leaked-" not in json.dumps(rep)
         by_prov = dchk["accounts_by_provider"]
         assert by_prov["claude"]["unknown"] == 1
         assert by_prov["claude"]["unhealthy"] == 1
@@ -580,6 +594,14 @@ def test_doctor_config_issues_accumulate_without_leaking_secrets(
             "http://127.0.0.1:1", key="newline-secret\r\nX-Bad: 1"
         ).request_bytes("GET", "/v1/usage")
     assert "newline-secret" not in str(hdr_err.value)
+
+    rep_short = run_doctor(
+        {"home": str(home), "url": "http://127.0.0.1:8731/bad\u00e9path"},
+        env={"HOME": str(home), "CLIPROXYCLI_KEY": "too-short", "PATH": ""},
+        offline=True,
+    )
+    short_issues = {item["error"] for item in _by_name(rep_short)["config"]["issues"]}
+    assert {"invalid_server_url", "invalid_client_key"}.issubset(short_issues)
 
     hook_json.write_text("{broken", encoding="utf-8")
     hook_json.chmod(0o600)
@@ -681,7 +703,7 @@ def test_doctor_offline_and_local_checks(tmp_path: Path) -> None:
 
 
 def test_doctor_containers_broken_symlink_fails_and_skips_templates(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
     home.mkdir()
@@ -696,6 +718,17 @@ def test_doctor_containers_broken_symlink_fails_and_skips_templates(
     sym_checks = _by_name(rep_broken_sym)
     assert sym_checks["containers"]["error"] == "invalid_containers_dir"
     assert sym_checks["templates"]["status"] == "skip"
+
+    def _deny(_self: Path) -> bool:
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr(Path, "is_file", _deny)
+    rep_perm = run_doctor(
+        {"home": str(home)},
+        env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
+        offline=True,
+    )
+    assert _by_name(rep_perm)["terminal"]["status"] == "warn"
 
 
 def test_doctor_cli_flags_help_errors_and_lazy_import(tmp_path: Path) -> None:
@@ -741,3 +774,59 @@ def test_doctor_cli_flags_help_errors_and_lazy_import(tmp_path: Path) -> None:
     )
     assert rc4 == 0
     assert json.loads(out4.getvalue())["ok"] is True
+
+
+def test_daemon_usage_availability_reflects_quota_floor_and_capacity() -> None:
+    now = 1_000_000.0
+    exhausted = AccountRuntimeStatus(
+        spec=AccountSpec("cl-ex", "claude"),
+        snapshot=UsageSnapshot(
+            "cl-ex",
+            "claude",
+            "healthy",
+            now - 5.0,
+            QuotaWindows(WindowUsage(0.99, now + 3600.0), None),
+        ),
+        active_load=0.0,
+        active_leases=0,
+        cooldown_until=None,
+        meta=AccountMeta(),
+        display_label="cl-ex",
+    )
+    capped = AccountRuntimeStatus(
+        spec=AccountSpec("cl-cap", "claude", max_concurrent_leases=1),
+        snapshot=UsageSnapshot(
+            "cl-cap",
+            "claude",
+            "healthy",
+            now - 5.0,
+            QuotaWindows(WindowUsage(0.1, now + 3600.0), None),
+        ),
+        active_load=1.0,
+        active_leases=1,
+        cooldown_until=None,
+        meta=AccountMeta(),
+        display_label="cl-cap",
+    )
+    strict_empty = AccountRuntimeStatus(
+        spec=AccountSpec("cl-empty", "claude", leave_when_used_up=True),
+        snapshot=UsageSnapshot("cl-empty", "claude", "healthy", now - 5.0),
+        active_load=0.0,
+        active_leases=0,
+        cooldown_until=None,
+        meta=AccountMeta(),
+        display_label="cl-empty",
+    )
+    payload = format_usage_statuses(
+        [exhausted, capped, strict_empty],
+        now,
+        meta=UsageResponseMeta(
+            "00000000-0000-4000-8000-000000000001", "full", client_role="runner"
+        ),
+    )
+    by_id = {a["id"]: a["availability"] for a in payload["accounts"]}
+    assert by_id == {
+        "cl-ex": "limited",
+        "cl-cap": "limited",
+        "cl-empty": "unhealthy",
+    }
