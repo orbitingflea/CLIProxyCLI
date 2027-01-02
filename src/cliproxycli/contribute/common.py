@@ -139,17 +139,24 @@ class LoginProcess(ABC):
         self.ready = threading.Event()
         self._stop_lock = threading.RLock()
         argv, env = self._command(settings, home)
-        self.process = subprocess.Popen(
-            argv,
-            cwd=home,
-            env=env,
-            stdin=self.stdin,
-            stdout=subprocess.PIPE,
-            stderr=self.stderr,
-            start_new_session=True,
-        )
+        try:
+            self.process = subprocess.Popen(
+                argv,
+                cwd=home,
+                env=env,
+                stdin=self.stdin,
+                stdout=subprocess.PIPE,
+                stderr=self.stderr,
+                start_new_session=True,
+            )
+        except BaseException:
+            self._cleanup_command()
+            raise
         self.reader = threading.Thread(target=self.drain, daemon=True)
         self.reader.start()
+
+    def _cleanup_command(self) -> None:
+        return None
 
     @abstractmethod
     def _command(

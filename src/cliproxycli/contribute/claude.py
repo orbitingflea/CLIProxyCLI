@@ -8,6 +8,7 @@ import secrets
 import select
 import subprocess
 from pathlib import Path
+from typing import IO
 from urllib.parse import quote_plus, unquote_plus, urlsplit
 
 from cliproxycli.contribute.claude_home import (
@@ -66,6 +67,7 @@ class ClaudeLogin(CodeLogin):
     provider = "claude"
     link = CLAUDE_AUTH_URL
     stderr = subprocess.DEVNULL
+    browser: IO[bytes] | None = None
 
     def _command(
         self, settings: Settings, home: Path
@@ -88,14 +90,19 @@ class ClaudeLogin(CodeLogin):
         self.browser = os.fdopen(os.open(pipe, os.O_RDONLY | os.O_NONBLOCK), "rb")
         return argv, env
 
-    def stop(self) -> None:
-        super().stop()
-        self.browser.close()
+    def _cleanup_command(self) -> None:
+        if self.browser is not None:
+            self.browser.close()
         for name in ("browser", "browser.pipe"):
             (self.home / name).unlink(missing_ok=True)
 
+    def stop(self) -> None:
+        super().stop()
+        self._cleanup_command()
+
     def _browser_link(self) -> bytes:
         assert self.process.stdout is not None
+        assert self.browser is not None
         events = select.poll()
         events.register(self.browser, select.POLLIN)
         events.register(self.process.stdout, select.POLLHUP)

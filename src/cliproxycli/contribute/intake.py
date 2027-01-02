@@ -165,12 +165,14 @@ class Intake:
             if login is not None:
                 login.stop()
             self.discard(nonce, tx)
+            tx.cleanup()
             LOG.error("add-account %s start: %s", tx.provider, error_text(err))
             raise RuntimeError("login unavailable") from None
         except BaseException:
             if login is not None:
                 login.stop()
             self.discard(nonce, tx)
+            tx.cleanup()
             raise
 
     def lookup(
