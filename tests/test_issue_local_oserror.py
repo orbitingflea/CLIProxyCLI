@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -24,12 +25,13 @@ from test_daemon_pool import (
 from cliproxycli.config import AccountConfig, parse_config
 from cliproxycli.daemon import CLIProxyDaemon, DaemonOptions, PoolEngine, PoolOptions
 from cliproxycli.daemon.pool_ops import refresh_due_credentials
+from cliproxycli.daemon.pool_state import next_wake_time
 from cliproxycli.daemon.types import PoolEvent, SyncItem
 from cliproxycli.files import read_regular_file as _real_read_regular_file
 from cliproxycli.model import AccountSpec, AcquireRequest, ForcedSwitch
 from cliproxycli.providers.agy import TOKEN_FILE as AGY_TOKEN_FILE
 from cliproxycli.providers.agy import AgyAdapter
-from cliproxycli.providers.base import IssuedCredential, LeaseContext
+from cliproxycli.providers.base import LIMITED, IssuedCredential, LeaseContext
 from cliproxycli.providers.claude import ClaudeAdapter
 from cliproxycli.providers.codex import CodexAdapter
 from cliproxycli.proxy.types import ProxyLeaseContext
@@ -222,6 +224,12 @@ def test_sync_and_background_refresh_preserve_account_and_leases_on_emfile(
         assert not [e for e in events if isinstance(e, ForcedSwitch)]
         assert fakes["ag-2"].issue_calls == ag2_before + 1
         assert "ag-2" in eng.token_cache
+        with eng.lock:
+            login_due = eng.snapshots.login_due("ag-1")
+            eng.cfg = replace(eng.cfg, poll_interval_s=300.0)
+        assert login_due > clock()
+        wake = next_wake_time(eng, clock(), None)
+        assert wake == login_due
 
 
 def test_acquire_local_oserror_persists_request_seq_and_records_select_event(
@@ -257,13 +265,43 @@ def test_acquire_local_oserror_persists_request_seq_and_records_select_event(
             for ev in select_events
         )
 
-    with closing(PoolEngine(cfg, options=PoolOptions(SIGN_KEY, clock=clock))) as eng2:
-        _install_fakes(eng2, clock)
-        eng2.tick()
-        older = eng2.acquire(
-            "px", "seq-1", AcquireRequest("agy", "long", "px", request_seq=4)
-        )
-        assert not older.ok
+        with closing(
+            PoolEngine(cfg, options=PoolOptions(SIGN_KEY, clock=clock))
+        ) as eng2:
+            _install_fakes(eng2, clock)
+            eng2.tick()
+            older = eng2.acquire(
+                "px", "seq-1", AcquireRequest("agy", "long", "px", request_seq=4)
+            )
+            assert not older.ok
+
+
+def test_agy_finish_probe_preserves_rate_limit_cooldown_on_usage_emfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_750_000_000.0
+    agy_home = tmp_path / "agy-home"
+    agy_home.mkdir(mode=0o700)
+    agy = AgyAdapter(
+        AccountConfig(AccountSpec("ag", "agy"), str(agy_home)),
+        parse_config({}),
+        clock=lambda: now,
+    )
+    monkeypatch.setattr(
+        agy,
+        "_run_usage_read",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            OSError(errno.EMFILE, os.strerror(errno.EMFILE), "/private/agy")
+        ),
+    )
+    outcome, snap, why = agy._finish_probe(
+        (LIMITED, "rate limited"), now, ("gemini-3-pro", "gemini-pro"), "who-1"
+    )
+    assert outcome == LIMITED
+    assert why == "rate limited"
+    assert snap is not None
+    assert snap.family_limited_until.get("gemini") is not None
+    assert snap.family_limited_until["gemini"] > now
 
 
 def test_non_resource_oserror_still_marks_account_error_and_logs_errno(

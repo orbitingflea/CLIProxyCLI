@@ -103,11 +103,7 @@ def refresh_due_credentials(engine: PoolEngine, now: float) -> None:
             if due is not None and due <= now:
                 reads[aid] = engine.account_read_locked(aid)
     for read in reads.values():
-        try:
-            _refresh_credentials(engine, read)
-        except OSError as err:
-            if not is_local_resource_error(err):
-                raise
+        _refresh_credentials(engine, read)
 
 
 def refresh_account(engine: PoolEngine, account_id: str) -> UsageSnapshot:
@@ -131,7 +127,13 @@ def _refresh_credentials(
     engine: PoolEngine, read: AccountRead, usage: UsageSnapshot | None = None
 ) -> UsageSnapshot | None:
     aid = read.adapter.account_id
-    issued, cred = read.issue(engine, LeaseContext())
+    started = read.begin(engine)
+    try:
+        issued, cred = read.issue(engine, LeaseContext())
+    except OSError as err:
+        if not is_local_resource_error(err):
+            raise
+        issued, cred = started, "error"
     if cred == "needs_login":
         issued.mark_failure(engine, cred)
         return None

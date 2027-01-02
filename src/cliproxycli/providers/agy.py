@@ -19,6 +19,7 @@ from typing import Any
 from cliproxycli.config import AccountConfig, Config
 from cliproxycli.files import (
     atomic_write_bytes,
+    format_os_error,
     is_local_resource_error,
     read_regular_file,
 )
@@ -280,6 +281,14 @@ class AgyAdapter(BaseAdapter):
         except RefreshError as err:
             if outcome == OK:
                 return LOGIN, self._login_snap(at, str(err)), str(err)
+        except OSError as err:
+            if not is_local_resource_error(err):
+                raise
+            _LOG.warning(
+                "account %s: probe usage refresh failed (%s)",
+                self.account_id,
+                format_os_error(err),
+            )
         parsed: UsageSnapshot | None = None
         if read is not None:
             self._record_usage(read)
