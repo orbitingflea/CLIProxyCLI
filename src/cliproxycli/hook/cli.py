@@ -177,9 +177,12 @@ def _dispatch(
             "usage: cliproxycli-hook [--url URL] [--proxy-url URL|local:PORT]"
             " [--key-file FILE] [--containers-dir DIR] [--home HOME]"
             " [--timeout-s SECONDS]"
-            " {prepare|watch|release|exec|gc|templates|terminal}\n"
+            " {prepare|watch|release|exec|gc|templates|terminal|doctor}\n"
         )
         return 0
+    if sub == "doctor":
+        doctor_mod = importlib.import_module("cliproxycli.hook.doctor")
+        return int(doctor_mod.run_doctor_cli(opts, rest, stdout, env))
     if sub == "terminal":
         term_mod = importlib.import_module("cliproxycli.hook.terminal")
         return int(term_mod.run_terminal(opts, rest, streams, env))

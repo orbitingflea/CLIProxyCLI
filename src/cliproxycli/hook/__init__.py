@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from cliproxycli.hook.cli import main
+    from cliproxycli.hook.doctor import run_doctor
     from cliproxycli.hook.exec_cmd import run_exec
     from cliproxycli.hook.protocol import prepare, release, run_gc
     from cliproxycli.hook.state import HookConfig, HookError, resolve_hook_config
@@ -22,6 +23,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "prepare": "cliproxycli.hook.protocol",
     "release": "cliproxycli.hook.protocol",
     "resolve_hook_config": "cliproxycli.hook.state",
+    "run_doctor": "cliproxycli.hook.doctor",
     "run_exec": "cliproxycli.hook.exec_cmd",
     "run_gc": "cliproxycli.hook.protocol",
     "sync_templates": "cliproxycli.hook.template_sync",
@@ -46,6 +48,7 @@ __all__ = [
     "prepare",
     "release",
     "resolve_hook_config",
+    "run_doctor",
     "run_exec",
     "run_gc",
     "sync_templates",
