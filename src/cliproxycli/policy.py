@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import random
 from collections.abc import Iterable
+from dataclasses import replace
 from itertools import accumulate
 from math import exp2, log2
 from typing import NamedTuple
@@ -305,12 +306,15 @@ def forced_switch(
     lost: m.ForcedSwitchReason | None,
     pool: m.PoolSnapshot,
     can_start: CanStart,
+    *,
+    start_pool: m.PoolSnapshot | None = None,
 ) -> m.ForcedSwitch | None:
     """Return the switch that a live `lease` needs now. `lost` is its lost reason.
 
     `can_start` keeps answers for the next leases that are checked with this `pool`.
+    When `start_pool` is given, replacement availability is evaluated against it.
     """
-    reason = _switch_reason(lease, lost, pool, can_start)
+    reason = _switch_reason(lease, lost, pool, can_start, start_pool or pool)
     if reason is None:
         return None
     return m.ForcedSwitch(*lease.key, lease.lease_epoch, lease.account_id, reason)
@@ -321,6 +325,7 @@ def _switch_reason(
     lost: m.ForcedSwitchReason | None,
     pool: m.PoolSnapshot,
     can_start: CanStart,
+    start_pool: m.PoolSnapshot,
 ) -> m.ForcedSwitchReason | None:
     if lost in ("client_revoked", "account_removed"):
         return lost
@@ -336,6 +341,12 @@ def _switch_reason(
         request = m.AcquireRequest(
             lease.provider, lease.lane, lease.client_name, lease.cwd, lease.model
         )
-        client = _client(pool, lease.client_name)
-        can_start[key] = any(c.usable for c in _candidates(request, pool, client))
+        client = _client(start_pool, lease.client_name)
+        replacement_pool = replace(
+            start_pool,
+            accounts=tuple(a for a in start_pool.accounts if a.id != lease.account_id),
+        )
+        can_start[key] = any(
+            c.usable for c in _candidates(request, replacement_pool, client)
+        )
     return "cutoff_reached" if can_start[key] else None

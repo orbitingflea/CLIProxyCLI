@@ -58,17 +58,23 @@ def _log_acker_locked(engine: PoolEngine) -> Callable[[int], None]:
 class _SwitchSnapshots(Mapping[str, UsageSnapshot]):
     """Read each account at most once during one locked switch evaluation."""
 
-    def __init__(self, states: AccountStates) -> None:
+    def __init__(
+        self, states: AccountStates, *, include_cooldowns: bool = False
+    ) -> None:
         states.check()
         self._states = states
+        self._include_cooldowns = include_cooldowns
         self._read: dict[str, UsageSnapshot] = {}
 
     def __getitem__(self, aid: str) -> UsageSnapshot:
         if aid not in self._read:
-            snap = self._states.get(aid)
-            if snap is None:
+            if aid not in self._states:
                 raise KeyError(aid)
-            self._read[aid] = snap
+            self._read[aid] = (
+                self._states.for_use(aid)
+                if self._include_cooldowns
+                else self._states[aid]
+            )
         return self._read[aid]
 
     def __contains__(self, aid: object) -> bool:
@@ -98,8 +104,8 @@ def snapshot_locked(
     states = engine.snapshots
     snapshots: Mapping[str, UsageSnapshot]
     include_cooldowns = flags.get("include_cooldowns", False)
-    if flags.get("lazy") and not include_cooldowns:
-        snapshots = _SwitchSnapshots(states)
+    if flags.get("lazy"):
+        snapshots = _SwitchSnapshots(states, include_cooldowns=include_cooldowns)
     else:
         show = states.for_use if include_cooldowns else states.__getitem__
         if provider is None:
@@ -288,12 +294,16 @@ def find_switches_locked(
     """Return the switches that the leases of `group` need now."""
     found: dict[tuple[str, str], ForcedSwitch] = {}
     can_start: CanStart = {}
+    start_pool = replace(
+        pool,
+        snapshots=_SwitchSnapshots(engine.snapshots, include_cooldowns=True),
+    )
     for held in group:
         lease = held.lease
         if lease.expires_at <= pool.now:
             continue
         lost = lost_reason_locked(engine, held)
-        sw = forced_switch(lease, lost, pool, can_start)
+        sw = forced_switch(lease, lost, pool, can_start, start_pool=start_pool)
         leave_by = engine.lease_core.records[lease.key].leave_by
         if sw is None and leave_by is not None:
             reason = held.reason or "scope_changed"
