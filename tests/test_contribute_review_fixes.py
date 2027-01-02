@@ -8,6 +8,7 @@ import logging
 import os
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -323,3 +324,59 @@ def test_claude_finish_handles_broken_pipe_cleanly(
             assert not caplog.records
         finally:
             intake.close()
+
+
+def test_intake_start_close_race_cleans_pending_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing Intake while start() creates a pending home leaves no .pending-* dir."""
+    with scratch_dir("race-") as name:
+        root = Path(name)
+        url = BASE_URL + "&scope=user:profile+user:inference"
+        runner = f"import sys; print({url!r}, flush=True); sys.stdin.readline()"
+        settings = make_test_settings(root, login_argv=(sys.executable, "-c", runner))
+        intake = Intake(settings)
+        nonce = intake.issue("g@example.invalid", "test.invalid")
+        orig_new_pending = intake.registry.new_pending
+        closed_once = False
+
+        def _closing_new_pending() -> Path:
+            nonlocal closed_once
+            if not closed_once:
+                closed_once = True
+                intake.close()
+            return orig_new_pending()
+
+        monkeypatch.setattr(intake.registry, "new_pending", _closing_new_pending)
+        try:
+            with pytest.raises(RuntimeError, match="login unavailable"):
+                intake.start(nonce, "g@example.invalid", "test.invalid", ClaudeLogin)
+            assert list(intake.registry.accounts.glob(".pending-*")) == []
+        finally:
+            intake.close()
+
+
+def test_claude_login_popen_failure_cleans_browser_fifo_and_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Popen failure in ClaudeLogin closes its FIFO fd and removes helper files."""
+    home = tmp_path / "pending/home"
+    pipe = home / "browser.pipe"
+    settings = make_test_settings(tmp_path)
+
+    def _fail_popen(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(subprocess, "Popen", _fail_popen)
+    with pytest.raises(OSError, match="spawn failed"):
+        ClaudeLogin(settings, home)
+
+    assert not (home / "browser").exists()
+    assert not pipe.exists()
+    open_targets: list[str] = []
+    for fd_entry in Path("/proc/self/fd").iterdir():
+        try:
+            open_targets.append(os.readlink(fd_entry))
+        except OSError:
+            continue
+    assert str(pipe) not in open_targets
