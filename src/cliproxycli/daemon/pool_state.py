@@ -333,6 +333,7 @@ def next_wake_time(engine: PoolEngine, now: float, probe_due: float | None) -> f
         for aid, acct in engine.accounts.items():
             if not acct.spec.disabled:
                 earliest = min(earliest, engine.snapshots.poll_due(aid, ttl))
+        seen_refresh: set[str] = set()
         for key, held in engine.held.items():
             lease = held.lease
             if lease.expires_at > now:
@@ -340,12 +341,17 @@ def next_wake_time(engine: PoolEngine, now: float, probe_due: float | None) -> f
             leave_by = engine.lease_core.records[key].leave_by_s
             if leave_by is not None:
                 earliest = min(earliest, leave_by)
+            if lease.account_id in seen_refresh:
+                continue
             if (
                 refresh := refresh_due_locked(
                     engine, held, checked_at, horizon=earliest, inclusive=False
                 )
-            ) is not None and refresh > now:
-                earliest = min(earliest, refresh)
+            ) is not None:
+                seen_refresh.add(lease.account_id)
+                if refresh > now:
+                    earliest = min(earliest, refresh)
+        engine.snapshots.check()
         hist_cfg = engine.cfg.history
         has_accounts = bool(engine.accounts)
     if hist_cfg.enabled and has_accounts:
@@ -382,7 +388,7 @@ def refresh_due_locked(
     if snap is None:
         engine.snapshots.check()
         return None
-    if snap.shut_out or lease_use_locked(engine, held, now) is None:
+    if snap.shut_out or lease_use_locked(engine, held, now, snapshot=snap) is None:
         return None
     return max(due, engine.snapshots.login_due(aid))
 

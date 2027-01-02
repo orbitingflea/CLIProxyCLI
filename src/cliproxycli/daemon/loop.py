@@ -115,20 +115,26 @@ class PoolLoop:
 
     def tick(self) -> None:
         """Execute one synchronous poll, refresh, switch-check, and probe pass."""
-        prune_and_check_switches(self._engine)
-        now = self._engine.now()
-        self._poll_and_refresh(_poll_candidates(self._engine, now))
-        if self._stop.is_set():
-            return
-        now = self._engine.now()
-        prune_and_check_switches(self._engine)
-        self._step_probes(now)
-        self._engine.quota_history.record(self._engine, now)
+        self._tick()
 
-    def _poll_and_refresh(self, polls: list[AccountRead]) -> None:
+    def _tick(self) -> float | None:
+        prune_and_check_switches(self._engine)
+        now = self._engine.now()
+        did_work = self._poll_and_refresh(_poll_candidates(self._engine, now))
+        if self._stop.is_set():
+            return None
+        now = self._engine.now()
+        if did_work:
+            prune_and_check_switches(self._engine)
+        probe_due = self._step_probes(now)
+        self._engine.quota_history.record(self._engine, now)
+        return probe_due
+
+    def _poll_and_refresh(self, polls: list[AccountRead]) -> bool:
         """Warm due credentials and poll due usage concurrently."""
         state = _TickState({read.adapter.account_id: read for read in polls})
         self._dispatch_work(state)
+        did_work = bool(state.in_flight["refresh"] or state.in_flight["poll"])
         while (
             state.in_flight["refresh"] or state.in_flight["poll"]
         ) and not self._closing.is_set():
@@ -149,6 +155,7 @@ class PoolLoop:
                 else "credential refreshes failed"
             )
             raise ExceptionGroup(msg, state.errors)
+        return did_work
 
     def _dispatch_work(self, state: _TickState) -> None:
         if self._stop.is_set():
@@ -261,7 +268,7 @@ class PoolLoop:
                     return
                 self._wake.clear()
             try:
-                self.tick()
+                probe_due = self._tick()
             except Exception:
                 _logger.exception("pool loop tick failed")
                 timeout = 1.0
@@ -269,7 +276,6 @@ class PoolLoop:
                 if self._stop.is_set():
                     continue
                 now = self._engine.now()
-                probe_due = self._earliest_probe_due(now)
                 target = next_wake_time(self._engine, now, probe_due)
                 timeout = max(0.05, target - now)
             self._wake.wait(timeout=timeout)
@@ -328,25 +334,24 @@ class PoolLoop:
             record_probe(self._engine, read, snap, self._engine.now(), look)
         return ProbeResult(key, at, outcome, why, model)
 
-    def _step_probes(self, now: float) -> None:
-        cfg = self._engine.config
-        sched = self._sync_scheduler(cfg)
-        if sched is None:
-            return
-        sched.step(self._build_targets(cfg), now)
-
-    def _earliest_probe_due(self, now: float) -> float | None:
+    def _step_probes(self, now: float) -> float | None:
         cfg = self._engine.config
         sched = self._sync_scheduler(cfg)
         if sched is None:
             return None
-        return sched.next_due(self._build_targets(cfg), now)
+        targets = self._build_targets(cfg)
+        sched.step(targets, now)
+        return sched.next_due(targets, now)
+
+
+def _account_read_without_ticket_locked(engine: PoolEngine, aid: str) -> AccountRead:
+    return AccountRead(engine.adapters[aid], engine.login_versions[aid], "")
 
 
 def _poll_candidates(engine: PoolEngine, now: float) -> list[AccountRead]:
     with engine.lock:
         return [
-            engine.account_read_locked(aid)
+            _account_read_without_ticket_locked(engine, aid)
             for aid, acct in engine.accounts.items()
             if not acct.spec.disabled
             and engine.snapshots.poll_due(aid, engine.cfg.usage_ttl_s) <= now
@@ -356,7 +361,7 @@ def _poll_candidates(engine: PoolEngine, now: float) -> list[AccountRead]:
 def _probe_candidates(engine: PoolEngine) -> list[AccountRead]:
     with engine.lock:
         return [
-            engine.account_read_locked(aid)
+            _account_read_without_ticket_locked(engine, aid)
             for aid, acct in engine.accounts.items()
             if not acct.spec.disabled and not engine.snapshots[aid].shut_out
         ]

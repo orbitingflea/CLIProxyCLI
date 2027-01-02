@@ -12,6 +12,7 @@ import pytest
 from test_daemon_pool import SIGN_KEY, FakeClock, _cfg, _install_fakes
 
 from cliproxycli.config import parse_config
+from cliproxycli.daemon.loop import PoolLoop
 from cliproxycli.daemon.pool import PoolEngine
 from cliproxycli.daemon.pool_ops import refresh_due_credentials
 from cliproxycli.daemon.pool_state import next_wake_time, refresh_due_locked
@@ -372,3 +373,61 @@ def test_dead_helper_raises_program_error_when_leases_skipped(
     finally:
         with suppress(ProgramError):
             engine.close()
+
+
+def test_next_wake_time_deduplicates_same_account_refresh_checks_in_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+    raw = _multi_provider_cfg(
+        tmp_path,
+        accounts=[{"id": "cl-1", "provider": "claude", "home": str(tmp_path / "cl1")}],
+    )
+    with closing(
+        PoolEngine(parse_config(raw), options=PoolOptions(SIGN_KEY, clock=clock))
+    ) as engine:
+        fakes = _install_fakes(engine, clock)
+        fakes["cl-1"].expires_in_s = 100.0
+        engine.tick()
+        for idx in range(4):
+            assert engine.acquire(
+                "px", f"p-{idx}", AcquireRequest("claude", "long", "px")
+            ).ok
+        refresh_due_credentials(engine, clock())
+
+        counts = _record_asks(engine, monkeypatch)
+        wake = next_wake_time(engine, clock(), None)
+        assert wake == clock() + 30.0
+        assert counts["lease_serve"] == 1
+        assert counts["login_due"] == 1
+        assert counts["show"] == 1
+
+
+def test_pool_loop_idle_cycle_skips_throwaway_tickets_and_duplicate_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+    accounts = [
+        {"id": f"cl-{i}", "provider": "claude", "home": str(tmp_path / f"cl-{i}")}
+        for i in range(5)
+    ]
+    cfg = parse_config(_multi_provider_cfg(tmp_path, probe_s=1800.0, accounts=accounts))
+    with closing(PoolEngine(cfg, options=PoolOptions(SIGN_KEY, clock=clock))) as engine:
+        _install_fakes(engine, clock)
+        loop = PoolLoop(engine)
+        loop.tick()
+        assert loop._scheduler is not None
+        for i in range(5):
+            loop._scheduler.started_at[f"cl-{i}"] = clock()
+        if loop._scheduler.thread is not None:
+            loop._scheduler.thread.join(timeout=2.0)
+        loop._scheduler.done.clear()
+
+        counts = _record_asks(engine, monkeypatch)
+        probe_due = loop._tick()
+        wake = next_wake_time(engine, clock(), probe_due)
+        assert probe_due == clock() + 1800.0
+        assert wake == clock() + 500.0
+        assert counts["ticket"] == 0
+        assert counts["show"] == 5
+        assert counts["lease_wakes"] == 1

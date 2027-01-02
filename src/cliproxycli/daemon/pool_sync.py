@@ -63,13 +63,21 @@ def sync_leases(
             _settle_locked(engine, entries, now, events, warmed=True)
     with engine.lock:
         now = engine.now()
-        held = [engine.held.get(lease.key) for lease in _good_leases(entries)]
-        dues = [
-            refresh_due_locked(engine, h, now, horizon=now)
-            for h in held
-            if h is not None
-        ]
-    if any(due is not None and due <= now for due in dues):
+        seen: set[str] = set()
+        wake = False
+        for lease in _good_leases(entries):
+            if lease.account_id in seen:
+                continue
+            held = engine.held.get(lease.key)
+            if held is None:
+                continue
+            due = refresh_due_locked(engine, held, now, horizon=now)
+            if due is not None:
+                seen.add(lease.account_id)
+                if due <= now:
+                    wake = True
+        engine.snapshots.check()
+    if wake:
         engine.wake_loop()
     return entries
 
