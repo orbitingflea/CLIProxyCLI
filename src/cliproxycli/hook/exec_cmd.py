@@ -12,15 +12,14 @@ from collections.abc import Mapping, Sequence
 from typing import Any, TextIO
 
 from cliproxycli.hook.container import PROVIDERS
+from cliproxycli.hook.lease_store import LeaseOwner, leases_lock
 from cliproxycli.hook.protocol import prepare, release_lease
 from cliproxycli.hook.state import (
     EXIT_DAEMON_ERROR,
     EXIT_USAGE,
     HookConfig,
     HookError,
-    LeaseOwner,
     ensure_linux,
-    leases_lock,
     resolve_path,
 )
 from cliproxycli.hook.watch import WatchRunner

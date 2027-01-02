@@ -28,8 +28,9 @@ from cliproxycli.hook.container import EXPIRE_IDLE_MARKER, mark_ephemeral
 from cliproxycli.hook.container_gc import gc_containers, remove_container
 from cliproxycli.hook.container_links import BY_NATIVE_DIR, EPHEMERAL_MARKER
 from cliproxycli.hook.lease_record import LeaseRecord
+from cliproxycli.hook.lease_store import LAST_ACCOUNT_FILE, load_lease_record
 from cliproxycli.hook.resume import register_native_link, resolve_native_container
-from cliproxycli.hook.state import EXIT_USAGE, LAST_ACCOUNT_FILE, load_lease_record
+from cliproxycli.hook.state import EXIT_USAGE
 from cliproxycli.model import QuotaWindows, UsageSnapshot, WindowUsage
 
 

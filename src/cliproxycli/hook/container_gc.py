@@ -17,13 +17,13 @@ from cliproxycli.hook.container_links import (
     EPHEMERAL_MARKER,
 )
 from cliproxycli.hook.lease_record import opt_finite_float
-from cliproxycli.hook.link_check import container_dir_name, is_real_dir
-from cliproxycli.hook.state import (
+from cliproxycli.hook.lease_store import (
     LeaseScan,
     lease_directory,
     leases_lock,
     scan_leases,
 )
+from cliproxycli.hook.link_check import container_dir_name, is_real_dir
 
 
 def _is_direct_container_dir(containers_root: str, cand_abs: str) -> bool:

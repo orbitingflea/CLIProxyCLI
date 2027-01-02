@@ -17,8 +17,8 @@ from cliproxycli.hook.container_links import (
     link_templates_and_collect_mounts,
     sync_codex_config,
 )
+from cliproxycli.hook.lease_store import save_lease_record
 from cliproxycli.hook.link_check import PrivatePaths, trace_safe_target
-from cliproxycli.hook.state import save_lease_record
 from cliproxycli.hook.template_sync import check_templates, sync_templates
 
 

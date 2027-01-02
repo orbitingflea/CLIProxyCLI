@@ -24,7 +24,7 @@ from test_daemon_server import _FakeClock
 
 from cliproxycli.hook import WatchRunner, prepare
 from cliproxycli.hook import watch as hook_watch
-from cliproxycli.hook.state import (
+from cliproxycli.hook.lease_store import (
     load_lease_record,
     save_lease_record,
 )
