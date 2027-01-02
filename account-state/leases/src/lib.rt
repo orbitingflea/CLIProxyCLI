@@ -27,9 +27,15 @@ pub struct Notice {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Grace {
+    pub by: u64,
+    pub reason: Reason,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Live {
     pub expires: u64,
-    pub leave_by: Option<u64>,
+    pub leave: Option<Grace>,
 }
 
 #[derive(Copy, Clone)]
@@ -57,6 +63,13 @@ pub struct Table {
     pub emitted: u64,
     pub logged: u64,
     ghost counted: { (i : ℕ) (session : types.Session) → item_at sessions i ≡ Some session → session.epoch ≤ last },
+    ghost grace_routine: {
+        (i : ℕ) (session : types.Session) (live : types.Live) (g : types.Grace)
+            → item_at sessions i ≡ Some session
+            → session.live ≡ Some live
+            → live.leave ≡ Some g
+            → specs.IsRoutine g.reason
+    },
     ghost wakes_counted: { (w : types.Wake) → In wakes w → (1 ≤ w.ver) × (w.ver ≤ wake_seq) },
     ghost wakes_unique: {
         (wa wb : types.Wake) → In wakes wa → In wakes wb
@@ -82,7 +95,7 @@ pub struct Visit {
 
 #[derive(Copy, Clone)]
 pub struct SwitchAsk {
-    pub reason: Reason,
+    pub reason: Option<Reason>,
     pub grace: u64,
 }
 
@@ -104,7 +117,8 @@ pub enum Answer {
     Begun(u64),
     Goes(u64),
     Leaves(u64),
-    Switched(Option<u64>, Option<u64>, bool),
+    Switched(Reason, Option<u64>, Option<u64>, bool),
+    NoSwitch,
     Ended(Option<u64>),
     Over,
     Done,
@@ -119,6 +133,9 @@ pub fn start(sessions: Vec<Session>, last: u64) -> Option<Table>
     }
     ensures loads {
         ((i : ℕ) (session : types.Session) → item_at sessions i ≡ Some session → session.epoch ≤ last)
+            → ((i : ℕ) (session : types.Session) (live : types.Live) (g : types.Grace)
+                → item_at sessions i ≡ Some session → session.live ≡ Some live → live.leave ≡ Some g
+                → specs.IsRoutine g.reason)
             → result ≢ None
     }
 {
@@ -126,6 +143,13 @@ pub fn start(sessions: Vec<Session>, last: u64) -> Option<Table>
     while i < sessions.len() {
         if sessions[i].epoch > last {
             return None;
+        }
+        if let Some(live) = sessions[i].live {
+            if let Some(g) = live.leave {
+                if !is_routine(g.reason) {
+                    return None;
+                }
+            }
         }
         i += 1;
     }
@@ -349,7 +373,7 @@ fn grant(table: &mut Table, index: usize, offer: Offer) -> Answer
     if known.live.is_some() {
         mark_wake(table, index, known.epoch);
     }
-    let live = Some(Live { expires: offer.expires, leave_by: None });
+    let live = Some(Live { expires: offer.expires, leave: None });
     table.sessions[index] = Session { epoch: offer.epoch, seq: offer.seq, live, announced: None };
     Answer::Goes(offer.expires)
 }
@@ -360,9 +384,9 @@ fn stand(live: Live, now: u64) -> Answer
     if live.expires <= now {
         return Answer::Over;
     }
-    match live.leave_by {
+    match live.leave {
         None => Answer::Goes(live.expires),
-        Some(by) => if by <= now { Answer::Over } else { Answer::Leaves(by) },
+        Some(g) => if g.by <= now { Answer::Over } else { Answer::Leaves(g.by) },
     }
 }
 
@@ -411,9 +435,12 @@ fn renew(table: &mut Table, index: usize, visit: Visit, expires: u64) -> Answer
         }
         _ => {}
     }
-    let next_live = match live.leave_by {
-        None => Live { expires, leave_by: None },
-        Some(by) => Live { expires: live.expires, leave_by: Some(min_u64(by, live.expires)) },
+    let next_live = match live.leave {
+        None => Live { expires, leave: None },
+        Some(g) => Live {
+            expires: live.expires,
+            leave: Some(Grace { by: min_u64(g.by, live.expires), reason: g.reason }),
+        },
     };
     let answer = stand(next_live, visit.now);
     match answer {
@@ -468,10 +495,21 @@ fn switch_lease(table: &mut Table, index: usize, visit: Visit, ask: SwitchAsk) -
         };
         return Answer::Over;
     }
-    let routine = is_routine(ask.reason);
+    let eff_reason = match ask.reason {
+        Some(r) => r,
+        None => match live.leave {
+            Some(g) => g.reason,
+            None => return Answer::NoSwitch,
+        },
+    };
+    let old_by = match live.leave {
+        None => None,
+        Some(g) => Some(g.by),
+    };
+    let routine = is_routine(eff_reason);
     if routine && ask.grace > 0 {
         let cand = min_u64(sat_add(visit.now, ask.grace), live.expires);
-        let by = min_opt(cand, live.leave_by);
+        let by = min_opt(cand, old_by);
         if by <= visit.now {
             mark_wake(table, index, visit.epoch);
             table.sessions[index] = Session {
@@ -480,25 +518,28 @@ fn switch_lease(table: &mut Table, index: usize, visit: Visit, ask: SwitchAsk) -
                 live: None,
                 announced: session.announced,
             };
-            let id = emit_notice(table, index, Notice { reason: ask.reason, deadline: None });
-            return Answer::Switched(None, id, true);
+            let id = emit_notice(table, index, Notice { reason: eff_reason, deadline: None });
+            return Answer::Switched(eff_reason, None, id, true);
         }
-        let changed = match live.leave_by {
+        let changed = match old_by {
             None => true,
-            Some(old_by) => old_by != by,
+            Some(prev) => prev != by,
         };
         if changed {
             mark_wake(table, index, visit.epoch);
         }
-        let next_live = Live { expires: live.expires, leave_by: Some(by) };
+        let next_live = Live {
+            expires: live.expires,
+            leave: Some(Grace { by, reason: eff_reason }),
+        };
         table.sessions[index] = Session {
             epoch: session.epoch,
             seq: session.seq,
             live: Some(next_live),
             announced: session.announced,
         };
-        let id = emit_notice(table, index, Notice { reason: ask.reason, deadline: Some(by) });
-        return Answer::Switched(Some(by), id, false);
+        let id = emit_notice(table, index, Notice { reason: eff_reason, deadline: Some(by) });
+        return Answer::Switched(eff_reason, Some(by), id, false);
     }
     mark_wake(table, index, visit.epoch);
     table.sessions[index] = Session {
@@ -507,8 +548,8 @@ fn switch_lease(table: &mut Table, index: usize, visit: Visit, ask: SwitchAsk) -
         live: None,
         announced: session.announced,
     };
-    let id = emit_notice(table, index, Notice { reason: ask.reason, deadline: None });
-    Answer::Switched(None, id, true)
+    let id = emit_notice(table, index, Notice { reason: eff_reason, deadline: None });
+    Answer::Switched(eff_reason, None, id, true)
 }
 
 fn end(table: &mut Table, index: usize, epoch: u64, reason: Option<Reason>) -> Answer

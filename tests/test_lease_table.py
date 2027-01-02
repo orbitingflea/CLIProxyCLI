@@ -84,13 +84,12 @@ def test_row_holds_what_a_restart_needs(tmp_path: Path) -> None:
         7,
     )
     assert int(row["expires_ns"]) / 1e9 == pytest.approx(lease.expires_at)
-    assert (row["leave_by_ns"], row["ended_at"]) == ("", None)
+    assert (row["leave_by_ns"], row["leave_reason"], row["ended_at"]) == ("", "", None)
     facts = json.loads(row["lease"])
     mark = client_key_mark(SIGN_KEY, KEY_A)
     assert facts == {
         "lease": asdict(lease),
         "home": home,
-        "reason": None,
         "client_mark": mark,
     }
     assert _last_epoch(tmp_path) == lease.lease_epoch
@@ -175,12 +174,22 @@ def test_rows_follow_renewal_switch_replacement_and_end(tmp_path: Path) -> None:
     engine.reload(_config(tmp_path, disabled=True))
     row = _rows(tmp_path)["s"]
     assert int(row["leave_by_ns"]) / 1e9 == pytest.approx(clock() + GRACE_S)
-    assert json.loads(row["lease"])["reason"] == "account_disabled"
+    assert row["leave_reason"] == "account_disabled"
 
     clock.advance(GRACE_S + 1)
     engine.tick()
     row = _rows(tmp_path)["s"]
-    assert (row["expires_ns"], row["leave_by_ns"], row["ended_at"]) == ("", "", clock())
+    assert (
+        row["expires_ns"],
+        row["leave_by_ns"],
+        row["leave_reason"],
+        row["ended_at"],
+    ) == (
+        "",
+        "",
+        "",
+        clock(),
+    )
     assert json.loads(row["lease"]) is None
 
     clock.advance(25 * 3600)
@@ -375,6 +384,9 @@ def test_epochs_start_above_those_of_an_older_version(tmp_path: Path) -> None:
         "update sessions set lease = '{'",
         "update sessions set lease = '{}'",
         "update sessions set epoch = '99'",
+        "update sessions set leave_by_ns = '9999999999999999999', "
+        "leave_reason = 'needs_login'",
+        "update sessions set leave_by_ns = '9999999999999999999', leave_reason = ''",
     ],
 )
 def test_a_damaged_table_stops_the_start(tmp_path: Path, damage: str) -> None:
@@ -385,6 +397,29 @@ def test_a_damaged_table_stops_the_start(tmp_path: Path, damage: str) -> None:
         db.execute(damage)
     with pytest.raises(OSError, match=re.escape(str(tmp_path / "leases.sqlite"))):
         _start(tmp_path, FakeClock())
+
+
+def test_legacy_non_routine_grace_reason_is_rejected_without_rewriting_db(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock()
+    engine = _start(tmp_path, clock)
+    _acquire(engine, "s")
+    old_row = _rows(tmp_path)["s"]
+    engine.close()
+    legacy_facts = json.loads(old_row["lease"])
+    legacy_facts["reason"] = "needs_login"
+    with closing(sqlite3.connect(tmp_path / "leases.sqlite")) as db, db:
+        db.execute(
+            "update sessions set leave_by_ns = ?, leave_reason = '', lease = ?",
+            (
+                str(int((clock() + GRACE_S) * 1e9)),
+                json.dumps(legacy_facts, separators=(",", ":")),
+            ),
+        )
+    with pytest.raises(OSError, match=re.escape(str(tmp_path / "leases.sqlite"))):
+        _start(tmp_path, clock)
+    assert _rows(tmp_path)["s"]["leave_reason"] == ""
 
 
 @pytest.mark.parametrize("damage", [b"x\n", b"\xff\n"])
@@ -416,3 +451,55 @@ def test_failed_startup_load_closes_lease_table_handle(
     with pytest.raises(OSError, match=r"leases\.sqlite"):
         _start(tmp_path, FakeClock())
     assert closed == [True]
+
+
+def test_legacy_grace_reason_migrates_and_continues_after_cause_clears(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock()
+    engine = _start(tmp_path, clock)
+    lease, token = _acquire(engine, "s")
+    engine.reload(_config(tmp_path, disabled=True))
+    deadline = clock() + GRACE_S
+    old_row = _rows(tmp_path)["s"]
+    engine.close()
+
+    with closing(sqlite3.connect(tmp_path / "leases.sqlite")) as db, db:
+        db.execute("drop table sessions")
+        db.execute(
+            "create table sessions ("
+            "client text not null, lease_id text not null, epoch text not null, "
+            "seq text not null, expires_ns text not null, leave_by_ns text not null, "
+            "ended_at real, lease text not null, primary key (client, lease_id)"
+            ") without rowid"
+        )
+        legacy_facts = json.loads(old_row["lease"])
+        legacy_facts["reason"] = "account_disabled"
+        db.execute(
+            "insert into sessions values (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                old_row["client"],
+                old_row["lease_id"],
+                old_row["epoch"],
+                old_row["seq"],
+                old_row["expires_ns"],
+                old_row["leave_by_ns"],
+                old_row["ended_at"],
+                json.dumps(legacy_facts, separators=(",", ":")),
+            ),
+        )
+
+    clock.advance(50)
+    engine = _start(tmp_path, clock)
+    switch = engine.sync("box", [SyncItem(token)])[0].forced_switch
+    assert switch is not None
+    assert (switch.reason, switch.deadline_at) == ("account_disabled", deadline)
+    clock.advance(10)
+    engine.close()
+    engine = _start(tmp_path, clock)
+    switch = engine.sync("box", [SyncItem(token)])[0].forced_switch
+    assert switch is not None
+    assert (switch.reason, switch.deadline_at) == ("account_disabled", deadline)
+    clock.advance(GRACE_S - 60)
+    assert engine.resolve_proxy_lease("box", "s", lease.lease_epoch) is None
+    engine.close()

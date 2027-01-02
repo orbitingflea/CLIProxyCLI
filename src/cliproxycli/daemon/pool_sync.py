@@ -25,7 +25,7 @@ from cliproxycli.daemon.pool_switches import (
     snapshot_locked,
 )
 from cliproxycli.daemon.types import PoolEvent, SyncEntry, SyncItem
-from cliproxycli.model import ForcedSwitch, Lease
+from cliproxycli.model import ForcedSwitch, ForcedSwitchReason, Lease
 from cliproxycli.providers.base import LeaseContext
 from cliproxycli.proxy.types import (
     ProxyLeaseContext,
@@ -129,13 +129,16 @@ def _settle_locked(
         by_acct[aid] -= 1
         by_client[lease.client_name] -= 1
         room = room_beside_locked(engine, key[0], aid, (by_acct, by_client))
-        sw = found.get(key)
-        if sw is None and not all(room):
+        if key in found:
+            sw, sw_events = _leave_locked(engine, held, found[key], now)
+        elif not all(room):
             log_id = engine.end_lease_locked(lease, "scope_changed")
             sw = ForcedSwitch(*key, epoch, aid, "scope_changed")
             sw_events = record_switch_locked(engine, now, sw, lease, log_id)
+        elif warmed and not has_fresh_cached_token_locked(engine, aid, now):
+            sw, sw_events = _leave_locked(engine, held, "credential_expiring", now)
         else:
-            sw, sw_events = _leave_locked(engine, held, sw, now, needs_token=warmed)
+            sw, sw_events = None, []
         if sw is not None:
             events.extend(sw_events)
             entries[idx] = SyncEntry(
@@ -151,21 +154,16 @@ def _settle_locked(
 def _leave_locked(
     engine: PoolEngine,
     held: HeldLease,
-    sw: ForcedSwitch | None,
+    reason: ForcedSwitchReason | None,
     now: float,
-    *,
-    needs_token: bool,
 ) -> tuple[ForcedSwitch | None, list[PoolEvent]]:
-    """Move the lease off its account for `sw`, or for want of a proxy token."""
-    lease, aid = held.lease, held.lease.account_id
-    if sw is None:
-        if not needs_token or has_fresh_cached_token_locked(engine, aid, now):
-            return None, []
-        sw = ForcedSwitch(*lease.key, lease.lease_epoch, aid, "credential_expiring")
-    if sw.reason == "client_revoked":
+    """Move the lease off its account for `reason` or active switch grace."""
+    lease = held.lease
+    if reason == "client_revoked":
         log_id = engine.end_lease_locked(lease, "client_revoked")
+        sw = ForcedSwitch(*lease.key, lease.lease_epoch, lease.account_id, reason)
         return sw, record_switch_locked(engine, now, sw, lease, log_id)
-    return apply_switch_locked(engine, held, sw, now)
+    return apply_switch_locked(engine, held, reason, now)
 
 
 def _warm_proxy_token(engine: PoolEngine, read: AccountRead) -> None:
