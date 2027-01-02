@@ -443,3 +443,25 @@ def test_doctor_cli_usage_errors(tmp_path: Path) -> None:
     rc3, _, err3 = _run_doctor_cli(["--timeout-s", "0", "doctor"], env=env)
     assert rc3 == EXIT_USAGE
     assert json.loads(err3)["error"] == "invalid_timeout_s"
+
+
+def test_doctor_unreconciled_template_drift_hints_check_not_sync(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    croot = home / ".agent-containers"
+    croot.mkdir()
+    (croot / "_templates").write_text("not a directory\n", encoding="utf-8")
+    env = {"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""}
+
+    rc, out, _ = _run_doctor_cli(
+        ["--home", str(home), "doctor", "--json", "--offline", "--provider", "claude"],
+        env=env,
+    )
+    assert rc == 0
+    containers = _by_name(json.loads(out))["containers"]
+    assert containers["status"] == "warn"
+    assert containers["details"]["template_drifts"] >= 1
+    assert "templates check --provider claude" in containers["hint"]
+    assert "templates sync" not in containers["hint"]

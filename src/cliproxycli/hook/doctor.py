@@ -29,7 +29,7 @@ from cliproxycli.hook.state import (
     scan_leases,
     write_json_line,
 )
-from cliproxycli.hook.template_sync import check_templates
+from cliproxycli.hook.template_sync import plan_templates
 
 _PROBE_TIMEOUT_S = 10.0
 _TCP_TIMEOUT_S = 3.0
@@ -89,7 +89,7 @@ def _check_config(
             raise
         detail = (
             None
-            if err.error == "key_file_unreadable"
+            if err.error in ("key_file_unreadable", "unsafe_file_mode")
             else opt_str(err.details.get("detail"))
         )
         msg = f"{err.error}: {detail}" if detail else err.error
@@ -422,7 +422,7 @@ def _container_hints(
     *,
     explicit_providers: bool,
     stale: int,
-    drifts: int,
+    template_cmd: str | None,
 ) -> str:
     prefix = ["cliproxycli-hook"]
     if home := opts.get("home"):
@@ -433,13 +433,13 @@ def _container_hints(
     cmds: list[str] = []
     if stale > 0:
         cmds.append(f"{base} gc")
-    if drifts > 0:
+    if template_cmd is not None:
         prov_args = (
             " " + " ".join(f"--provider {p}" for p in providers)
             if explicit_providers
             else ""
         )
-        cmds.append(f"{base} templates sync{prov_args}")
+        cmds.append(f"{base} templates {template_cmd}{prov_args}")
     return f"run {' and '.join(cmds)}" if cmds else ""
 
 
@@ -458,11 +458,10 @@ def _check_containers(
         with lease_directory(cfg.containers_root) as dir_fd:
             scan = scan_leases(dir_fd, time.time())
         active, stale = len(set(scan.owners.values())), len(scan.stale)
-        drifts = len(
-            check_templates(
-                cfg.host_home, cfg.containers_root, providers=list(providers)
-            )["drifts"]
-        )
+        ops = plan_templates(cfg.host_home, cfg.containers_root, providers)
+        syncable = sum(op.action not in ("unchanged", "unreconciled") for op in ops)
+        unreconciled = sum(op.action == "unreconciled" for op in ops)
+        drifts = syncable + unreconciled
     except OSError as err:
         return _item(
             "containers",
@@ -476,12 +475,13 @@ def _check_containers(
         "stale_leases": stale,
         "template_drifts": drifts,
     }
+    template_cmd = "sync" if syncable > 0 else ("check" if unreconciled > 0 else None)
     hint = _container_hints(
         opts,
         providers,
         explicit_providers=explicit_providers,
         stale=stale,
-        drifts=drifts,
+        template_cmd=template_cmd,
     )
     summary = f"{active} active, {stale} stale lease(s), {drifts} template drift(s)"
     return _item(
