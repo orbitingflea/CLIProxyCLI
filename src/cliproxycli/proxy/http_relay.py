@@ -21,6 +21,7 @@ from cliproxycli.proxy.http_wire import (
     serialize_response_head,
     validate_header_limits,
 )
+from cliproxycli.proxy.types import format_transport_error
 
 
 async def send_client_response_head(
@@ -48,7 +49,9 @@ async def send_client_response_head(
                 )
             )
         except h11.LocalProtocolError as err:
-            raise WireError(502, "bad_gateway", str(err)) from err
+            raise WireError(
+                502, "bad_gateway", "invalid upstream HTTP response"
+            ) from err
         has_framing = resp.bodyless or any(
             k.lower() in (b"content-length", b"transfer-encoding")
             for k, _ in raw_headers
@@ -165,8 +168,17 @@ async def relay_response_body(
     """Stream the response, draining buffered chunks before every socket read."""
     pending = None
     while True:
-        event = pending or await next_h11_event(up_conn, up_r, is_upstream=True)
-        pending = None
+        if pending is not None:
+            event, pending = pending, None
+        else:
+            try:
+                event = await next_h11_event(up_conn, up_r, is_upstream=True)
+            except OSError as err:
+                raise WireError(
+                    502,
+                    "bad_gateway",
+                    f"upstream stream failed: {format_transport_error(err)}",
+                ) from err
         if isinstance(event, h11.Data):
             if (
                 event.chunk_end

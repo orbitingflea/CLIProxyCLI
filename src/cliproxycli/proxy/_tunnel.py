@@ -26,7 +26,7 @@ from cliproxycli.proxy.limits import (
     parse_retry_after,
     should_trigger_cooldown,
 )
-from cliproxycli.proxy.types import ProxyLeaseContext
+from cliproxycli.proxy.types import ProxyLeaseContext, format_transport_error
 
 _logger = logging.getLogger(__name__)
 
@@ -65,6 +65,7 @@ class TunnelRuntime:
     upstream_w: asyncio.StreamWriter | None = None
     upstream_h11: wire.UpstreamConnection | None = None
     revoked: bool = False
+    tls_established: bool = False
     response_started: bool = False
     upgraded: bool = False
     dial_task: (
@@ -148,6 +149,7 @@ async def run_tls_tunnel(
         runtime.client_w.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         await runtime.client_w.drain()
         await _complete_tls_handshake(runtime, ssl_ctx, handshake_timeout_s)
+        runtime.tls_established = True
         if runtime.revoked:
             raise asyncio.CancelledError
         client_watcher = asyncio.create_task(_watch_client_close(runtime))
@@ -515,7 +517,9 @@ async def _read_upstream_response(
             ) from err
         except OSError as err:
             raise wire.WireError(
-                502, "bad_gateway", "upstream connection failed"
+                502,
+                "bad_gateway",
+                f"upstream connection failed: {format_transport_error(err)}",
             ) from err
         if isinstance(resp.event, h11.InformationalResponse):
             if resp.event.status_code == 101:

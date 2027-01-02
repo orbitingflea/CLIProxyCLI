@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import ssl
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ from cliproxycli.proxy.types import (
     ProxyError,
     ProxyLeaseContext,
     ProxyLeaseRecovering,
+    format_transport_error,
 )
 from cliproxycli.tokens import (
     client_with_key,
@@ -42,6 +44,7 @@ from cliproxycli.tokens import (
 
 _logger = logging.getLogger(__name__)
 _ALLOWED_CONNECT_PORT = 443
+_GATEWAY_ERROR_STATUSES = frozenset({500, 502, 503, 504})
 _PROXY_AUTH_HEADER = (b"Proxy-Authenticate", b'Basic realm="CLIProxyCLI"')
 _RECOVERY_WAIT_S = 10.0
 _RECOVERY_POLL_S = 0.05
@@ -203,6 +206,7 @@ class CredentialProxyServer:
         task.add_done_callback(self._tasks.discard)
         conn: ActiveConnection | None = None
         runtime: TunnelRuntime | None = None
+        host: str | None = None
         try:
             connect_conn = wire.make_server_connection()
             req = await asyncio.wait_for(
@@ -253,11 +257,12 @@ class CredentialProxyServer:
                 self._deps, runtime, conn, handshake_timeout_s=auth.cfg.client_timeout_s
             )
         except ProxyError as err:
+            _log_proxy_error(conn, runtime, host, err)
             await _send_error_if_unstarted(
                 runtime, writer, err.status_code, err.code, err.message
             )
-        except (TimeoutError, OSError, asyncio.CancelledError):
-            pass
+        except (TimeoutError, OSError, asyncio.CancelledError) as err:
+            _log_transport_error(conn, runtime, err)
         except Exception:
             _logger.exception("unhandled proxy connection error")
             await _send_error_if_unstarted(
@@ -400,6 +405,75 @@ async def _send_error_if_unstarted(
     if runtime is None or (not runtime.response_started and not runtime.revoked):
         extra = (_PROXY_AUTH_HEADER,) if status_code == 407 else ()
         await send_error(writer, status_code, code, message, extra_headers=extra)
+
+
+def _log_proxy_error(
+    conn: ActiveConnection | None,
+    runtime: TunnelRuntime | None,
+    host: str | None,
+    err: ProxyError,
+) -> None:
+    if runtime is not None and runtime.revoked:
+        return
+    mid_stream = runtime is not None and runtime.response_started
+    is_gateway_err = (
+        err.status_code in _GATEWAY_ERROR_STATUSES
+        or err.code == "non_public_upstream_ip"
+    )
+    level = logging.WARNING if (is_gateway_err or mid_stream) else logging.DEBUG
+    label = "mid-stream error" if mid_stream else "error"
+    client = conn.client_name if conn is not None else "-"
+    account = conn.account_id if conn is not None else "-"
+    target_host = runtime.host if runtime is not None else (host or "-")
+    if is_gateway_err:
+        _logger.log(
+            level,
+            "proxy %s client=%s account=%s host=%s status=%d code=%s: %s",
+            label,
+            client,
+            account,
+            target_host,
+            err.status_code,
+            err.code,
+            format_transport_error(err),
+        )
+        return
+    _logger.log(
+        level,
+        "proxy %s client=%s account=%s host=%s status=%d code=%s",
+        label,
+        client,
+        account,
+        target_host,
+        err.status_code,
+        err.code,
+    )
+
+
+def _log_transport_error(
+    conn: ActiveConnection | None,
+    runtime: TunnelRuntime | None,
+    err: BaseException,
+) -> None:
+    if runtime is None or runtime.revoked:
+        return
+    if isinstance(err, ssl.SSLError):
+        kind, detail = "client TLS error", format_transport_error(err)
+    elif isinstance(err, TimeoutError):
+        if not runtime.tls_established:
+            kind, detail = "client TLS error", "handshake timed out"
+        else:
+            kind, detail = "timeout", "connection timed out"
+    else:
+        return
+    _logger.warning(
+        "proxy %s client=%s account=%s host=%s: %s",
+        kind,
+        conn.client_name if conn is not None else "-",
+        conn.account_id if conn is not None else "-",
+        runtime.host,
+        detail,
+    )
 
 
 def _close_connection(

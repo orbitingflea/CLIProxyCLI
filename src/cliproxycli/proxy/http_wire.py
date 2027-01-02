@@ -107,7 +107,7 @@ def _headers_too_large(status: int) -> WireError:
 
 def _map_h11_error(err: h11.RemoteProtocolError, *, is_upstream: bool) -> WireError:
     if is_upstream:
-        return WireError(502, "bad_gateway", f"invalid upstream HTTP: {err}")
+        return WireError(502, "bad_gateway", "invalid upstream HTTP response")
     status = err.error_status_hint
     if status == 431:
         return _headers_too_large(431)

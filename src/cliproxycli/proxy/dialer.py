@@ -12,7 +12,7 @@ from typing import Protocol
 from aiohappyeyeballs import start_connection
 
 from cliproxycli.config import DEFAULT_UPSTREAM_CONNECT_TIMEOUT_S
-from cliproxycli.proxy.types import ProxyError
+from cliproxycli.proxy.types import ProxyError, format_transport_error
 
 
 class UpstreamConnectError(ProxyError):
@@ -64,7 +64,9 @@ async def resolve_public_addresses(
         infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as err:
         raise UpstreamConnectError(
-            502, "upstream_dns_error", f"DNS lookup failed for {host}"
+            502,
+            "upstream_dns_error",
+            f"DNS lookup failed for {host}: {format_transport_error(err)}",
         ) from err
     resolved: list[tuple[socket.AddressFamily, str]] = []
     seen: set[str] = set()
@@ -102,6 +104,14 @@ def create_default_upstream_ssl_context() -> ssl.SSLContext:
     return ctx
 
 
+def _dial_timeout_message(stage: str, host: str) -> str:
+    if stage == "dns":
+        return f"timed out resolving {host}"
+    if stage == "tls":
+        return f"timed out during TLS handshake with {host}"
+    return f"timed out connecting to {host}"
+
+
 def make_safe_tls_dialer(
     *,
     ssl_context: ssl.SSLContext | None = None,
@@ -114,25 +124,40 @@ def make_safe_tls_dialer(
         host: str, port: int
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         limit_s = timeout_s() if callable(timeout_s) else timeout_s
+        stage = "dns"
         try:
             async with asyncio.timeout(limit_s):
                 infos = [
                     (family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip_str, port))
                     for family, ip_str in await resolve_public_addresses(host, port)
                 ]
+                stage = "tcp"
                 sock = await start_connection(
                     infos, happy_eyeballs_delay=_HAPPY_EYEBALLS_DELAY_S
                 )
+                stage = "tls"
                 return await asyncio.open_connection(
-                    sock=sock, ssl=ctx, server_hostname=host
+                    sock=sock,
+                    ssl=ctx,
+                    server_hostname=host,
+                    ssl_handshake_timeout=limit_s,
                 )
         except TimeoutError as err:
             raise UpstreamConnectError(
-                504, "upstream_timeout", f"timed out connecting to {host}"
+                504, "upstream_timeout", _dial_timeout_message(stage, host)
             ) from err
         except OSError as err:
+            detail = format_transport_error(err)
+            if isinstance(err, ssl.SSLError) or stage == "tls":
+                raise UpstreamConnectError(
+                    502,
+                    "upstream_tls_error",
+                    f"TLS handshake failed for {host}: {detail}",
+                ) from err
             raise UpstreamConnectError(
-                502, "upstream_connect_failed", f"failed to connect to {host}"
+                502,
+                "upstream_connect_failed",
+                f"failed to connect to {host}: {detail}",
             ) from err
 
     return _dial
