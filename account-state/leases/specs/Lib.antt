@@ -2,15 +2,16 @@ from RattleGenerated.Prelude use
     Bool, None, Option, Some, false, length, max, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from Rattle.leases.types use
     AccountDisabled, AckLog, AckWake, Answer, Begin, Begun, CutoffReached, Done,
-    End, Event, Forget, Goes, Grant, Leaves, Live, Notice, Offer, Over, Reason, Refused, Renew, ScopeChanged,
-    Serve, Session, Switch, SwitchAsk, Table, Visit, Wake
+    End, Event, Forget, Goes, Grace, Grant, Leaves, Live, NoSwitch, Notice, Offer, Over, Reason, Refused, Renew,
+    ScopeChanged, Serve, Session, Switch, SwitchAsk, Table, Visit, Wake
 from Rattle.leases.types use Ended as EndedAns, Switched as SwitchedAns
 from Rattle.lists.specs use In
 from native.List use get_elem?
 
 -- Proven rules: `Means` gives the answer to each event and the table after it, `Steady` what no event can undo,
--- `WakesKept` and `LogsKept` what wake and switch-log obligations survive each step, and `proofs/Story.antt` what
--- follows for any number of events and for restarts.
+-- `WakesKept` and `LogsKept` what wake and switch-log obligations survive each step, `GraceRoutine` that every
+-- grace deadline carries a routine reason owned by the core, and `proofs/Story.antt` what follows for any number
+-- of events and for restarts.
 --
 -- Duties of our own code, which the proofs do not check:
 -- 1. Serialize all calls under `engine.lock`, read `now` under `engine.lock`, give each session one place, and clamp
@@ -18,11 +19,9 @@ from native.List use get_elem?
 -- 2. Offer only an epoch from a `Begin` of the same session, with `fits` and `has_room`
 --    worked out from the current configuration, accounts, and leases.
 -- 3. Save dirty sessions and `last` before answering HTTP requests, and load both at start.
--- 4. Store `held.reason` only on routine grace, and re-send `Switch` with that routine reason when
---    `leave_by` is set and its original cause has cleared.
--- 5. Check a lease token's signature before its epoch is used, wake the background loop when a proxy deadline is set
+-- 4. Check a lease token's signature before its epoch is used, wake the background loop when a proxy deadline is set
 --    or shortened, and run `wake_tunnels` before saving/logging, calling `AckWake` only after `wake_lease` succeeds.
--- 6. Deliver SSE events before flushing `events.jsonl`, and hold the flush lock across reading pending switch lines,
+-- 5. Deliver SSE events before flushing `events.jsonl`, and hold the flush lock across reading pending switch lines,
 --    appending to `events.jsonl`, calling `AckLog`, and dropping confirmed lines.
 --
 -- Outside assumptions:
@@ -37,6 +36,9 @@ abbrev pub Holds : Table → ℕ → ℕ → Live → Type 0
 Holds table index epoch live =
   (session : Session) × At table index session × (session.epoch ≡ epoch) × (session.live ≡ Some live)
 
+abbrev pub LeaveBy : Live → Option ℕ
+LeaveBy live = elim live.leave [ None ↦ None | Some g ↦ Some g.by ]
+
 abbrev pub Seen : Table → ℕ → ℕ → Type 0
 Seen table index epoch =
   (epoch ≤ table.floor) ⊎ ((session : Session) × At table index session × (epoch ≤ session.epoch))
@@ -50,7 +52,7 @@ abbrev pub Closing : Table → ℕ → ℕ → ℕ → Type 0
 Closing table index epoch by =
   Seen table index epoch
     × ((session : Session) (live : Live) → At table index session → session.epoch ≡ epoch → session.live ≡ Some live
-        → (soon : ℕ) × (live.leave_by ≡ Some soon) × (soon ≤ by))
+        → (g : Grace) × (live.leave ≡ Some g) × (g.by ≤ by))
 
 abbrev pub WakeAt : Table → ℕ → ℕ → ℕ → Type 0
 WakeAt table index epoch ver = In table.wakes (record { index = index; epoch = epoch; ver = ver; })
@@ -68,6 +70,10 @@ Unlogged table id = (table.logged < id) × (id ≤ table.emitted)
 
 abbrev pub Logged : Table → ℕ → Type 0
 Logged table id = id ≤ table.logged
+
+abbrev pub IsRoutine : Reason → Type 0
+IsRoutine reason =
+  (reason ≡ CutoffReached) ⊎ (reason ≡ AccountDisabled) ⊎ (reason ≡ ScopeChanged)
 
 -- What every step keeps.
 abbrev pub Steady : Table → Table → Type 0
@@ -125,10 +131,6 @@ Same old new =
 abbrev pub Others : Table → Table → ℕ → Type 0
 Others old new index =
   (other : ℕ) → other ≢ index → get_elem? new.sessions other ≡ get_elem? old.sessions other
-
-abbrev pub IsRoutine : Reason → Type 0
-IsRoutine reason =
-  (reason ≡ CutoffReached) ⊎ (reason ≡ AccountDisabled) ⊎ (reason ≡ ScopeChanged)
 
 abbrev pub WakeMarked : Table → ℕ → ℕ → Table → Type 0
 WakeMarked old index epoch new =
@@ -188,7 +190,7 @@ Granted old index offer answer new =
       × At new index (record {
           epoch = offer.epoch;
           seq = offer.seq;
-          live = Some (record { expires = offer.expires; leave_by = None; });
+          live = Some (record { expires = offer.expires; leave = None; });
           announced = None;
         })
       × ((old_s : Session) (old_live : Live) → At old index old_s → old_s.live ≡ Some old_live
@@ -198,10 +200,10 @@ Granted old index offer answer new =
 abbrev pub Stands : Live → ℕ → Answer → Type 0
 Stands live now answer =
   ((live.expires ≤ now) × (answer ≡ Over))
-    ⊎ ((now < live.expires) × (live.leave_by ≡ None) × (answer ≡ Goes live.expires))
-    ⊎ ((by : ℕ) × (now < live.expires) × (live.leave_by ≡ Some by)
-        × (((by ≤ now) × (answer ≡ Over))
-            ⊎ ((now < by) × (answer ≡ Leaves by))))
+    ⊎ ((now < live.expires) × (live.leave ≡ None) × (answer ≡ Goes live.expires))
+    ⊎ ((g : Grace) × (now < live.expires) × (live.leave ≡ Some g)
+        × (((g.by ≤ now) × (answer ≡ Over))
+            ⊎ ((now < g.by) × (answer ≡ Leaves g.by))))
 
 abbrev pub Free : Table → ℕ → ℕ → Type 0
 Free table index epoch = (live : Live) → Holds table index epoch live → ⊥
@@ -218,9 +220,10 @@ Renewed old index visit expires answer new =
     × ((Served old index visit Over × (answer ≡ Over) × Free new index visit.epoch
           × ((was : Live) → Holds old index visit.epoch was → FreshWake old new index visit.epoch))
         ⊎ ((was is : Live) × Holds old index visit.epoch was
-            × (((was.leave_by ≡ None) × (is.leave_by ≡ None) × (is.expires ≡ expires))
-                ⊎ ((by : ℕ) × (was.leave_by ≡ Some by) × (is.expires ≡ was.expires)
-                    × (soon : ℕ) × (is.leave_by ≡ Some soon) × (soon ≤ by) × (soon ≤ was.expires)))
+            × (((was.leave ≡ None) × (is.leave ≡ None) × (is.expires ≡ expires))
+                ⊎ ((g : Grace) × (was.leave ≡ Some g) × (is.expires ≡ was.expires)
+                    × (soon : ℕ) × (is.leave ≡ Some (record { by = soon; reason = g.reason; }))
+                    × (soon ≤ g.by) × (soon ≤ was.expires)))
             × Stands is visit.now answer
             × (((answer ≡ Over) × Free new index visit.epoch
                   × FreshWake old new index visit.epoch)
@@ -231,16 +234,22 @@ abbrev pub RoutineBy : Visit → SwitchAsk → Live → ℕ → Type 0
 RoutineBy visit ask was by =
   (by ≤ visit.now + ask.grace)
     × (by ≤ was.expires)
-    × ((ob : ℕ) → was.leave_by ≡ Some ob → by ≤ ob)
+    × ((g : Grace) → was.leave ≡ Some g → by ≤ g.by)
     × ((by ≡ visit.now + ask.grace)
         ⊎ ((18446744073709551615 < visit.now + ask.grace) × (by ≡ 18446744073709551615))
         ⊎ (by ≡ was.expires)
-        ⊎ (was.leave_by ≡ Some by))
+        ⊎ ((g : Grace) × (was.leave ≡ Some g) × (by ≡ g.by)))
 
-abbrev pub SwitchOutcome : Table → ℕ → Visit → SwitchAsk → Session → Live → Option ℕ → Option ℕ → Bool → Table → Type 0
-SwitchOutcome old index visit ask old_s was dl emitted_id is_over new =
-  let notice : Notice = record { reason = ask.reason; deadline = dl; } in
+abbrev pub EffectiveReason : SwitchAsk → Live → Reason → Type 0
+EffectiveReason ask was reason =
+  (ask.reason ≡ Some reason)
+    ⊎ ((ask.reason ≡ None) × (g : Grace) × (was.leave ≡ Some g) × (reason ≡ g.reason))
+
+abbrev pub SwitchOutcome : Table → ℕ → Visit → SwitchAsk → Session → Live → Reason → Option ℕ → Option ℕ → Bool → Table → Type 0
+SwitchOutcome old index visit ask old_s was eff dl emitted_id is_over new =
+  let notice : Notice = record { reason = eff; deadline = dl; } in
   (now_live : visit.now < was.expires)
+    × EffectiveReason ask was eff
     × ((((old_s.announced ≡ Some notice) ⊎ (old.emitted ≡ 18446744073709551615))
           × (emitted_id ≡ None) × (new.emitted ≡ old.emitted))
         ⊎ ((old_s.announced ≢ Some notice) × (old.emitted < 18446744073709551615)
@@ -250,15 +259,16 @@ SwitchOutcome old index visit ask old_s was dl emitted_id is_over new =
             × (emitted_id ≡ None → new_s.announced ≡ old_s.announced))
         × (((is_over ≡ true) × (dl ≡ None) × (new_s.live ≡ None)
               × FreshWake old new index visit.epoch
-              × (IsRoutine ask.reason → 0 < ask.grace
-                    → (by : ℕ) × (was.leave_by ≡ Some by) × (by ≤ visit.now)))
+              × (IsRoutine eff → 0 < ask.grace
+                    → (g : Grace) × (was.leave ≡ Some g) × (g.by ≤ visit.now)))
             ⊎ ((is_over ≡ false) × (is : Live) × (new_s.live ≡ Some is)
                 × (is.expires ≡ was.expires)
-                × IsRoutine ask.reason × (0 < ask.grace)
-                × (by : ℕ) × (is.leave_by ≡ Some by) × (dl ≡ Some by) × (visit.now < by)
-                × (is.leave_by ≢ was.leave_by → FreshWake old new index visit.epoch)
+                × IsRoutine eff × (0 < ask.grace)
+                × (by : ℕ) × (is.leave ≡ Some (record { by = by; reason = eff; }))
+                × (dl ≡ Some by) × (visit.now < by)
+                × (LeaveBy is ≢ LeaveBy was → FreshWake old new index visit.epoch)
                 × (by ≤ was.expires)
-                × ((old_by : ℕ) → was.leave_by ≡ Some old_by → by ≤ old_by)
+                × ((g : Grace) → was.leave ≡ Some g → by ≤ g.by)
                 × RoutineBy visit ask was by)))
 
 abbrev pub Switched : Table → ℕ → Visit → SwitchAsk → Answer → Table → Type 0
@@ -268,10 +278,12 @@ Switched old index visit ask answer new =
         ⊎ ((was : Live) × Holds old index visit.epoch was × (was.expires ≤ visit.now)
             × (answer ≡ Over) × Free new index visit.epoch × (new.emitted ≡ old.emitted)
             × FreshWake old new index visit.epoch)
-        ⊎ ((old_s : Session) × (was : Live) × (dl emitted_id : Option ℕ) × (is_over : Bool)
+        ⊎ ((was : Live) × Holds old index visit.epoch was × (visit.now < was.expires)
+            × (ask.reason ≡ None) × (was.leave ≡ None) × (answer ≡ NoSwitch) × Same old new)
+        ⊎ ((old_s : Session) × (was : Live) × (eff : Reason) × (dl emitted_id : Option ℕ) × (is_over : Bool)
             × At old index old_s × (old_s.epoch ≡ visit.epoch) × (old_s.live ≡ Some was)
-            × (answer ≡ SwitchedAns dl emitted_id is_over)
-            × SwitchOutcome old index visit ask old_s was dl emitted_id is_over new))
+            × (answer ≡ SwitchedAns eff dl emitted_id is_over)
+            × SwitchOutcome old index visit ask old_s was eff dl emitted_id is_over new))
 
 abbrev pub Ended : Table → ℕ → ℕ → Option Reason → Answer → Table → Type 0
 Ended old index epoch reason answer new =

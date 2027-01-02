@@ -9,7 +9,7 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_set_other
 from Rattle.leases.crate.closures use remove_exact_wake-closure-1-FnMut-members, remove_wake_pair-closure-1-FnMut-members
 from Rattle.leases.crate.needs use
     ack_wake-returns-clause-means-goal, ack_wake-returns-clause-wakes-goal,
-    end-returns-clause-wakes-goal,
+    end-invariant_of-table-2-goal, end-returns-clause-wakes-goal,
     forget-returns-clause-means-goal, forget-returns-then-has_wake_for_index-clause-means-goal,
     grant-returns-clause-wakes-goal,
     has_exact_wake-returns-clause-none-goal, has_wake_for_index-returns-clause-none-goal,
@@ -21,8 +21,8 @@ from Rattle.leases.crate.needs use
     switch_lease-returns-then-by-now-clause-wakes-goal, switch_lease-returns-then-expires-now-clause-wakes-goal,
     switch_lease-returns-then-grace-gt0-clause-means-goal, switch_lease-returns-then-grace-gt0-clause-wakes-goal
 from Rattle.leases.crate.proofs.Pushed use at_kept, at_pushed
-from Rattle.leases.specs use AllWakesKept, Holds, IsRoutine, RoutineBy, WakeAt
-from Rattle.leases.types use Live, Notice, Session, Table, Wake
+from Rattle.leases.specs use AllWakesKept, EffectiveReason, Holds, IsRoutine, LeaveBy, RoutineBy, WakeAt
+from Rattle.leases.types use Grace, Live, Notice, Session, Table, Wake
 from Rattle.lists.specs use In, in-end, in-snoc, retained, to-front
 
 pub mod Pushed
@@ -97,6 +97,7 @@ mark_wake-invariant_of-table known =
       ] in
   record {
     counted = inv.counted;
+    grace_routine = inv.grace_routine;
     wakes_counted = counted;
     wakes_unique = unique;
     logs_ordered = inv.logs_ordered;
@@ -158,6 +159,7 @@ renew-invariant_of-table-2 known =
       let before = way.deref_mut-in-Over.result.old in
       record {
         counted = λ i s at. grind (inv.counted i s, at_set_same before known.args.index _ (at_bound before known.args.index way.element-value-2.is), at_set_other before known.args.index i _);
+        grace_routine = λ i s l g at sl ll. grind (inv.grace_routine i s l g, at_set_same before known.args.index _ (at_bound before known.args.index way.element-value-2.is), at_set_other before known.args.index i _);
         wakes_counted = grind inv.wakes_counted;
         wakes_unique = grind inv.wakes_unique;
         logs_ordered = grind inv.logs_ordered;
@@ -167,6 +169,11 @@ renew-invariant_of-table-2 known =
       let before = way.deref_mut-in_default.result.old in
       record {
         counted = λ i s at. grind (inv.counted i s, at_set_same before known.args.index _ (at_bound before known.args.index way.element-value-2.is), at_set_other before known.args.index i _);
+        grace_routine = λ i s l g at sl ll.
+          elim known.match-leave.branch [
+            | inl _ ↦ grind (inv.grace_routine i s l g, at_set_same before known.args.index _ (at_bound before known.args.index way.element-value-2.is), at_set_other before known.args.index i _)
+            | inr some_g ↦ grind (inv.grace_routine i s l g, inv.grace_routine known.args.index known.element-value.value known.in-Some.field-0 some_g.in-Some-leave.field-0, at_set_same before known.args.index _ (at_bound before known.args.index way.element-value-2.is), at_set_other before known.args.index i _)
+          ];
         wakes_counted = grind inv.wakes_counted;
         wakes_unique = grind inv.wakes_unique;
         logs_ordered = grind inv.logs_ordered;
@@ -200,18 +207,18 @@ renew-returns-clause-means known =
       let here : get_elem? new.sessions index ≡ Some val =
         grind (at_set_same before index val (at_bound before index way.element-value-2.is)) in
       (grind, grind, grind, grind, others,
-        inr (known.in-Some.field-0, known.match-leave_by.next_live, held, grind,
+        inr (known.in-Some.field-0, known.match-leave.next_live, held, grind,
           grind known.stand-answer.ensures.value,
           inl (grind way.in-Over-answer.is, (λ live holds. grind (here, holds)), grind)))
     | inr way ↦
       let before = way.deref_mut-in_default.result.old in
-      let val = record known.element-value.value { live = Some known.match-leave_by.next_live; } in
+      let val = record known.element-value.value { live = Some known.match-leave.next_live; } in
       let others : (other : ℕ) → other ≢ index → get_elem? new.sessions other ≡ get_elem? old.sessions other =
         λ other diff. grind (at_set_other before index other val diff) in
       let here : get_elem? new.sessions index ≡ Some val =
         grind (at_set_same before index val (at_bound before index way.element-value-2.is)) in
       (grind, grind, grind, grind, others,
-        inr (known.in-Some.field-0, known.match-leave_by.next_live, held, grind,
+        inr (known.in-Some.field-0, known.match-leave.next_live, held, grind,
           grind known.stand-answer.ensures.value,
           inr ((λ over. grind (way.in_default-answer.is, over)),
             (val, here, known.if-epoch-epoch.is, refl), grind)))
@@ -239,8 +246,9 @@ switch_lease-returns-then-grace-gt0-clause-means known =
   let old = known.args.table.old in
   let new = known.args.table.new in
   let was = known.in-Some.field-0 in
+  let eff = known.match-reason.eff_reason in
   let by = known.min_opt-by.result in
-  let next_live : Live = record { expires = was.expires; leave_by = Some by; } in
+  let next_live : Live = record { expires = was.expires; leave = Some (record { by = by; reason = eff; }); } in
   let mid_s : Session = record known.element-value.value { live = Some next_live; } in
   let before = known.deref_mut-then-grace-gt0.result.old in
   let mid_here : get_elem? known.borrow-deref_mut-then-grace-gt0.new index ≡ Some mid_s =
@@ -249,42 +257,63 @@ switch_lease-returns-then-grace-gt0-clause-means known =
     λ other diff. grind (at_set_other before index other mid_s diff) in
   let others : (other : ℕ) → other ≢ index → get_elem? new.sessions other ≡ get_elem? old.sessions other =
     λ other diff. grind (known.emit_notice-id-then-grace-gt0.ensures.others other diff, mid_others other diff) in
-  let notice : Notice = record { reason = known.args.ask.reason; deadline = Some by; } in
+  let notice : Notice = record { reason = eff; deadline = Some by; } in
   let em = known.emit_notice-id-then-grace-gt0.ensures.emitted mid_s mid_here in
-  let woke : next_live.leave_by ≢ was.leave_by → (old.wake_seq < 18446744073709551615 → (ver : ℕ) × WakeAt new index known.args.visit.epoch ver × (old.wake_seq < ver) × (ver ≡ new.wake_seq)) =
+  let eff_ok : EffectiveReason known.args.ask was eff =
+    elim known.match-reason.branch [
+      | inl s ↦ inl (grind s)
+      | inr n ↦ inr (grind n)
+    ] in
+  let woke : LeaveBy next_live ≢ LeaveBy was → (old.wake_seq < 18446744073709551615 → (ver : ℕ) × WakeAt new index known.args.visit.epoch ver × (old.wake_seq < ver) × (ver ≡ new.wake_seq)) =
     λ diff lt. elim known.if-changed.branch [
       | inl way ↦ grind (way.mark_wake-then-changed.ensures.marked, lt)
-      | inr way ↦ absurd (elim known.match-leave_by.branch [
+      | inr way ↦ absurd (elim known.match-old_by.branch [
           | inl n ↦ grind (way.if-changed.is, n.changed-is)
-          | inr s ↦ diff (grind (way.if-changed.is, s.changed-is, s.changed.is, s.in-Some-leave_by.is))
+          | inr s ↦ diff (grind (way.if-changed.is, s.changed-is, s.changed.is, s.in-Some-old_by.is, known.match-leave-2.branch))
         ])
     ] in
   let rby : RoutineBy known.args.visit known.args.ask was by =
-    (grind, grind, (λ ob eq. grind eq), grind) in
-  (grind, grind, grind, others, inr (inr (known.element-value.value, was, Some by, known.emit_notice-id-then-grace-gt0.result, false,
+    (grind, grind, (λ g eq. grind eq), grind) in
+  (grind, grind, grind, others, inr (inr (inr (known.element-value.value, was, eff, Some by, known.emit_notice-id-then-grace-gt0.result, false,
     grind, known.if-epoch-epoch.is, known.in-Some.is, refl,
     elim em [
       | inl (same_or_max, none_id, eq_em, at_new) ↦
-        (known.if-expires-now.is, inl (grind same_or_max, none_id, grind eq_em),
+        (known.if-expires-now.is, eff_ok, inl (grind same_or_max, none_id, grind eq_em),
           (mid_s, grind at_new, known.if-epoch-epoch.is, refl,
             ((λ ne. absurd (ne none_id)), (λ _. refl)),
             inr (refl, next_live, refl, refl,
               known.is_routine-routine.ensures.value.0 known.if-routine.is, known.if-grace-gt0.is,
-              by, refl, refl, grind, woke, grind, (λ ob eq. grind eq), rby)))
+              by, refl, refl, grind, woke, grind, (λ g eq. grind eq), rby)))
       | inr (diff_ann, lt_em, eq_em, some_id, at_new) ↦
         let ns : Session = record { epoch = mid_s.epoch; seq = mid_s.seq; live = mid_s.live; announced = Some notice; } in
-        (known.if-expires-now.is, inr (diff_ann, grind lt_em, grind eq_em, grind some_id),
+        (known.if-expires-now.is, eff_ok, inr (diff_ann, grind lt_em, grind eq_em, grind some_id),
           (ns, grind at_new, known.if-epoch-epoch.is, refl,
             ((λ _. refl), (λ eq. absurd (grind (some_id, eq)))),
             inr (refl, next_live, refl, refl,
               known.is_routine-routine.ensures.value.0 known.if-routine.is, known.if-grace-gt0.is,
-              by, refl, refl, grind, woke, grind, (λ ob eq. grind eq), rby)))
-    ])))
+              by, refl, refl, grind, woke, grind, (λ g eq. grind eq), rby)))
+    ]))))
 
 pub switch_lease-returns-clause-wakes {𝓁} : switch_lease-returns-clause-wakes-goal {𝓁}
 switch_lease-returns-clause-wakes known =
   wakes-copy known.args.table.old known.borrow-mark_wake-2.new known.args.table.new
     known.mark_wake-2.ensures.wakes grind
+
+pub end-invariant_of-table-2 {𝓁} : end-invariant_of-table-2-goal {𝓁}
+end-invariant_of-table-2 known =
+  elim known.match-reason.branch [
+    | inl way ↦
+      let inv = known.ranges-returned-table.table-invariant in
+      let before = known.deref_mut.result.old in
+      record {
+        counted = λ i s at. grind (inv.counted i s, at_set_same before known.args.index _ (at_bound before known.args.index known.element-value-2.is), at_set_other before known.args.index i _);
+        grace_routine = λ i s l g at sl ll. grind (inv.grace_routine i s l g, at_set_same before known.args.index _ (at_bound before known.args.index known.element-value-2.is), at_set_other before known.args.index i _);
+        wakes_counted = grind inv.wakes_counted;
+        wakes_unique = grind inv.wakes_unique;
+        logs_ordered = grind inv.logs_ordered;
+      }
+    | inr way ↦ grind way.ranges-returned-table-2.table-invariant
+  ]
 
 pub end-returns-clause-wakes {𝓁} : end-returns-clause-wakes-goal {𝓁}
 end-returns-clause-wakes known =

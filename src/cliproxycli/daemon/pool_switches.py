@@ -313,9 +313,9 @@ def lease_use_locked(
 
 def find_switches_locked(
     engine: PoolEngine, group: Sequence[HeldLease], pool: PoolSnapshot
-) -> dict[tuple[str, str], ForcedSwitch]:
-    """Return the switches that the leases of `group` need now."""
-    found: dict[tuple[str, str], ForcedSwitch] = {}
+) -> dict[tuple[str, str], ForcedSwitchReason | None]:
+    """Return the switch cause (or None to continue grace) for leases in `group`."""
+    found: dict[tuple[str, str], ForcedSwitchReason | None] = {}
     can_start: CanStart = {}
     start_snapshots = (
         pool.snapshots.for_use_view()
@@ -329,41 +329,34 @@ def find_switches_locked(
             continue
         lost = lost_reason_locked(engine, held)
         sw = forced_switch(lease, lost, pool, can_start, start_pool=start_pool)
-        leave_by = engine.lease_core.records[lease.key].leave_by
-        if sw is None and leave_by is not None:
-            reason = held.reason or "scope_changed"
-            sw = ForcedSwitch(
-                *lease.key, lease.lease_epoch, lease.account_id, reason, None
-            )
         if sw is not None:
-            found[lease.key] = sw
+            found[lease.key] = sw.reason
+        elif engine.lease_core.records[lease.key].leave_by is not None:
+            found[lease.key] = None
     return found
 
 
 def apply_switch_locked(
-    engine: PoolEngine, held: HeldLease, sw: ForcedSwitch, now: float
-) -> tuple[ForcedSwitch, list[PoolEvent]]:
-    """Apply `sw` through the proven core; return resolved switch and events."""
+    engine: PoolEngine,
+    held: HeldLease,
+    reason: ForcedSwitchReason | None,
+    now: float,
+) -> tuple[ForcedSwitch | None, list[PoolEvent]]:
+    """Apply a switch or grace continuation through the proven core."""
     lease, grace = held.lease, engine.cfg.switch_grace_s
     key = lease.key
     before_leave_by = engine.lease_core.records[key].leave_by
-    ask = SwitchAsk(sw.reason, grace)
+    ask = SwitchAsk(reason, grace)
     out = engine.lease_core.switch(key, Visit(lease.lease_epoch, now), ask)
     if out.over:
         engine.held.pop(key, None)
-    else:
-        after_leave_by = engine.lease_core.records[key].leave_by
-        if (
-            after_leave_by is not None
-            and grace > 0
-            and sw.reason in ROUTINE_SWITCH_REASONS
-            and held.reason != sw.reason
-        ):
-            held.reason = sw.reason
-            engine.lease_core.dirty.add(key)
-        if after_leave_by != before_leave_by:
-            engine.wake_loop()
-    resolved = replace(sw, deadline_at=out.deadline_at)
+    elif engine.lease_core.records[key].leave_by != before_leave_by:
+        engine.wake_loop()
+    if out.reason is None:
+        return None, []
+    resolved = ForcedSwitch(
+        *key, lease.lease_epoch, lease.account_id, out.reason, out.deadline_at
+    )
     events = record_switch_locked(engine, now, resolved, lease, out.log_id)
     return resolved, events
 
@@ -381,10 +374,12 @@ def collect_forced_locked(
     found = find_switches_locked(engine, group, pool)
     switches: list[ForcedSwitch] = []
     for held in group:
-        if (sw := found.get(held.lease.key)) is not None:
-            sw, sw_events = apply_switch_locked(engine, held, sw, now)
-            switches.append(sw)
-            events.extend(sw_events)
+        key = held.lease.key
+        if key in found:
+            sw, sw_events = apply_switch_locked(engine, held, found[key], now)
+            if sw is not None:
+                switches.append(sw)
+                events.extend(sw_events)
     return tuple(switches)
 
 

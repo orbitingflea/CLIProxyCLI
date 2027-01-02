@@ -3,13 +3,18 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use Some, length, ℕ, ◌<◌, ◌≡◌, ◌≢◌, ◌-◌, ◌≤◌
 from Rattle.leases.crate.given use has_exact_wake-given, has_wake_for_index-given, start-given
-from Rattle.leases.types use Session, Wake
+from Rattle.leases.specs use IsRoutine
+from Rattle.leases.types use Grace, Live, Session, Wake
 from native.List use get_elem?
 
 abbrev pub start {𝓁} : start-given {𝓁, _}
 start = record {
-  loop-i = λ now. (j : ℕ) (session : Session) → j < now.i → get_elem? now.sessions j ≡ Some session
-    → session.epoch ≤ now.last;
+  loop-i = λ now.
+    ((j : ℕ) (session : Session) → j < now.i → get_elem? now.sessions j ≡ Some session
+        → session.epoch ≤ now.last)
+      × ((j : ℕ) (session : Session) (live : Live) (g : Grace)
+          → j < now.i → get_elem? now.sessions j ≡ Some session
+          → session.live ≡ Some live → live.leave ≡ Some g → IsRoutine g.reason);
   loop-i-measure = λ now. length now.sessions - now.i;
 }
 

@@ -8,7 +8,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 from cliproxycli.model import ForcedSwitch, ForcedSwitchReason, Lease
 from cliproxycli.programs import Resident
@@ -17,6 +17,9 @@ type LeaseKey = tuple[str, str]
 
 LEASE_TABLE_FILENAME = "leases.sqlite"
 _LEASE_FIELDS = frozenset(field.name for field in fields(Lease))
+_ROUTINE_SWITCH_REASONS: frozenset[ForcedSwitchReason] = frozenset(
+    {"cutoff_reached", "account_disabled", "scope_changed"}
+)
 
 _SCHEMA = """
 create table if not exists sessions (
@@ -28,6 +31,7 @@ create table if not exists sessions (
     leave_by_ns text not null,
     ended_at real,
     lease text not null,
+    leave_reason text not null default '',
     primary key (client, lease_id)
 ) without rowid;
 create table if not exists epochs (last text not null);
@@ -41,6 +45,7 @@ class Record(NamedTuple):
     seq: int
     expires: int | None = None
     leave_by: int | None = None
+    leave_reason: ForcedSwitchReason | None = None
 
     @property
     def leave_by_s(self) -> float | None:
@@ -67,13 +72,14 @@ class Visit(NamedTuple):
 class SwitchAsk(NamedTuple):
     """A forced-switch evaluation against a live lease."""
 
-    reason: ForcedSwitchReason
+    reason: ForcedSwitchReason | None
     grace_s: float
 
 
 class SwitchOutcome(NamedTuple):
-    """Effective switch deadline, newly emitted log ID (if any), and end flag."""
+    """Effective switch reason, deadline, new log ID (if any), and end flag."""
 
+    reason: ForcedSwitchReason | None
     deadline_at: float | None
     log_id: int | None
     over: bool
@@ -161,21 +167,27 @@ class LeaseCore:
         return self._visit(key, "lease_serve", visit)
 
     def switch(self, key: LeaseKey, visit: Visit, ask: SwitchAsk) -> SwitchOutcome:
-        """Apply a forced switch and return its deadline, log ID, and end flag."""
+        """Apply a forced switch and return reason, deadline, log ID, and end flag."""
         words = (
             str(visit.epoch),
-            ask.reason,
+            ask.reason or "",
             _nanos(ask.grace_s),
         )
         parts = self._ask("lease_switch", _key(key), *words, now=visit.now).split("\t")
-        if parts[0] == "over":
+        kind = parts[0]
+        if kind == "over":
             self._apply_record(key, parts[2:])
-            return SwitchOutcome(None, None, True)
-        _, dl_word, id_word, over_word, *fields = parts
+            return SwitchOutcome(None, None, None, True)
+        if kind == "noswitch":
+            self._apply_record(key, parts[2:])
+            return SwitchOutcome(None, None, None, False)
+        _, why_word, dl_word, id_word, over_word, *fields = parts
         self._apply_record(key, fields)
         dl = int(dl_word) / 1e9 if dl_word else None
         log_id = int(id_word) if id_word else None
-        return SwitchOutcome(dl, log_id, over_word == "1")
+        return SwitchOutcome(
+            cast(ForcedSwitchReason, why_word), dl, log_id, over_word == "1"
+        )
 
     def end(
         self,
@@ -289,8 +301,14 @@ class LeaseCore:
 def _record(fields: list[str]) -> Record | None:
     if not fields[0]:
         return None
-    epoch, seq, expires, leave_by = (int(field) if field else None for field in fields)
-    return Record(epoch or 0, seq or 0, expires, leave_by)
+    epoch, seq, expires, leave_by, leave_reason = fields
+    return Record(
+        int(epoch),
+        int(seq),
+        int(expires) if expires else None,
+        int(leave_by) if leave_by else None,
+        cast(ForcedSwitchReason, leave_reason) if leave_reason else None,
+    )
 
 
 def _key(key: LeaseKey) -> str:
@@ -307,11 +325,10 @@ def _nanos(at: float | None) -> str:
 
 @dataclass(slots=True)
 class HeldLease:
-    """A live lease, its login home, routine grace reason, and client key mark."""
+    """A live lease, its login home, and client key mark."""
 
     lease: Lease
     home: str
-    reason: ForcedSwitchReason | None = None
     client_mark: str | None = None
 
 
@@ -334,6 +351,15 @@ class LeaseTable:
             self._db.execute("pragma journal_mode=wal")
             self._db.execute("pragma synchronous=full")
             self._db.executescript(_SCHEMA)
+            cols = {
+                row[1]
+                for row in self._db.execute("pragma table_info(sessions)").fetchall()
+            }
+            if "leave_reason" not in cols:
+                self._db.execute(
+                    "alter table sessions add column "
+                    "leave_reason text not null default ''"
+                )
         except BaseException:
             self._db.close()
             raise
@@ -342,16 +368,25 @@ class LeaseTable:
         """Return every saved session, and the last epoch that was given out.
 
         This ends the leases of the removed direct mode at `now`, because their
-        clients never got proxy credentials.
+        clients never got proxy credentials, and migrates legacy grace reasons.
         """
         with closing(self._db.cursor()) as cur:
-            rows = cur.execute("select * from sessions").fetchall()
+            rows = cur.execute(
+                "select client, lease_id, epoch, seq, expires_ns, leave_by_ns, "
+                "leave_reason, ended_at, lease from sessions"
+            ).fetchall()
             saved_last = cur.execute("select last from epochs").fetchone()
         last = int(saved_last[0]) if saved_last else 0
-        live = {(row[0], row[1]) for row in rows if row[6] is None}
-        sessions = {(row[0], row[1]): _session(row[2:], now) for row in rows}
-        if ended := {key: sessions[key] for key in live if not sessions[key].held}:
-            self.save(ended, last)
+        sessions: dict[LeaseKey, SavedSession] = {}
+        changed: dict[LeaseKey, SavedSession] = {}
+        for row in rows:
+            key = (row[0], row[1])
+            session, migrated = _session(row[2:], now)
+            sessions[key] = session
+            if migrated or (row[7] is None and not session.held):
+                changed[key] = session
+        if changed:
+            self.save(changed, last)
         return sessions, last
 
     def save(self, sessions: Mapping[LeaseKey, SavedSession | None], last: int) -> None:
@@ -365,7 +400,10 @@ class LeaseTable:
                     )
                 else:
                     cur.execute(
-                        "replace into sessions values (?, ?, ?, ?, ?, ?, ?, ?)",
+                        "replace into sessions ("
+                        "client, lease_id, epoch, seq, expires_ns, leave_by_ns, "
+                        "leave_reason, ended_at, lease"
+                        ") values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (*key, *_row(session)),
                     )
             cur.execute("delete from epochs")
@@ -381,28 +419,61 @@ def _row(session: SavedSession) -> tuple[str | float | None, ...]:
     facts = held and {
         "lease": asdict(held.lease),
         "home": held.home,
-        "reason": held.reason,
         "client_mark": held.client_mark,
     }
-    numbers = ("" if value is None else str(value) for value in session.record)
-    return (*numbers, session.ended_at, json.dumps(facts, separators=(",", ":")))
+    rec = session.record
+    return (
+        str(rec.epoch),
+        str(rec.seq),
+        "" if rec.expires is None else str(rec.expires),
+        "" if rec.leave_by is None else str(rec.leave_by),
+        rec.leave_reason or "",
+        session.ended_at,
+        json.dumps(facts, separators=(",", ":")),
+    )
 
 
 def _session(
-    row: tuple[str, str, str, str, float | None, str], now: float
-) -> SavedSession:
-    epoch, seq, expires, leave_by, ended_at, facts = row
-    record = Record(int(epoch), int(seq), _number(expires), _number(leave_by))
+    row: tuple[str, str, str, str, str, float | None, str], now: float
+) -> tuple[SavedSession, bool]:
+    epoch, seq, expires, leave_by, leave_reason_raw, ended_at, facts = row
+    exp = _number(expires)
+    by = _number(leave_by)
+    leave_reason: ForcedSwitchReason | None = (
+        cast(ForcedSwitchReason, leave_reason_raw) if leave_reason_raw else None
+    )
     if ended_at is not None:
-        return SavedSession(record, ended_at, None)
+        rec = Record(int(epoch), int(seq), exp, by, leave_reason)
+        return SavedSession(rec, ended_at, None), False
     held = json.loads(facts)
     raw_lease = held["lease"]
     if not isinstance(raw_lease, dict):
         raise TypeError("saved lease must be a JSON object")
     if raw_lease.get("proxy_mode") is False:
-        return SavedSession(Record(record.epoch, record.seq), now, None)
-    held["lease"] = Lease(**{k: v for k, v in raw_lease.items() if k in _LEASE_FIELDS})
-    return SavedSession(record, None, HeldLease(**held))
+        return SavedSession(Record(int(epoch), int(seq)), now, None), True
+    migrated = False
+    legacy_reason = held.get("reason")
+    if by is not None and leave_reason is None:
+        leave_reason = (
+            legacy_reason
+            if legacy_reason in _ROUTINE_SWITCH_REASONS
+            else "scope_changed"
+        )
+        migrated = True
+    record = Record(int(epoch), int(seq), exp, by, leave_reason)
+    lease = Lease(**{k: v for k, v in raw_lease.items() if k in _LEASE_FIELDS})
+    return (
+        SavedSession(
+            record,
+            None,
+            HeldLease(
+                lease=lease,
+                home=held["home"],
+                client_mark=held.get("client_mark"),
+            ),
+        ),
+        migrated,
+    )
 
 
 def _number(text: str) -> int | None:

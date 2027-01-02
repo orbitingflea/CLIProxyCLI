@@ -1,12 +1,12 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use Bool, Option, Some, None, false, inl, inr, true, ℕ, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from Rattle.leases.specs use
-    AckedLog, AckedWake, At, Began, Closing, Dead, Ended, Forgotten, FreshWake, Granted, HasWake, Holds, IsRoutine,
-    Logged, LogsKept, Means, Others, Renewed, RoutineBy, Seen, SeqKept, SeqsKept, Served, Steady, Switched, TimesKept,
-    Unlogged, WakeAt, WakesKept
+    AckedLog, AckedWake, At, Began, Closing, Dead, EffectiveReason, Ended, Forgotten, FreshWake, Granted, HasWake, Holds,
+    IsRoutine, LeaveBy, Logged, LogsKept, Means, Others, Renewed, RoutineBy, Seen, SeqKept, SeqsKept, Served, Steady,
+    Switched, TimesKept, Unlogged, WakeAt, WakesKept
 from Rattle.leases.types use
-    AckLog, AckWake, Answer, Done, End, Event, Forget, Grant, Live, Notice, Offer, Over, Reason, Refused, Renew,
-    Session, Switch, SwitchAsk, Table, Visit
+    AckLog, AckWake, Answer, Done, End, Event, Forget, Grace, Grant, Live, NoSwitch, Notice, Offer, Over, Reason,
+    Refused, Renew, Session, Switch, SwitchAsk, Table, Visit
 from Rattle.leases.types use Ended as EndedAns, Switched as SwitchedAns
 from std.Path use refl, subst, sym
 
@@ -55,7 +55,7 @@ grant-replaces-old-for-good old new index old_epoch offer answer old_s at_old eq
     (_, _, _, _, _, inl ((_, _, _, _, (known, at_k, _, lt_ep)), _, _, _, _, _, _, at_new, _)) _ =
   let same_s : known ≡ old_s = grind (at_k, at_old) in
   let lt : old_epoch < offer.epoch = grind (same_s, eq_ep, lt_ep) in
-  (inr (record { epoch = offer.epoch; seq = offer.seq; live = Some (record { expires = offer.expires; leave_by = None; }); announced = None; }, at_new, grind lt),
+  (inr (record { epoch = offer.epoch; seq = offer.seq; live = Some (record { expires = offer.expires; leave = None; }); announced = None; }, at_new, grind lt),
     λ session at eq. absurd (grind (at, at_new, eq, lt)))
 
 pub renew-over-is-final
@@ -72,14 +72,15 @@ renew-over-is-final old new index expires visit (steady, _, _, _, _, renewed) se
     ]
 
 pub switch-over-is-final
-  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (dl emitted_id : Option ℕ)
-    → Step old (Switch index visit ask) (SwitchedAns dl emitted_id true) new
+  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (eff : Reason) (dl emitted_id : Option ℕ)
+    → Step old (Switch index visit ask) (SwitchedAns eff dl emitted_id true) new
     → Dead new index visit.epoch
-switch-over-is-final old new index visit ask dl emitted_id (_, _, _, _, _, switched) =
+switch-over-is-final old new index visit ask eff dl emitted_id (_, _, _, _, _, switched) =
   elim switched.4 [
     | inl (_, over, _) ↦ absurd (grind over)
     | inr (inl (_, _, _, over, _, _, _)) ↦ absurd (grind over)
-    | inr (inr (old_s, was, dl', em', ov', at_o, eq_ep, live_o, eq_ans, (_, _, (new_s, at_n, eq_ep_n, _, _, out)))) ↦
+    | inr (inr (inl (_, _, _, _, _, no_sw, _))) ↦ absurd (grind no_sw)
+    | inr (inr (inr (old_s, was, eff', dl', em', ov', at_o, eq_ep, live_o, eq_ans, (_, _, _, (new_s, at_n, eq_ep_n, _, _, out))))) ↦
       elim out [
         | inl (_, _, none_n, _, _) ↦
           (inr (new_s, at_n, grind eq_ep_n), λ session at same. grind (at, at_n, none_n))
@@ -173,7 +174,7 @@ pub deadline-holds
     → (live : Live) → Holds table index visit.epoch live
     → Served table index visit answer → answer ≡ Over
 deadline-holds table index by visit answer (_, soon) late live (session, at, same, is) (inl (l2, (s2, at2, same2, is2), stands)) =
-  let (first, left, early) = soon session live at same is in grind (at, at2, is, is2, left, early, late, stands)
+  let (g, left, early) = soon session live at same is in grind (at, at2, is, is2, left, early, late, stands)
 deadline-holds table index by visit answer closing late live held (inr (_, over)) = over
 
 -- Restarts (loading saved sessions with `floor = last`).
@@ -201,50 +202,86 @@ late-request-refused-after-restart old new after index place seq session answer 
 late-request-refused-after-restart old new after index place seq session answer _ at some late (inl ((_, _, fresh), _, _, _, _, _, _, _, _, _, _)) =
   absurd (elim (fresh session at) [ inl above ↦ grind only (above, late) | inr (none, _) ↦ grind only (none, some) ])
 
--- 6. Routine grace vs immediate revocation.
+-- 6. Routine grace vs immediate revocation, and grace-reason continuity when cause clears.
 
 pub routine-gets-grace
-  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (was : Live) (answer : Answer)
+  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (r : Reason) (was : Live) (answer : Answer)
     → Holds old index visit.epoch was → visit.now < was.expires
-    → IsRoutine ask.reason → 0 < ask.grace
-    → ((by : ℕ) → was.leave_by ≡ Some by → visit.now < by)
+    → ask.reason ≡ Some r → IsRoutine r → 0 < ask.grace
+    → ((g : Grace) → was.leave ≡ Some g → visit.now < g.by)
     → Switched old index visit ask answer new
     → (is : Live) × (by : ℕ) × (em : Option ℕ)
         × Holds new index visit.epoch is
-        × (answer ≡ SwitchedAns (Some by) em false)
-        × (is.leave_by ≡ Some by)
+        × (answer ≡ SwitchedAns r (Some by) em false)
+        × (is.leave ≡ Some (record { by = by; reason = r; }))
         × RoutineBy visit ask was by
-routine-gets-grace old new index visit ask was answer held lt_exp rout pos_g lb_fut switched =
+routine-gets-grace old new index visit ask r was answer held lt_exp eq_r rout pos_g lb_fut switched =
   elim switched.4 [
     | inl (free, _, _) ↦ absurd (free was held)
     | inr (inl (w2, h2, le_exp, _, _, _, _)) ↦ absurd (grind (held, h2, lt_exp, le_exp))
-    | inr (inr (old_s, w2, dl, em, ov, at_o, eq_ep, is_o, eq_ans, (_, _, (new_s, at_n, eq_ep_n, _, _, out)))) ↦
+    | inr (inr (inl (_, _, _, no_r, _, _, _))) ↦ absurd (grind (eq_r, no_r))
+    | inr (inr (inr (old_s, w2, eff, dl, em, ov, at_o, eq_ep, is_o, eq_ans, (_, eff_r, _, (new_s, at_n, eq_ep_n, _, _, out))))) ↦
       let same_w : w2 ≡ was = grind (held, at_o, is_o) in
+      let same_r : eff ≡ r = elim eff_r [ inl sr ↦ grind (eq_r, sr) | inr (nr, _, _, _) ↦ absurd (grind (eq_r, nr)) ] in
       elim out [
         | inl (_, _, _, _, why_over) ↦
-          let (by, eq_lb, le_now) = why_over rout pos_g in
-          absurd (grind (lb_fut by (grind (same_w, eq_lb)), le_now))
+          let (g, eq_lb, le_now) = why_over (subst IsRoutine (sym same_r) rout) pos_g in
+          absurd (grind (lb_fut g (grind (same_w, eq_lb)), le_now))
         | inr (ov_f, is, live_n, _, _, _, by, eq_lb, eq_dl, _, _, _, _, rby) ↦
-          (is, by, em, (new_s, at_n, eq_ep_n, live_n), grind (eq_ans, eq_dl, ov_f), eq_lb, subst (λ l. RoutineBy visit ask l by) same_w rby)
+          (is, by, em, (new_s, at_n, eq_ep_n, live_n), grind (eq_ans, same_r, eq_dl, ov_f),
+            grind (eq_lb, same_r), subst (λ l. RoutineBy visit ask l by) same_w rby)
       ]
   ]
 
-pub immediate-ends-and-wakes-proxy
-  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (was : Live) (answer : Answer)
+pub grace-continues-after-cause-clears
+  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (was : Live) (g : Grace) (answer : Answer)
     → Holds old index visit.epoch was → visit.now < was.expires
-    → ((IsRoutine ask.reason → ⊥) ⊎ (ask.grace ≡ 0))
+    → ask.reason ≡ None → was.leave ≡ Some g
     → Switched old index visit ask answer new
-    → Dead new index visit.epoch × FreshWake old new index visit.epoch
-immediate-ends-and-wakes-proxy old new index visit ask was answer held lt_exp imm switched =
+    → (dl em : Option ℕ) × (ov : Bool)
+        × (answer ≡ SwitchedAns g.reason dl em ov)
+        × (((ov ≡ true) × (dl ≡ None) × Dead new index visit.epoch)
+            ⊎ ((ov ≡ false) × (is : Live) × (by : ℕ) × Holds new index visit.epoch is
+                × (is.leave ≡ Some (record { by = by; reason = g.reason; }))
+                × (dl ≡ Some by) × (by ≤ g.by)))
+grace-continues-after-cause-clears old new index visit ask was g answer held lt_exp eq_none eq_leave switched =
   elim switched.4 [
     | inl (free, _, _) ↦ absurd (free was held)
     | inr (inl (w2, h2, le_exp, _, _, _, _)) ↦ absurd (grind (held, h2, lt_exp, le_exp))
-    | inr (inr (old_s, w2, dl, em, ov, at_o, eq_ep, is_o, _, (_, _, (new_s, at_n, eq_ep_n, _, _, out)))) ↦
+    | inr (inr (inl (w2, h2, _, _, no_leave, _, _))) ↦ absurd (grind (held, h2, eq_leave, no_leave))
+    | inr (inr (inr (old_s, w2, eff, dl, em, ov, at_o, eq_ep, is_o, eq_ans, (_, eff_r, _, (new_s, at_n, eq_ep_n, _, _, out))))) ↦
+      let same_w : w2 ≡ was = grind (held, at_o, is_o) in
+      let same_r : eff ≡ g.reason = elim eff_r [
+        | inl sr ↦ absurd (grind (eq_none, sr))
+        | inr (_, g2, l2, eq_gr) ↦ grind (same_w, eq_leave, l2, eq_gr)
+      ] in
+      (dl, em, ov, grind (eq_ans, same_r),
+        elim out [
+          | inl (ov_t, dl_n, none_n, _, _) ↦
+            inl (ov_t, dl_n, (inr (new_s, at_n, grind eq_ep_n), λ session at eq. grind (at, at_n, none_n)))
+          | inr (ov_f, is, live_n, _, _, _, by, eq_lb, eq_dl, _, _, _, le_g, _) ↦
+            inr (ov_f, is, by, (new_s, at_n, eq_ep_n, live_n), grind (eq_lb, same_r), eq_dl, le_g g (grind (same_w, eq_leave)))
+        ])
+  ]
+
+pub immediate-ends-and-wakes-proxy
+  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (r : Reason) (was : Live) (answer : Answer)
+    → Holds old index visit.epoch was → visit.now < was.expires
+    → ask.reason ≡ Some r → ((IsRoutine r → ⊥) ⊎ (ask.grace ≡ 0))
+    → Switched old index visit ask answer new
+    → Dead new index visit.epoch × FreshWake old new index visit.epoch
+immediate-ends-and-wakes-proxy old new index visit ask r was answer held lt_exp eq_r imm switched =
+  elim switched.4 [
+    | inl (free, _, _) ↦ absurd (free was held)
+    | inr (inl (w2, h2, le_exp, _, _, _, _)) ↦ absurd (grind (held, h2, lt_exp, le_exp))
+    | inr (inr (inl (_, _, _, no_r, _, _, _))) ↦ absurd (grind (eq_r, no_r))
+    | inr (inr (inr (old_s, w2, eff, dl, em, ov, at_o, eq_ep, is_o, _, (_, eff_r, _, (new_s, at_n, eq_ep_n, _, _, out))))) ↦
+      let same_r : eff ≡ r = elim eff_r [ inl sr ↦ grind (eq_r, sr) | inr (nr, _, _, _) ↦ absurd (grind (eq_r, nr)) ] in
       elim out [
         | inl (_, _, none_n, fw, _) ↦
           ((inr (new_s, at_n, grind eq_ep_n), λ session at eq. grind (at, at_n, none_n)), fw)
         | inr (_, _, _, _, r_ok, g_pos, _, _, _, _, _, _, _, _) ↦
-          elim imm [ inl nr ↦ absurd (nr r_ok) | inr g0 ↦ absurd (grind (g_pos, g0)) ]
+          elim imm [ inl nr ↦ absurd (nr (subst IsRoutine same_r r_ok)) | inr g0 ↦ absurd (grind (g_pos, g0)) ]
       ]
   ]
 
@@ -320,15 +357,16 @@ ack-wake-clears old new index epoch ver answer at_w (inr (no_w, _, _)) = absurd 
 -- 8. Deduplicated reliable switch emission (within one daemon run).
 
 pub dedup-same-switch
-  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (old_s : Session) (dl emitted_id : Option ℕ) (is_over : Bool)
-    → At old index old_s → old_s.announced ≡ Some (record { reason = ask.reason; deadline = dl; })
-    → Switched old index visit ask (SwitchedAns dl emitted_id is_over) new
+  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (old_s : Session) (eff : Reason) (dl emitted_id : Option ℕ) (is_over : Bool)
+    → At old index old_s → old_s.announced ≡ Some (record { reason = eff; deadline = dl; })
+    → Switched old index visit ask (SwitchedAns eff dl emitted_id is_over) new
     → (emitted_id ≡ None) × (new.emitted ≡ old.emitted)
-dedup-same-switch old new index visit ask old_s dl emitted_id is_over at_o ann switched =
+dedup-same-switch old new index visit ask old_s eff dl emitted_id is_over at_o ann switched =
   elim switched.4 [
     | inl (_, over, _) ↦ absurd (grind over)
     | inr (inl (_, _, _, over, _, _, _)) ↦ absurd (grind over)
-    | inr (inr (s2, _, dl2, em2, ov2, at2, _, _, eq_ans, (_, em_branch, _))) ↦
+    | inr (inr (inl (_, _, _, _, _, no_sw, _))) ↦ absurd (grind no_sw)
+    | inr (inr (inr (s2, _, eff2, dl2, em2, ov2, at2, _, _, eq_ans, (_, _, em_branch, _)))) ↦
       elim em_branch [
         | inl (_, none_em, eq_em) ↦ (grind (eq_ans, none_em), eq_em)
         | inr (diff, _, _, _) ↦ absurd (diff (grind (at_o, at2, ann, eq_ans)))
@@ -336,15 +374,16 @@ dedup-same-switch old new index visit ask old_s dl emitted_id is_over at_o ann s
   ]
 
 pub notice-starts-unlogged
-  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (dl : Option ℕ) (id : ℕ) (is_over : Bool)
+  : (old new : Table) (index : ℕ) (visit : Visit) (ask : SwitchAsk) (eff : Reason) (dl : Option ℕ) (id : ℕ) (is_over : Bool)
     → old.logged ≤ old.emitted
-    → Switched old index visit ask (SwitchedAns dl (Some id) is_over) new
+    → Switched old index visit ask (SwitchedAns eff dl (Some id) is_over) new
     → Unlogged new id
-notice-starts-unlogged old new index visit ask dl id is_over ord switched =
+notice-starts-unlogged old new index visit ask eff dl id is_over ord switched =
   elim switched.4 [
     | inl (_, over, _) ↦ absurd (grind over)
     | inr (inl (_, _, _, over, _, _, _)) ↦ absurd (grind over)
-    | inr (inr (_, _, _, _, _, _, _, _, eq_ans, (_, em_branch, _))) ↦
+    | inr (inr (inl (_, _, _, _, _, no_sw, _))) ↦ absurd (grind no_sw)
+    | inr (inr (inr (_, _, _, _, _, _, _, _, _, eq_ans, (_, _, em_branch, _)))) ↦
       elim em_branch [
         | inl (_, none_em, _) ↦ absurd (grind (eq_ans, none_em))
         | inr (_, _, eq_em, some_id) ↦ (grind (ord, switched.2, eq_em, eq_ans, some_id), grind (eq_em, eq_ans, some_id))
