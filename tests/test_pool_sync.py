@@ -30,6 +30,7 @@ def _config(path: Path, *, disabled: bool = False) -> Config:
     return parse_config(
         {
             "state_dir": str(path),
+            "probe_s": 0.0,
             "clients": [
                 {
                     "name": "runner",
