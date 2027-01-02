@@ -442,17 +442,6 @@ class CLIProxyDaemon:
         assert self._proxy is not None
         self._proxy.apply_config(cfg)
 
-    def close_proxy(self) -> None:
-        """Give up the proxy address and end every tunnel."""
-        with self._lock:
-            proxy, self._proxy = self._proxy, None
-            self._ca_cert_path = self._ca_cert_pem = None
-        try:
-            if proxy is not None:
-                self._run(proxy.stop())
-        finally:
-            self.engine.set_tunnel_waker(None)
-
     def _proxy_info(self) -> tuple[tuple[str, int] | None, str | None, str | None]:
         with self._lock:
             proxy, ca_path, ca_pem = self._proxy, self._ca_cert_path, self._ca_cert_pem

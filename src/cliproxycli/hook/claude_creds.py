@@ -218,7 +218,6 @@ class ClaudeWrite:
 
     payload: dict[str, Any]
     machine_ids: dict[str, str]
-    allow: Callable[[LeaseRecord], bool] | None = None
     on_written: Callable[[LeaseRecord], None] | None = None
     force_transcript_sync: bool = False
 
@@ -226,15 +225,12 @@ class ClaudeWrite:
 def _pin_claude(
     owner: LeaseOwner,
     root: str,
-    allow: Callable[[LeaseRecord], bool] | None,
     expected: str | None = None,
-) -> tuple[str, str] | None:
+) -> tuple[str, str]:
     with (
         leases_lock(root) as directory,
         owner.credentials(root, directory, provider="claude") as (rec, path),
     ):
-        if allow is not None and not allow(rec):
-            return None
         real = os.path.realpath(path)
         if (expected is not None and real != expected) or rec.container_dir is None:
             raise HookError(EXIT_DAEMON_ERROR, "lease_superseded")
@@ -247,12 +243,9 @@ def write_claude_leased(
     spec: ClaudeWrite,
     *,
     container_locked: bool = False,
-) -> bool:
+) -> None:
     """Publish Claude files and transcripts without blocking `leases_lock`."""
-    pinned = _pin_claude(owner, root, spec.allow)
-    if pinned is None:
-        return False
-    cdir, target = pinned
+    cdir, target = _pin_claude(owner, root)
     identity = None
     written_rec: LeaseRecord | None = None
     waited = 0.0
@@ -267,8 +260,6 @@ def write_claude_leased(
                             with owner.credentials(
                                 root, directory, provider="claude"
                             ) as (rec, path):
-                                if spec.allow is not None and not spec.allow(rec):
-                                    return False
                                 if os.path.realpath(path) != target:
                                     raise HookError(
                                         EXIT_DAEMON_ERROR, "lease_superseded"
@@ -286,12 +277,10 @@ def write_claude_leased(
                             break
                 if waited >= DEFAULT_LOCK_TIMEOUT_S:
                     raise TimeoutError("timed out waiting for leases lock")
-                if _pin_claude(owner, root, spec.allow, target) is None:
-                    return False
+                _pin_claude(owner, root, target)
                 waited += max(0.001, time.monotonic() - t0)
         finally:
             if identity is not None and written_rec is not None:
                 with written_rec.open_config_dir(root) as path:
                     if os.path.realpath(path) == target:
                         sync_claude_transcript_identity(path, identity)
-    return True

@@ -957,9 +957,7 @@ def test_claude_write_retries_contention_independently_of_wait_duration(
             mp.setattr(hook_claude_write.time, "monotonic", lambda: now_t[0])
             mp.setattr(hook_claude_write, "try_leases_lock", _flaky_try)
             mp.setattr(hook_claude_write, "ClaudeCredLocks", _slow_locks)
-            assert hook_claude_write.write_claude_leased(
-                cfg.containers_root, owner, spec
-            )
+            hook_claude_write.write_claude_leased(cfg.containers_root, owner, spec)
             assert misses[0] == 0
 
             mp.setattr(hook_claude_write, "ClaudeCredLocks", orig_locks)

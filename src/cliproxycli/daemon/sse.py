@@ -74,9 +74,8 @@ class SseSubscription:
 class EventHub:
     """Fan-out broker isolating `PoolEvent` streams per authenticated client."""
 
-    def __init__(self, engine: PoolEngine, *, queue_size: int = 256) -> None:
+    def __init__(self, engine: PoolEngine) -> None:
         self._engine = engine
-        self._queue_size = max(1, queue_size)
         self._lock = threading.Lock()
         self._subs: list[SseSubscription] = []
         self._seq = 0
@@ -108,7 +107,7 @@ class EventHub:
             )
             if client is None or client.role == "usage":
                 return None
-            sub = SseSubscription(self, client_name, loop, self._queue_size, client_key)
+            sub = SseSubscription(self, client_name, loop, 256, client_key)
             self._subs.append(sub)
             return sub
 
