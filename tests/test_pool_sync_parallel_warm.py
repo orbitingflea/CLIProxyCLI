@@ -223,7 +223,7 @@ def test_sync_single_cold_account_runs_inline_on_caller_thread(
         assert seen_tids == [caller_tid]
 
 
-def test_sync_parallel_warm_propagates_program_error_and_cancels_queued(
+def test_sync_parallel_warm_propagates_program_error_and_skips_unsubmitted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = FakeClock()
@@ -253,21 +253,24 @@ def test_sync_parallel_warm_propagates_program_error_and_cancels_queued(
         for aid, _, _, _ in leases:
             orig = adapters[aid].issue_credential
 
-            def slow(ctx: LeaseContext, _orig: Any = orig) -> IssuedCredential:
+            def immediate_after_failure(
+                ctx: LeaseContext, _orig: Any = orig
+            ) -> IssuedCredential:
                 nonlocal started
                 with lock:
                     started += 1
                     if started >= pool_sync._WARMS_AT_ONCE - 1:
                         workers_ready.set()
                 first_failed.wait(timeout=5.0)
-                threading.Event().wait(0.15)
                 return _orig(ctx)
 
-            monkeypatch.setattr(adapters[aid], "issue_credential", slow)
+            monkeypatch.setattr(
+                adapters[aid], "issue_credential", immediate_after_failure
+            )
 
         with pytest.raises(ProgramError, match="account-state has ended"):
             engine.sync("runner", [SyncItem(tok) for _, _, _, tok in leases])
-        assert started < total - 1
+        assert started == pool_sync._WARMS_AT_ONCE - 1
         assert not [
             thr
             for thr in threading.enumerate()
