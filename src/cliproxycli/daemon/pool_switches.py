@@ -56,20 +56,49 @@ def _log_acker_locked(engine: PoolEngine) -> Callable[[int], None]:
 
 
 class _SwitchSnapshots(Mapping[str, UsageSnapshot]):
-    """Read each account at most once during one locked switch evaluation."""
+    """Cache account snapshots lazily during one locked switch evaluation."""
 
-    def __init__(self, states: AccountStates) -> None:
+    def __init__(
+        self,
+        states: AccountStates,
+        *,
+        include_cooldowns: bool = False,
+        plain: dict[str, UsageSnapshot] | None = None,
+        for_use: dict[str, UsageSnapshot] | None = None,
+    ) -> None:
         states.check()
         self._states = states
-        self._read: dict[str, UsageSnapshot] = {}
+        self._include_cooldowns = include_cooldowns
+        self._plain: dict[str, UsageSnapshot] = {} if plain is None else plain
+        self._for_use: dict[str, UsageSnapshot] = {} if for_use is None else for_use
+
+    def for_use_view(self) -> _SwitchSnapshots:
+        return _SwitchSnapshots(
+            self._states,
+            include_cooldowns=True,
+            plain=self._plain,
+            for_use=self._for_use,
+        )
 
     def __getitem__(self, aid: str) -> UsageSnapshot:
-        if aid not in self._read:
-            snap = self._states.get(aid)
-            if snap is None:
+        if self._include_cooldowns:
+            if aid not in self._for_use:
+                if aid not in self._states:
+                    raise KeyError(aid)
+                plain = self._plain.get(aid)
+                if plain is not None and plain.shut_out:
+                    self._for_use[aid] = plain
+                else:
+                    snap = self._states.for_use(aid)
+                    self._for_use[aid] = snap
+                    if snap.limited_until is None:
+                        self._plain.setdefault(aid, snap)
+            return self._for_use[aid]
+        if aid not in self._plain:
+            if aid not in self._states:
                 raise KeyError(aid)
-            self._read[aid] = snap
-        return self._read[aid]
+            self._plain[aid] = self._states[aid]
+        return self._plain[aid]
 
     def __contains__(self, aid: object) -> bool:
         return aid in self._states
@@ -288,12 +317,18 @@ def find_switches_locked(
     """Return the switches that the leases of `group` need now."""
     found: dict[tuple[str, str], ForcedSwitch] = {}
     can_start: CanStart = {}
+    start_snapshots = (
+        pool.snapshots.for_use_view()
+        if isinstance(pool.snapshots, _SwitchSnapshots)
+        else _SwitchSnapshots(engine.snapshots, include_cooldowns=True)
+    )
+    start_pool = replace(pool, snapshots=start_snapshots)
     for held in group:
         lease = held.lease
         if lease.expires_at <= pool.now:
             continue
         lost = lost_reason_locked(engine, held)
-        sw = forced_switch(lease, lost, pool, can_start)
+        sw = forced_switch(lease, lost, pool, can_start, start_pool=start_pool)
         leave_by = engine.lease_core.records[lease.key].leave_by
         if sw is None and leave_by is not None:
             reason = held.reason or "scope_changed"
