@@ -465,3 +465,32 @@ def test_doctor_unreconciled_template_drift_hints_check_not_sync(
     assert containers["details"]["template_drifts"] >= 1
     assert "templates check --provider claude" in containers["hint"]
     assert "templates sync" not in containers["hint"]
+
+
+def test_doctor_recent_stale_lease_retained_by_gc_does_not_hint_gc(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    croot = home / ".agent-containers"
+    cdir = croot / "term-claude-1"
+    leases = croot / "_leases"
+    cdir.mkdir(parents=True)
+    leases.mkdir(parents=True)
+    (leases / "recent.json").write_text(
+        json.dumps(
+            {"lease_id": "recent", "expires_at": 1.0, "container_dir": str(cdir)}
+        ),
+        encoding="utf-8",
+    )
+    env = {"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""}
+
+    rc, out, _ = _run_doctor_cli(
+        ["--home", str(home), "doctor", "--json", "--offline", "--provider", "claude"],
+        env=env,
+    )
+    assert rc == 0
+    containers = _by_name(json.loads(out))["containers"]
+    assert containers["status"] == "ok"
+    assert containers["details"]["stale_leases"] == 1
+    assert "hint" not in containers

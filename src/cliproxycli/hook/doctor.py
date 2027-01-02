@@ -16,6 +16,7 @@ from typing import Any, TextIO
 from cliproxycli._forwarder_shared import forwarder_port, parse_base_url
 from cliproxycli._validate import is_key
 from cliproxycli.hook.container import PROVIDERS
+from cliproxycli.hook.container_gc import gc_containers
 from cliproxycli.hook.container_links import LEASES_DIR
 from cliproxycli.hook.http_client import HttpClient, HttpError
 from cliproxycli.hook.lease_record import opt_str
@@ -383,7 +384,7 @@ def _containers_path_error(root: str) -> dict[str, Any] | None:
         if os.path.islink(root):
             return _item("containers", "fail", f"dangling symlink: {root}")
         parent = os.path.dirname(root) or "/"
-        while parent != "/" and not os.path.exists(parent):
+        while parent != "/" and not os.path.lexists(parent):
             parent = os.path.dirname(parent) or "/"
         if not os.path.isdir(parent) or not os.access(
             parent, os.R_OK | os.W_OK | os.X_OK
@@ -421,7 +422,7 @@ def _container_hints(
     providers: tuple[str, ...],
     *,
     explicit_providers: bool,
-    stale: int,
+    reclaimable: int,
     template_cmd: str | None,
 ) -> str:
     prefix = ["cliproxycli-hook"]
@@ -431,7 +432,7 @@ def _container_hints(
         prefix.extend(("--containers-dir", shlex.quote(cdir)))
     base = " ".join(prefix)
     cmds: list[str] = []
-    if stale > 0:
+    if reclaimable > 0:
         cmds.append(f"{base} gc")
     if template_cmd is not None:
         prov_args = (
@@ -455,9 +456,16 @@ def _check_containers(
     if err_item := _containers_path_error(cfg.containers_root):
         return err_item
     try:
+        now = time.time()
         with lease_directory(cfg.containers_root) as dir_fd:
-            scan = scan_leases(dir_fd, time.time())
+            scan = scan_leases(dir_fd, now)
         active, stale = len(set(scan.owners.values())), len(scan.stale)
+        gc_plan = gc_containers(cfg.containers_root, now=now, dry_run=True)
+        reclaimable = (
+            len(gc_plan["removed_leases"])
+            + len(gc_plan["removed_containers"])
+            + len(gc_plan["removed_links"])
+        )
         ops = plan_templates(cfg.host_home, cfg.containers_root, providers)
         syncable = sum(op.action not in ("unchanged", "unreconciled") for op in ops)
         unreconciled = sum(op.action == "unreconciled" for op in ops)
@@ -480,7 +488,7 @@ def _check_containers(
         opts,
         providers,
         explicit_providers=explicit_providers,
-        stale=stale,
+        reclaimable=reclaimable,
         template_cmd=template_cmd,
     )
     summary = f"{active} active, {stale} stale lease(s), {drifts} template drift(s)"
