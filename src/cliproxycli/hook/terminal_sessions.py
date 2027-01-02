@@ -9,7 +9,7 @@ import re
 import sqlite3
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from itertools import chain
@@ -172,15 +172,25 @@ def _sessions(
             continue
         cwd = Path(os.fsdecode(raw_cwd))
         if cwd.is_absolute() and only in (None, cwd):
+            discovered = history(directory, provider, native_id)
+            if skip_calls and os.path.lexists(directory / ".terminal-call"):
+                continue
             rows += (
                 Session(directory, cwd, native, modified)
-                for native, modified in history(directory, provider, native_id).items()
+                for native, modified in discovered.items()
             )
     return sorted(rows, key=lambda row: (row.modified, row.native), reverse=True)
 
 
-def _titles_for_dir(directory: Path, provider: str) -> dict[str, str]:
+_TITLE_LIMIT = 72
+
+
+def _titles_for_dir(
+    directory: Path, provider: str, wanted: Collection[str]
+) -> dict[str, str]:
     titles: dict[str, str] = {}
+    if not wanted:
+        return titles
     if provider == "agy":
         db = directory / "gemini/antigravity-cli/conversation_summaries.db"
         if db.resolve() != db or not db.is_file():
@@ -192,9 +202,11 @@ def _titles_for_dir(directory: Path, provider: str) -> dict[str, str]:
             ) as con,
         ):
             for cid, title in con.execute(
-                "select conversation_id, title from conversation_summaries"
+                "select conversation_id, substr(title, 1, ?) "
+                "from conversation_summaries",
+                (_TITLE_LIMIT,),
             ):
-                if isinstance(cid, str) and isinstance(title, str):
+                if isinstance(cid, str) and cid in wanted and isinstance(title, str):
                     titles.setdefault(cid, title)
         return titles
     name, key, label = (
@@ -207,12 +219,25 @@ def _titles_for_dir(directory: Path, provider: str) -> dict[str, str]:
         if path.resolve() == path:
             for data in _jsonl_dicts(path):
                 cid, text = data.get(key), data.get(label)
-                if isinstance(cid, str) and isinstance(text, str):
+                if isinstance(cid, str) and cid in wanted and isinstance(text, str):
+                    clipped = text[:_TITLE_LIMIT]
                     if provider == "codex":
-                        titles[cid] = text
-                    else:
-                        titles.setdefault(cid, text)
+                        titles[cid] = clipped
+                    elif cid not in titles:
+                        titles[cid] = clipped
+                        if len(titles) == len(wanted):
+                            break
     return titles
+
+
+def _titles_for_rows(rows: list[Session], provider: str) -> dict[Path, dict[str, str]]:
+    wanted_by_dir: dict[Path, set[str]] = {}
+    for row in rows:
+        wanted_by_dir.setdefault(row.directory, set()).add(row.native)
+    return {
+        directory: _titles_for_dir(directory, provider, wanted)
+        for directory, wanted in wanted_by_dir.items()
+    }
 
 
 def _query_agy_summary(db: Path, native: str, column: str) -> str:
@@ -263,18 +288,10 @@ def choose(
         )
     if request.resume == "last":
         return rows[0]
-    show_title = out_stream.isatty()
-    titles_by_dir: dict[Path, dict[str, str]] = {}
+    titles_by_dir = _titles_for_rows(rows, provider) if out_stream.isatty() else {}
     for index, row in enumerate(rows, 1):
         date = time.strftime("%Y-%m-%d %H:%M", time.localtime(row.modified / 1e9))
-        if show_title:
-            dir_titles = titles_by_dir.get(row.directory)
-            if dir_titles is None:
-                dir_titles = _titles_for_dir(row.directory, provider)
-                titles_by_dir[row.directory] = dir_titles
-            raw_label = dir_titles.get(row.native, "")[:72]
-        else:
-            raw_label = ""
+        raw_label = titles_by_dir.get(row.directory, {}).get(row.native, "")
         label = "".join(ch if ch.isprintable() else " " for ch in raw_label)
         line = f"{index:3}  {date}  {row.native}  {str(row.cwd)!r}  {label}"
         out_stream.write(line.rstrip() + "\n")
