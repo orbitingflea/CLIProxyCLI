@@ -245,11 +245,20 @@ def test_sync_parallel_warm_propagates_program_error_and_skips_unsubmitted(
                 is_failing_worker = ticket_calls == total + pool_sync._WARMS_AT_ONCE
             if is_failing_worker:
                 workers_ready.wait(timeout=5.0)
-                first_failed.set()
                 raise ProgramError("account-state has ended")
             return orig_ticket()
 
+        orig_wait = pool_sync.wait
+
+        def release_after_failure(
+            fs: Any, **kwargs: Any
+        ) -> tuple[set[Any], set[Any]]:
+            done, not_done = orig_wait(fs, **kwargs)
+            first_failed.set()
+            return done, not_done
+
         monkeypatch.setattr(engine.snapshots, "ticket", fail_last_initial_worker)
+        monkeypatch.setattr(pool_sync, "wait", release_after_failure)
         for aid, _, _, _ in leases:
             orig = adapters[aid].issue_credential
 
@@ -268,8 +277,11 @@ def test_sync_parallel_warm_propagates_program_error_and_skips_unsubmitted(
                 adapters[aid], "issue_credential", immediate_after_failure
             )
 
-        with pytest.raises(ProgramError, match="account-state has ended"):
-            engine.sync("runner", [SyncItem(tok) for _, _, _, tok in leases])
+        try:
+            with pytest.raises(ProgramError, match="account-state has ended"):
+                engine.sync("runner", [SyncItem(tok) for _, _, _, tok in leases])
+        finally:
+            first_failed.set()
         assert started == pool_sync._WARMS_AT_ONCE - 1
         assert not [
             thr
