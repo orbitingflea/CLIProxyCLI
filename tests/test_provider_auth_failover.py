@@ -506,9 +506,14 @@ if m in ("swap", "swap_with_usage"):
     p.write_text(json.dumps(doc), encoding="utf-8")
     os.chmod(p, 0o600)
 if m == "swap_with_usage":
-    b = {{"model": "m", "remaining": 0.9, "resetTime": "2026-07-01T00:00:00Z"}}
+    b = {{
+        "id": "b1",
+        "window": "5h",
+        "remaining_fraction": 0.9,
+        "reset_time": "2026-07-01T00:00:00Z",
+    }}
     print(json.dumps({{"command": {{"name": "usage", "data": {{"groups": [
-        {{"name": "g", "buckets": [b]}}
+        {{"name": "claude", "buckets": [b]}}
     ]}}}}}}))
 print(json.dumps({{"status": "ERROR", "error": "invalid_grant"}}))
 """,
