@@ -186,7 +186,7 @@ def test_doctor_end_to_end_healthy_daemon_read_only_and_secret_free(
         assert checks["daemon"]["status"] == "ok"
         for prov in ("claude", "codex", "agy"):
             assert checks["daemon"]["accounts_by_provider"][prov]["total"] == 1
-            assert checks["daemon"]["accounts_by_provider"][prov]["usable"] == 1
+            assert checks["daemon"]["accounts_by_provider"][prov]["healthy"] == 1
         assert checks["proxy_ca"]["status"] == "ok"
         assert checks["proxy_ca"]["bytes"] > 100
         assert checks["proxy"]["status"] == "ok"
@@ -219,10 +219,12 @@ def test_doctor_local_forwarder_live_and_unreachable(tmp_path: Path) -> None:
     spec = HookDaemonSpec(use_fake_clock=False, refresh=("cl-1",))
     home = tmp_path / "home"
     home.mkdir()
-    base_port = _free_contiguous_ports(3)
-    dead_base = _free_contiguous_ports(3)
 
     with live_hook_daemon(tmp_path / "d", accounts, spec) as (_, _, daemon):
+        base_port = _free_contiguous_ports(3)
+        dead_base = _free_contiguous_ports(3)
+        while abs(dead_base - base_port) < 3:
+            dead_base = _free_contiguous_ports(3)
         assert daemon.proxy_address is not None
         ready = threading.Event()
         stop_loop: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
@@ -339,7 +341,7 @@ def test_doctor_daemon_auth_unreachable_and_exhausted_warnings(tmp_path: Path) -
         dchk = _by_name(rep_warn)["daemon"]
         assert dchk["status"] == "warn"
         assert dchk["accounts_by_provider"]["codex"]["disabled"] == 1
-        assert dchk["accounts_by_provider"]["codex"]["usable"] == 0
+        assert dchk["accounts_by_provider"]["codex"]["healthy"] == 0
         assert "codex" in dchk["detail"]
 
     dead_port = _free_port()
@@ -355,7 +357,27 @@ def test_doctor_daemon_auth_unreachable_and_exhausted_warnings(tmp_path: Path) -
 
 def test_doctor_proxy_ca_503_and_invalid_pem_via_stub(tmp_path: Path) -> None:
     ca_reply: list[tuple[int, bytes]] = [(503, b'{"error":"proxy_unavailable"}')]
-    usage_status: list[int] = [200]
+    usage_reply: list[tuple[int, bytes]] = [
+        (
+            200,
+            json.dumps(
+                {
+                    "now": time.time(),
+                    "pool_id": "p1",
+                    "visibility_scope": "full",
+                    "accounts": [
+                        {
+                            "provider": "claude",
+                            "disabled": False,
+                            "health": "healthy",
+                            "limited_until": time.time() + 120.0,
+                            "active_leases": 2,
+                        }
+                    ],
+                }
+            ).encode("utf-8"),
+        )
+    ]
 
     class _Stub(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args: Any, **kwargs: Any) -> None:
@@ -363,27 +385,9 @@ def test_doctor_proxy_ca_503_and_invalid_pem_via_stub(tmp_path: Path) -> None:
 
         def do_GET(self) -> None:
             if self.path == "/v1/usage":
-                if usage_status[0] != 200:
-                    payload = b'{"error":"leaked-server-secret"}'
-                else:
-                    payload = json.dumps(
-                        {
-                            "now": time.time(),
-                            "pool_id": "p1",
-                            "visibility_scope": "full",
-                            "accounts": [
-                                {
-                                    "provider": "claude",
-                                    "disabled": False,
-                                    "health": "healthy",
-                                    "limited_until": time.time() + 120.0,
-                                    "active_leases": 2,
-                                }
-                            ],
-                        }
-                    ).encode("utf-8")
-                self.send_response(usage_status[0])
-                self.send_header("Content-Type", "application/json")
+                status, payload = usage_reply[0]
+                self.send_response(status)
+                self.send_header("Content-Type", "text/plain")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
@@ -426,7 +430,7 @@ def test_doctor_proxy_ca_503_and_invalid_pem_via_stub(tmp_path: Path) -> None:
         )
         assert _by_name(rep2)["proxy_ca"]["error"] == "invalid_proxy_ca"
 
-        usage_status[0] = 500
+        usage_reply[0] = (500, b'{"error":"leaked-server-secret"}')
         rep3 = run_doctor(
             {"home": str(home), "url": url},
             env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
@@ -434,6 +438,15 @@ def test_doctor_proxy_ca_503_and_invalid_pem_via_stub(tmp_path: Path) -> None:
         )
         assert _by_name(rep3)["daemon"]["error"] == "http_500"
         assert "leaked-server-secret" not in json.dumps(rep3)
+
+        usage_reply[0] = (502, b"<html>Bad Gateway</html>")
+        rep4 = run_doctor(
+            {"home": str(home), "url": url},
+            env={"HOME": str(home), "CLIPROXYCLI_KEY": RUNNER_KEY, "PATH": ""},
+            providers=("claude",),
+        )
+        assert _by_name(rep4)["daemon"]["error"] == "http_502"
+        assert _by_name(rep4)["daemon"]["http_status"] == 502
     finally:
         server.shutdown()
         server.server_close()
@@ -466,13 +479,8 @@ def test_doctor_usage_semantics_unknown_quota_and_malformed_entry(
             {
                 "provider": "codex",
                 "disabled": False,
-                "health": "healthy",
+                "health": "rate_limited",
                 "read_at": now - 5.0,
-                "windows": {
-                    "five_hour": {"used_fraction": 0.99, "reset_at": now + 3600.0},
-                    "seven_day": None,
-                },
-                "remaining_floor_5h": {"start": 0.03, "end": 0.03},
             },
         ],
     }
@@ -510,9 +518,8 @@ def test_doctor_usage_semantics_unknown_quota_and_malformed_entry(
         by_prov = dchk["accounts_by_provider"]
         assert by_prov["claude"]["unknown"] == 1
         assert by_prov["claude"]["unhealthy"] == 1
-        assert by_prov["claude"]["usable"] == 1
         assert by_prov["codex"]["limited"] == 1
-        assert by_prov["codex"]["usable"] == 0
+        assert by_prov["codex"]["healthy"] == 0
         assert by_prov["agy"]["total"] == 0
         assert "agy" in dchk["detail"] and "codex" in dchk["detail"]
     finally:

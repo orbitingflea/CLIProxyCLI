@@ -68,7 +68,9 @@ class HttpClient:
             conn.request(method, f"{self.prefix}{path}", body=body, headers=headers)
             resp = conn.getresponse()
             return resp.status, resp.read()
-        except (http.client.HTTPException, OSError) as err:
+        except http.client.HTTPException as err:
+            raise HttpError(f"HTTP protocol error ({type(err).__name__})") from err
+        except OSError as err:
             raise HttpError(str(err)) from err
         finally:
             if conn is not None:

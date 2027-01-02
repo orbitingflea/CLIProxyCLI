@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import socket
@@ -15,6 +16,7 @@ from typing import Any
 
 from cliproxycli._forwarder_shared import forwarder_port, parse_base_url
 from cliproxycli.hook.container import PROVIDERS
+from cliproxycli.hook.container_links import LEASES_DIR
 from cliproxycli.hook.http_client import HttpClient, HttpError
 from cliproxycli.hook.lease_record import (
     opt_finite_float,
@@ -36,16 +38,6 @@ from cliproxycli.hook.state import (
 )
 from cliproxycli.hook.template_sync import check_templates
 from cliproxycli.hook.terminal import BASHRC_SOURCE_LINE, SNIPPET_REL
-from cliproxycli.model import (
-    DEFAULT_FLOOR_5H,
-    DEFAULT_FLOOR_7D,
-    DEFAULT_FLOOR_STEP,
-    FIVE_HOUR_S,
-    NEAR_CUTOFF,
-    SEVEN_DAY_S,
-    RemainingFloor,
-    WindowUsage,
-)
 
 _TCP_PROBE_MAX_TIMEOUT_S = 3.0
 _AUTH_ERRORS = {
@@ -54,7 +46,6 @@ _AUTH_ERRORS = {
 }
 _ACCOUNT_BUCKETS = (
     "total",
-    "usable",
     "healthy",
     "unknown",
     "limited",
@@ -63,7 +54,7 @@ _ACCOUNT_BUCKETS = (
     "active_leases",
 )
 _BAD_SERVER_URL = (
-    "invalid server URL (expected http://host[:port][/prefix] "
+    "invalid server URL (expected ASCII http://host[:port][/prefix] "
     "without credentials or query)"
 )
 _BAD_PROXY_URL = (
@@ -201,11 +192,13 @@ def _inspect_config(
         return opts.get(opt_key) or env.get(env_key) or opt_str(file_cfg.get(file_key))
 
     server_url = pick("url", "CLIPROXYCLI_URL", "url") or DEFAULT_SERVER_URL
-    server_url_valid = True
-    try:
-        parse_base_url(server_url)
-    except ValueError:
-        server_url_valid = False
+    server_url_valid = server_url.isascii()
+    if server_url_valid:
+        try:
+            parse_base_url(server_url)
+        except ValueError:
+            server_url_valid = False
+    if not server_url_valid:
         issues.append(_issue("invalid_server_url", _BAD_SERVER_URL))
 
     proxy_url = pick("proxy_url", "CLIPROXYCLI_PROXY_URL", "proxy_url")
@@ -246,67 +239,9 @@ def _inspect_config(
     return state, check
 
 
-def _parse_floor(raw: Any, default: RemainingFloor) -> RemainingFloor:
-    if not isinstance(raw, dict):
-        return default
-    start = opt_finite_float(raw.get("start"))
-    end = opt_finite_float(raw.get("end"))
-    if start is None or end is None:
-        return default
-    step = opt_finite_float(raw.get("step"))
-    return RemainingFloor(
-        start, end, step if step is not None and step > 0.0 else DEFAULT_FLOOR_STEP
-    )
-
-
-def _windows_exhausted(
-    raw: Any, f5: RemainingFloor, f7: RemainingFloor, now_ts: float
-) -> tuple[bool, bool]:
-    if not isinstance(raw, dict):
-        return False, False
-    has_win = False
-    for key, floor, dur in (
-        ("five_hour", f5, FIVE_HOUR_S),
-        ("seven_day", f7, SEVEN_DAY_S),
-    ):
-        entry = raw.get(key)
-        if not isinstance(entry, dict):
-            continue
-        used = opt_finite_float(entry.get("used_fraction"))
-        if used is None:
-            continue
-        has_win = True
-        win = WindowUsage(used, opt_finite_float(entry.get("reset_at")))
-        if floor.headroom(win, now_ts, dur) == 0.0:
-            return True, True
-    return has_win, False
-
-
-def _account_quota_exhausted(acc: Mapping[str, Any], now_ts: float) -> bool:
-    margin = NEAR_CUTOFF if acc.get("leave_when_used_up") is True else 0.0
-    f5 = _parse_floor(acc.get("remaining_floor_5h"), DEFAULT_FLOOR_5H).shifted(margin)
-    f7 = _parse_floor(acc.get("remaining_floor_7d"), DEFAULT_FLOOR_7D).shifted(margin)
-    has_top, top_exhausted = _windows_exhausted(acc.get("windows"), f5, f7, now_ts)
-    if top_exhausted:
-        return True
-    families = acc.get("families")
-    if has_top or not isinstance(families, dict) or not families:
-        return False
-    fam_limits = acc.get("family_limited_until")
-    fam_map = fam_limits if isinstance(fam_limits, dict) else {}
-    for fam, raw_wins in families.items():
-        lim = opt_finite_float(fam_map.get(fam))
-        if lim is not None and lim > now_ts:
-            continue
-        _, exhausted = _windows_exhausted(raw_wins, f5, f7, now_ts)
-        if not exhausted:
-            return False
-    return True
-
-
-def _classify_account(acc: Mapping[str, Any], now_ts: float) -> tuple[str, bool]:
+def _classify_account(acc: Mapping[str, Any], now_ts: float) -> str:
     if acc.get("disabled") is True:
-        return "disabled", False
+        return "disabled"
     health = opt_str(acc.get("health")) or "unknown"
     lim = opt_finite_float(acc.get("limited_until"))
     cool = opt_finite_float(acc.get("cooldown_until"))
@@ -315,14 +250,12 @@ def _classify_account(acc: Mapping[str, Any], now_ts: float) -> tuple[str, bool]
         or (lim is not None and lim > now_ts)
         or (cool is not None and cool > now_ts)
     ):
-        return "limited", False
+        return "limited"
     if health not in ("healthy", "unknown"):
-        return "unhealthy", False
+        return "unhealthy"
     if health == "unknown" or opt_finite_float(acc.get("read_at")) is None:
-        return "unknown", acc.get("leave_when_used_up") is not True
-    if _account_quota_exhausted(acc, now_ts):
-        return "limited", False
-    return "healthy", True
+        return "unknown"
+    return "healthy"
 
 
 def _summarize_accounts(
@@ -340,10 +273,7 @@ def _summarize_accounts(
         active = acc.get("active_leases")
         if isinstance(active, int) and not isinstance(active, bool) and active > 0:
             b["active_leases"] += active
-        bucket, usable = _classify_account(acc, now_ts)
-        b[bucket] += 1
-        if usable:
-            b["usable"] += 1
+        b[_classify_account(acc, now_ts)] += 1
     return summary
 
 
@@ -372,10 +302,22 @@ def _daemon_warn_detail(
         missing = [p for p, b in by_prov.items() if b["total"] == 0]
         if missing:
             notes.append(f"no visible accounts for: {', '.join(missing)}")
-    exhausted = [p for p, b in by_prov.items() if b["total"] > 0 and b["usable"] == 0]
-    if exhausted:
-        notes.append(f"no immediately usable accounts for: {', '.join(exhausted)}")
+    blocked = [
+        p
+        for p, b in by_prov.items()
+        if b["total"] > 0 and (b["healthy"] + b["unknown"]) == 0
+    ]
+    if blocked:
+        notes.append(f"no healthy or unread accounts for: {', '.join(blocked)}")
     return "; ".join(notes) if notes else None
+
+
+def _decode_usage_json(raw: bytes) -> dict[str, Any] | None:
+    try:
+        decoded = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return None
+    return decoded if isinstance(decoded, dict) else None
 
 
 def _check_daemon(
@@ -393,7 +335,9 @@ def _check_daemon(
     )
     t0 = time.monotonic()
     try:
-        status, resp = client.request_json("GET", "/v1/usage")
+        status, raw = client.request_bytes(
+            "GET", "/v1/usage", accept="application/json"
+        )
     except (HttpError, OSError) as err:
         return client, _fail(
             "daemon",
@@ -405,12 +349,13 @@ def _check_daemon(
     ms = _ms(t0)
     if status != 200:
         return client, _http_fail("daemon", status, ms)
-    accounts = resp.get("accounts")
-    if not isinstance(accounts, list):
+    resp = _decode_usage_json(raw)
+    if resp is None or not isinstance(resp.get("accounts"), list):
         return client, _fail(
             "daemon",
             "invalid_daemon_response",
-            "daemon /v1/usage response missing accounts list",
+            "daemon /v1/usage response is not a valid usage JSON object",
+            http_status=200,
             latency_ms=ms,
         )
     client_role = opt_str(resp.get("client_role"))
@@ -425,7 +370,7 @@ def _check_daemon(
             latency_ms=ms,
         )
     by_prov = _summarize_accounts(
-        accounts, providers, opt_finite_float(resp.get("now")) or time.time()
+        resp["accounts"], providers, opt_finite_float(resp.get("now")) or time.time()
     )
     check = _check(
         "daemon",
@@ -625,6 +570,43 @@ def _check_missing_containers(containers_dir: str) -> dict[str, Any]:
     )
 
 
+def _scan_container_leases(containers_dir: str, st_mode: int) -> dict[str, Any]:
+    leases_path = os.path.join(containers_dir, LEASES_DIR)
+    if os.path.lexists(leases_path) and (
+        not os.path.isdir(leases_path)
+        or not os.access(leases_path, os.R_OK | os.W_OK | os.X_OK)
+    ):
+        return _fail(
+            "containers",
+            "leases_unwritable",
+            "lease directory is not readable and writable",
+            path=containers_dir,
+            exists=True,
+        )
+    try:
+        with lease_directory(containers_dir) as directory:
+            scan = scan_leases(directory, time.time())
+    except OSError as err:
+        return _fail(
+            "containers",
+            "leases_unreadable",
+            str(err),
+            path=containers_dir,
+            exists=True,
+        )
+    check = _check(
+        "containers",
+        "ok",
+        path=containers_dir,
+        exists=True,
+        active_leases=len(set(scan.owners.values())),
+        stale_leases=len(scan.stale),
+    )
+    if st_mode & 0o077:
+        check.update(status="warn", detail="containers_dir mode is broader than 0700")
+    return check
+
+
 def _check_containers(containers_dir: str) -> dict[str, Any]:
     try:
         info = os.stat(containers_dir)
@@ -649,28 +631,7 @@ def _check_containers(containers_dir: str) -> dict[str, Any]:
             path=containers_dir,
             exists=True,
         )
-    try:
-        with lease_directory(containers_dir) as directory:
-            scan = scan_leases(directory, time.time())
-    except OSError as err:
-        return _fail(
-            "containers",
-            "leases_unreadable",
-            str(err),
-            path=containers_dir,
-            exists=True,
-        )
-    check = _check(
-        "containers",
-        "ok",
-        path=containers_dir,
-        exists=True,
-        active_leases=len(set(scan.owners.values())),
-        stale_leases=len(scan.stale),
-    )
-    if info.st_mode & 0o077:
-        check.update(status="warn", detail="containers_dir mode is broader than 0700")
-    return check
+    return _scan_container_leases(containers_dir, info.st_mode)
 
 
 def _check_templates(
@@ -794,7 +755,7 @@ def _describe(check: Mapping[str, Any]) -> str:
         desc = " ".join(parts)
     elif name == "daemon" and "accounts_by_provider" in check:
         counts = " ".join(
-            f"{p}={b['usable']}/{b['total']}"
+            f"{p}={b['healthy'] + b['unknown']}/{b['total']}"
             for p, b in check["accounts_by_provider"].items()
         )
         desc = f"{counts} ({check['latency_ms']}ms){suffix}"
