@@ -104,23 +104,28 @@ def _build_bwrap_argv(
     return argv
 
 
-def _wait_forwarding_signals(proc: subprocess.Popen[bytes]) -> int:
-    prev_int = signal.getsignal(signal.SIGINT)
-    prev_term = signal.getsignal(signal.SIGTERM)
+_FORWARDED_SIGNALS: tuple[signal.Signals, ...] = (
+    signal.SIGINT,
+    signal.SIGTERM,
+    signal.SIGHUP,
+)
 
+
+def _wait_forwarding_signals(proc: subprocess.Popen[bytes]) -> int:
     def _forward(signum: int, frame: object) -> None:
         del frame
         if proc.poll() is None:
             proc.send_signal(signum)
 
-    signal.signal(signal.SIGINT, _forward)
-    signal.signal(signal.SIGTERM, _forward)
-    try:
+    with contextlib.ExitStack() as stack:
+        for sig in _FORWARDED_SIGNALS:
+            prev = signal.getsignal(sig)
+            if prev == signal.SIG_IGN:
+                continue
+            signal.signal(sig, _forward)
+            stack.callback(signal.signal, sig, prev)
         rc = proc.wait()
         return 128 - rc if rc < 0 else rc
-    finally:
-        signal.signal(signal.SIGINT, prev_int)
-        signal.signal(signal.SIGTERM, prev_term)
 
 
 _PROVIDER_BIN_PREFIXES: dict[str, tuple[str, ...]] = {
