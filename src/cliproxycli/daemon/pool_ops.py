@@ -23,6 +23,7 @@ from cliproxycli.daemon.types import (
     LeaseReport,
     read_lease_report,
 )
+from cliproxycli.files import is_local_resource_error
 from cliproxycli.model import UsageSnapshot
 from cliproxycli.providers.base import IssuedCredential, LeaseContext
 
@@ -126,7 +127,13 @@ def _refresh_credentials(
     engine: PoolEngine, read: AccountRead, usage: UsageSnapshot | None = None
 ) -> UsageSnapshot | None:
     aid = read.adapter.account_id
-    issued, cred = read.issue(engine, LeaseContext())
+    started = read.begin(engine)
+    try:
+        issued, cred = read.issue(engine, LeaseContext())
+    except OSError as err:
+        if not is_local_resource_error(err):
+            raise
+        issued, cred = started, "error"
     if cred == "needs_login":
         issued.mark_failure(engine, cred)
         return None

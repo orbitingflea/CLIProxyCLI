@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import random
 from collections.abc import Sequence
 from dataclasses import replace
@@ -21,6 +22,7 @@ from cliproxycli.daemon.pool_switches import (
     wake_tunnels,
 )
 from cliproxycli.daemon.types import AcquireOutcome
+from cliproxycli.files import format_os_error
 from cliproxycli.model import (
     AcquireRequest,
     Lease,
@@ -45,6 +47,7 @@ from cliproxycli.tokens import (
 if TYPE_CHECKING:
     from cliproxycli.daemon.pool import PoolEngine
 
+_LOG = logging.getLogger("cliproxycli.daemon.pool")
 _DEFAULT_RNG = random.Random()
 
 
@@ -166,14 +169,23 @@ def acquire_lease(
                 rng=engine.rng,
             )
         )
-    outcome = denied or _acquire_routed(acq, request, order, attempts)
-    if client is not None and outcome.error != "unauthorized":
-        sel_ctx = SelectContext(client_name, lease_id)
-        engine.event_log.write(
-            build_select_event(engine.now(), sel_ctx, request, outcome, attempts)
-        )
-    if not outcome.ok:
-        engine.save_leases()
+    outcome: AcquireOutcome | None = None
+    try:
+        outcome = denied or _acquire_routed(acq, request, order, attempts)
+    finally:
+        if client is not None and (outcome is None or outcome.error != "unauthorized"):
+            recorded = outcome or AcquireOutcome(False, error="internal_error")
+            sel_ctx = SelectContext(client_name, lease_id)
+            engine.event_log.write(
+                build_select_event(engine.now(), sel_ctx, request, recorded, attempts)
+            )
+        if outcome is None:
+            try:
+                engine.save_leases()
+            except OSError as err:
+                _LOG.warning("the leases are not saved yet (%s)", format_os_error(err))
+        elif not outcome.ok:
+            engine.save_leases()
     return outcome
 
 

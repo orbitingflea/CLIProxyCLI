@@ -10,6 +10,7 @@ import time
 from collections.abc import Generator, Mapping
 from typing import Any
 
+from cliproxycli.files import is_local_resource_error
 from cliproxycli.model import Provider, QuotaWindows, UsageSnapshot
 from cliproxycli.providers._codex_rpc import (
     LIMIT_ERRORS,
@@ -370,6 +371,8 @@ class CodexAdapter(BaseAdapter):
             proc = CodexServer(argv, env, cwd=cwd, lock_fd=lock_fd)
         except OSError as err:
             _LOG.warning("account %s: could not start codex: %s", self.account_id, err)
+            if is_local_resource_error(err):
+                raise
             yield None, 0.0
             return
         end = time.monotonic() + (self._timeout if timeout_s is None else timeout_s)

@@ -17,7 +17,12 @@ from types import MappingProxyType
 from typing import Any
 
 from cliproxycli.config import AccountConfig, Config
-from cliproxycli.files import atomic_write_bytes, read_regular_file
+from cliproxycli.files import (
+    atomic_write_bytes,
+    format_os_error,
+    is_local_resource_error,
+    read_regular_file,
+)
 from cliproxycli.model import (
     Provider,
     QuotaWindows,
@@ -276,6 +281,14 @@ class AgyAdapter(BaseAdapter):
         except RefreshError as err:
             if outcome == OK:
                 return LOGIN, self._login_snap(at, str(err)), str(err)
+        except OSError as err:
+            if not is_local_resource_error(err):
+                raise
+            _LOG.warning(
+                "account %s: probe usage refresh failed (%s)",
+                self.account_id,
+                format_os_error(err),
+            )
         parsed: UsageSnapshot | None = None
         if read is not None:
             self._record_usage(read)
@@ -323,7 +336,9 @@ class AgyAdapter(BaseAdapter):
                 return self._run_usage_read(expected_who=expected_who, lock_fd=fd)
         try:
             tok = self._read_token()
-        except (OSError, ValueError):
+        except (OSError, ValueError) as err:
+            if is_local_resource_error(err):
+                raise
             return None
         if tok is None or (expected_who is not None and tok.who != expected_who):
             return None
@@ -338,7 +353,9 @@ class AgyAdapter(BaseAdapter):
         if expected_who is not None or login_err:
             try:
                 after = self._read_token()
-            except (OSError, ValueError):
+            except (OSError, ValueError) as err:
+                if is_local_resource_error(err):
+                    raise
                 after = None
         if after is not None and after.who != tok.who:
             return None
@@ -427,6 +444,8 @@ class AgyAdapter(BaseAdapter):
             )
         except OSError as err:
             _LOG.warning("account %s: could not start agy: %s", self.account_id, err)
+            if is_local_resource_error(err):
+                raise
             return None, ""
         try:
             out, _ = proc.communicate(b"", timeout=self._timeout)

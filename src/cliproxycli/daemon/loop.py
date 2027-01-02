@@ -18,6 +18,7 @@ from cliproxycli.daemon.pool_state import (
     store_poll_locked,
 )
 from cliproxycli.daemon.pool_switches import prune_and_check_switches
+from cliproxycli.files import format_os_error
 from cliproxycli.model import UsageSnapshot, resolve_quota_family
 from cliproxycli.providers.base import OK, ProviderAdapter
 from cliproxycli.providers.probes import (
@@ -272,6 +273,8 @@ def _safe_read(adapter: ProviderAdapter) -> UsageSnapshot | None:
         return adapter.read_usage()
     except (OSError, ValueError, RuntimeError, LookupError) as err:
         _logger.warning(
-            "account %s: usage poll failed (%s)", adapter.account_id, type(err).__name__
+            "account %s: usage poll failed (%s)",
+            adapter.account_id,
+            format_os_error(err),
         )
         return None

@@ -23,6 +23,7 @@ from cliproxycli.config import AccountConfig, Config
 from cliproxycli.files import (
     atomic_write_bytes,
     atomic_write_json,
+    is_local_resource_error,
     read_regular_file,
 )
 from cliproxycli.model import Provider, UsageSnapshot
@@ -230,7 +231,9 @@ def read_claude_config(cfg_path: str) -> dict[str, Any] | None:
         doc = json.loads(raw.decode("utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError) as err:
+        if is_local_resource_error(err):
+            raise
         return None
     return doc if isinstance(doc, dict) else None
 

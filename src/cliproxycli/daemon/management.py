@@ -29,6 +29,7 @@ from cliproxycli.daemon.codec import (
     format_usage_statuses,
 )
 from cliproxycli.daemon.pool import PoolEngine
+from cliproxycli.files import format_os_error
 from cliproxycli.policy import lease_usage
 
 _LOG = logging.getLogger("cliproxycli.daemon.management")
@@ -164,8 +165,8 @@ class _Management:
             snap = self._engine.refresh_account(aid)
         except KeyError:
             return json_response(404, {"error": "unknown_account"})
-        except (OSError, ValueError, RuntimeError):
-            _LOG.warning("refresh failed for account %s", aid)
+        except (OSError, ValueError, RuntimeError) as exc:
+            _LOG.warning("refresh failed for account %s: %s", aid, format_os_error(exc))
             return json_response(502, {"error": "refresh_failed"})
         return json_response(
             200,
