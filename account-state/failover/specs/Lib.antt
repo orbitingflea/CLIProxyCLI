@@ -1,0 +1,183 @@
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, length, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.failover.types use
+    Aborted, Active, AllUnhealthy, CombinedFailure, Continue, Exhausted, Failure,
+    NoAccountReason, NoScopedAccount, OutOfProviders, Phase, Provider, Refused, Session,
+    StepOutcome, Stop, Succeeded, Win
+from Rattle.lists.specs use In
+from native.List use get_elem?
+
+abbrev pub Text : Type 0
+Text = List ℕ
+
+abbrev pub is_some_text : Option Text → Bool
+is_some_text None = false
+is_some_text (Some _) = true
+
+abbrev pub Distinct : {A : Type 0} → List A → Type 0
+Distinct xs = (i j : ℕ) (a b : _) → get_elem? xs i ≡ Some a → get_elem? xs j ≡ Some b → a ≡ b → i ≡ j
+
+abbrev pub OrderValid : Provider → List Provider → Type 0
+OrderValid primary order = In order primary × Distinct order
+
+abbrev pub DedupAlts : Provider → List Provider → List Provider → Type 0
+DedupAlts primary alts out =
+  Distinct out
+    × ((p : Provider) → In out p → In alts p × (p ≢ primary))
+    × ((p : Provider) → In alts p → p ≢ primary → In out p)
+
+abbrev pub PlannedOrder : Provider → List Provider → Bool → Bool → List Provider → Type 0
+PlannedOrder primary alts has_sticky prefer_alt out =
+  OrderValid primary out
+    × ((p : Provider) → In out p → (p ≡ primary) ⊎ In alts p)
+    × ((p : Provider) → In alts p → In out p)
+    × (((has_sticky ≡ true) ⊎ (prefer_alt ≡ false)) → get_elem? out 0 ≡ Some primary)
+    × ((has_sticky ≡ false) → (prefer_alt ≡ true) → ((p : Provider) × In alts p × (p ≢ primary)) →
+        (rest : List Provider) × (out ≡ rest ++ [ primary ]) × (0 < length rest))
+
+abbrev pub FirstPrimaryReason : Provider → List Failure → Option NoAccountReason → Type 0
+FirstPrimaryReason primary fs None =
+  (i : ℕ) (f : Failure) → get_elem? fs i ≡ Some f → f.provider ≡ primary → f.reason ≡ None
+FirstPrimaryReason primary fs (Some r) =
+  (i : ℕ) × (f : Failure)
+    × (get_elem? fs i ≡ Some f)
+    × (f.provider ≡ primary)
+    × (f.reason ≡ Some r)
+    × ((j : ℕ) (g : Failure) → j < i → get_elem? fs j ≡ Some g → g.provider ≡ primary → g.reason ≡ None)
+
+abbrev pub MinWait : List Failure → Option ℕ → Type 0
+MinWait fs None =
+  (i : ℕ) (f : Failure) → get_elem? fs i ≡ Some f → f.retry_after_ns ≡ None
+MinWait fs (Some m) =
+  ((i : ℕ) (f : Failure) (w : ℕ) → get_elem? fs i ≡ Some f → f.retry_after_ns ≡ Some w → m ≤ w)
+    × ((i : ℕ) × (f : Failure) × (get_elem? fs i ≡ Some f) × (f.retry_after_ns ≡ Some m))
+
+abbrev pub Combined : Provider → List Failure → CombinedFailure → Type 0
+Combined primary fs out =
+  FirstPrimaryReason primary fs out.reason × MinWait fs out.retry_after_ns
+
+abbrev pub StickyValid : Phase → Provider → List Provider → ℕ → Option Text → Bool → List Text → Type 0
+StickyValid phase primary order prov_idx sticky sticky_active issue_failed =
+  sticky_active ≡ true →
+    (phase ≡ Active)
+      × (get_elem? order prov_idx ≡ Some primary)
+      × ((sid : Text) × (sticky ≡ Some sid) × (In issue_failed sid → ⊥))
+
+abbrev pub FailuresAligned : List Provider → ℕ → List Failure → Type 0
+FailuresAligned order prov_idx failures =
+  (length failures ≡ prov_idx)
+    × ((i : ℕ) (f : Failure) → get_elem? failures i ≡ Some f → get_elem? order i ≡ Some f.provider)
+
+abbrev pub Started : Provider → List Provider → Option Text → Bool → Bool → ℕ → Session → Type 0
+Started primary alts sticky sticky_excluded prefer_alt max_tries s =
+  (s.primary ≡ primary)
+    × PlannedOrder primary alts (is_some_text sticky) prefer_alt s.order
+    × (s.prov_idx ≡ 0)
+    × (1 ≤ s.max_tries)
+    × (s.max_tries ≤ 1000000)
+    × (s.attempt ≡ 0)
+    × (s.sticky ≡ sticky)
+    × (s.sticky_active ≡ true → (sid : Text) × (sticky ≡ Some sid) × (sticky_excluded ≡ false))
+    × (((sid : Text) × (sticky ≡ Some sid) × (sticky_excluded ≡ false)) → s.sticky_active ≡ true)
+    × (s.issue_failed ≡ [])
+    × (s.failures ≡ [])
+    × (s.phase ≡ Active)
+
+abbrev pub CurrentProvider : Session → Option Provider → Type 0
+CurrentProvider s out =
+  ((s.phase ≢ Active) × (out ≡ None))
+    ⊎ ((s.phase ≡ Active) × ((p : Provider) × (get_elem? s.order s.prov_idx ≡ Some p) × (out ≡ Some p)))
+
+abbrev pub Reclassified : List Text → Option NoAccountReason → Option NoAccountReason → Type 0
+Reclassified failed raw eff =
+  ((0 < length failed) × (raw ≡ Some NoScopedAccount) × (eff ≡ Some AllUnhealthy))
+    ⊎ (((failed ≡ []) ⊎ (raw ≢ Some NoScopedAccount)) × (eff ≡ raw))
+
+abbrev pub SameStatic : Session → Session → Type 0
+SameStatic old new =
+  (new.primary ≡ old.primary)
+    × (new.order ≡ old.order)
+    × (new.max_tries ≡ old.max_tries)
+    × (new.sticky ≡ old.sticky)
+
+abbrev pub FailedProvider : Session → Option NoAccountReason → Option ℕ → StepOutcome → Session → Type 0
+FailedProvider old reason retry out new =
+  SameStatic old new
+    × (new.prov_idx ≡ old.prov_idx + 1)
+    × (new.attempt ≡ 0)
+    × (new.sticky_active ≡ false)
+    × (new.issue_failed ≡ [])
+    × ((p : Provider) × (get_elem? old.order old.prov_idx ≡ Some p)
+        × (new.failures ≡ old.failures ++ [ record { provider = p; reason = reason; retry_after_ns = retry; } ]))
+    × (((new.prov_idx < length old.order) × (new.phase ≡ Active) × (out ≡ Continue))
+        ⊎ ((new.prov_idx ≡ length old.order) × (new.phase ≡ Exhausted)
+            × ((c : CombinedFailure) × Combined old.primary new.failures c × (out ≡ OutOfProviders c))))
+
+abbrev pub AbortedFrom : Session → Session → Type 0
+AbortedFrom old new =
+  SameStatic old new
+    × (new.prov_idx ≡ old.prov_idx)
+    × (new.attempt ≡ old.attempt)
+    × (new.sticky_active ≡ false)
+    × (new.issue_failed ≡ old.issue_failed)
+    × (new.failures ≡ old.failures)
+    × (new.phase ≡ Aborted)
+
+abbrev pub NoCandidateStep : Session → Option NoAccountReason → Option ℕ → Option NoAccountReason → StepOutcome → Session → Type 0
+NoCandidateStep old reason retry eff out new =
+  ((old.phase ≢ Active) × (eff ≡ None) × (out ≡ Refused) × (new ≡ old))
+    ⊎ ((old.phase ≡ Active)
+        × Reclassified old.issue_failed reason eff
+        × (((eff ≡ None) × (out ≡ Stop) × AbortedFrom old new)
+            ⊎ ((eff ≢ None) × FailedProvider old eff retry out new)))
+
+abbrev pub IssueFailedStep : Session → Text → Bool → StepOutcome → Session → Type 0
+IssueFailedStep old account marked out new =
+  ((old.phase ≢ Active) × (out ≡ Refused) × (new ≡ old))
+    ⊎ ((old.phase ≡ Active)
+        × (((old.attempt ≡ old.max_tries) × FailedProvider old (Some AllUnhealthy) None out new)
+            ⊎ ((old.attempt < old.max_tries)
+                × SameStatic old new
+                × (new.prov_idx ≡ old.prov_idx)
+                × (new.attempt ≡ old.attempt + 1)
+                × (new.failures ≡ old.failures)
+                × (new.phase ≡ Active)
+                × (out ≡ Continue)
+                × ((x : Text) → In old.issue_failed x → In new.issue_failed x)
+                × (marked ≡ true → In new.issue_failed account)
+                × (marked ≡ true → old.sticky ≡ Some account → new.sticky_active ≡ false)
+                × (marked ≡ false → (new.issue_failed ≡ old.issue_failed) × (new.sticky_active ≡ old.sticky_active)))))
+
+abbrev pub CommitFailedStep : Session → StepOutcome → Session → Type 0
+CommitFailedStep old out new =
+  ((old.phase ≢ Active) × (out ≡ Refused) × (new ≡ old))
+    ⊎ ((old.phase ≡ Active)
+        × (((old.attempt ≡ old.max_tries) × FailedProvider old (Some AllUnhealthy) None out new)
+            ⊎ ((old.attempt < old.max_tries)
+                × SameStatic old new
+                × (new.prov_idx ≡ old.prov_idx)
+                × (new.attempt ≡ old.attempt + 1)
+                × (new.sticky_active ≡ old.sticky_active)
+                × (new.issue_failed ≡ old.issue_failed)
+                × (new.failures ≡ old.failures)
+                × (new.phase ≡ Active)
+                × (out ≡ Continue))))
+
+abbrev pub CommitDeniedStep : Session → Option NoAccountReason → Option ℕ → Bool → StepOutcome → Session → Type 0
+CommitDeniedStep old reason retry has_error out new =
+  ((old.phase ≢ Active) × (out ≡ Refused) × (new ≡ old))
+    ⊎ ((old.phase ≡ Active)
+        × ((((has_error ≡ true) ⊎ (reason ≡ None)) × (out ≡ Stop) × AbortedFrom old new)
+            ⊎ ((has_error ≡ false) × (reason ≢ None) × FailedProvider old reason retry out new)))
+
+abbrev pub CommittedStep : Session → StepOutcome → Session → Type 0
+CommittedStep old out new =
+  ((old.phase ≢ Active) × (out ≡ Refused) × (new ≡ old))
+    ⊎ ((old.phase ≡ Active)
+        × SameStatic old new
+        × (new.prov_idx ≡ old.prov_idx)
+        × (new.attempt ≡ old.attempt)
+        × (new.sticky_active ≡ false)
+        × (new.issue_failed ≡ old.issue_failed)
+        × (new.failures ≡ old.failures)
+        × (new.phase ≡ Succeeded)
+        × (out ≡ Win))

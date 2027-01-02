@@ -1,0 +1,349 @@
+//! Proven lease-acquisition failover state machine: deduplicated provider ordering,
+//! sticky primary affinity, bounded per-provider retries, monotonic issue-failure
+//! exclusion, no-scoped reclassification, and primary-authoritative failure combination.
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from RattleGenerated.Prelude use length };
+ghost { from native.List use get_elem? as item_at };
+ghost { from Rattle.lists.specs use In };
+
+const MAX_TRIES: usize = 1_000_000;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Provider {
+    Claude,
+    Codex,
+    Agy,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum NoAccountReason {
+    NoAccounts,
+    AllDisabled,
+    NoScopedAccount,
+    AllUnhealthy,
+    AllRateLimited,
+    AllExhausted,
+    ConcurrencyLimited,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub provider: Provider,
+    pub reason: Option<NoAccountReason>,
+    pub retry_after_ns: Option<u64>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct CombinedFailure {
+    pub reason: Option<NoAccountReason>,
+    pub retry_after_ns: Option<u64>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Phase {
+    Active,
+    Succeeded,
+    Aborted,
+    Exhausted,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum StepOutcome {
+    Continue,
+    Win,
+    Stop,
+    OutOfProviders(CombinedFailure),
+    Refused,
+}
+
+#[derive(Drop)]
+pub struct Session {
+    pub primary: Provider,
+    pub order: Vec<Provider>,
+    pub prov_idx: usize,
+    pub max_tries: usize,
+    pub attempt: usize,
+    pub sticky: Option<String>,
+    pub sticky_active: bool,
+    pub issue_failed: Vec<String>,
+    pub failures: Vec<Failure>,
+    pub phase: Phase,
+    ghost order_valid: { specs.OrderValid primary order },
+    ghost idx_bound: { prov_idx ≤ length order },
+    ghost cap_bound: { (1 ≤ max_tries) × (max_tries ≤ 1000000) },
+    ghost attempt_bound: { attempt ≤ max_tries },
+    ghost active_valid: { phase ≡ types.Active → prov_idx < length order },
+    ghost exhausted_valid: { phase ≡ types.Exhausted → prov_idx ≡ length order },
+    ghost sticky_valid: { specs.StickyValid phase primary order prov_idx sticky sticky_active issue_failed },
+    ghost failed_unique: { specs.Distinct issue_failed },
+    ghost failures_aligned: { specs.FailuresAligned order prov_idx failures },
+}
+
+fn contains_provider(xs: &[Provider], target: Provider) -> bool
+    ensures found { result ≡ true → In xs.now target }
+    ensures none { result ≡ false → In xs.now target → ⊥ }
+{
+    for i in 0..xs.len() {
+        if xs[i] == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_str(xs: &[String], target: &String) -> bool
+    ensures found { result ≡ true → In xs.now target.now }
+    ensures none { result ≡ false → In xs.now target.now → ⊥ }
+{
+    for i in 0..xs.len() {
+        if xs[i] == *target {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_opt(opt: &Option<String>, target: &String) -> bool
+    ensures found { result ≡ true → opt.now ≡ Some target.now }
+    ensures none { result ≡ false → opt.now ≡ Some target.now → ⊥ }
+{
+    match opt {
+        None => false,
+        Some(val) => *val == *target,
+    }
+}
+
+fn dedup_alternates(primary: Provider, alternates: Vec<Provider>) -> Vec<Provider>
+    ensures { specs.DedupAlts primary alternates result }
+{
+    let mut alts = Vec::new();
+    for prov in alternates {
+        if prov != primary && !contains_provider(&alts, prov) {
+            alts.push(prov);
+        }
+    }
+    alts
+}
+
+/// Returns the deduplicated provider failover order.
+/// Sticky requests (`has_sticky`) and requests with `!prefer_alt` always try `primary` first.
+pub fn plan_order(
+    primary: Provider,
+    alternates: Vec<Provider>,
+    has_sticky: bool,
+    prefer_alt: bool,
+) -> Vec<Provider>
+    ensures { specs.PlannedOrder primary alternates has_sticky prefer_alt result }
+{
+    let mut alts = dedup_alternates(primary, alternates);
+    if alts.is_empty() {
+        let mut out = Vec::new();
+        out.push(primary);
+        return out;
+    }
+    if has_sticky || !prefer_alt {
+        let mut out = Vec::new();
+        out.push(primary);
+        for prov in alts {
+            out.push(prov);
+        }
+        return out;
+    }
+    alts.push(primary);
+    alts
+}
+
+/// Combines per-provider failures into `(primary_reason, min_retry_after_ns)`.
+pub fn combine_failures(primary: Provider, failures: &[Failure]) -> CombinedFailure
+    ensures { specs.Combined primary failures.now result }
+{
+    let mut reason: Option<NoAccountReason> = None;
+    let mut min_wait: Option<u64> = None;
+    for i in 0..failures.len() {
+        let f = failures[i];
+        if reason.is_none() && f.provider == primary {
+            if let Some(r) = f.reason {
+                reason = Some(r);
+            }
+        }
+        if let Some(w) = f.retry_after_ns {
+            min_wait = match min_wait {
+                None => Some(w),
+                Some(cur) => if w < cur { Some(w) } else { Some(cur) },
+            };
+        }
+    }
+    CombinedFailure { reason, retry_after_ns: min_wait }
+}
+
+fn clamp_tries(max_tries: usize) -> usize
+    ensures { (1 ≤ result) × (result ≤ 1000000) }
+{
+    if max_tries < 1 {
+        1
+    } else if max_tries > MAX_TRIES {
+        MAX_TRIES
+    } else {
+        max_tries
+    }
+}
+
+pub fn start(
+    primary: Provider,
+    alternates: Vec<Provider>,
+    sticky: Option<String>,
+    sticky_excluded: bool,
+    prefer_alt: bool,
+    max_tries: usize,
+) -> Session
+    ensures { specs.Started primary alternates sticky sticky_excluded prefer_alt max_tries result }
+{
+    let has_sticky = sticky.is_some();
+    let order = plan_order(primary, alternates, has_sticky, prefer_alt);
+    let cap = clamp_tries(max_tries);
+    let sticky_active = has_sticky && !sticky_excluded;
+    Session {
+        primary,
+        order,
+        prov_idx: 0,
+        max_tries: cap,
+        attempt: 0,
+        sticky,
+        sticky_active,
+        issue_failed: Vec::new(),
+        failures: Vec::new(),
+        phase: Phase::Active,
+    }
+}
+
+pub fn current_provider(session: &Session) -> Option<Provider>
+    ensures { specs.CurrentProvider session.now result }
+{
+    if session.phase != Phase::Active {
+        return None;
+    }
+    Some(session.order[session.prov_idx])
+}
+
+fn fail_provider(
+    session: &mut Session,
+    reason: Option<NoAccountReason>,
+    retry_after_ns: Option<u64>,
+) -> StepOutcome
+    requires active { session.old.phase ≡ types.Active }
+    ensures { specs.FailedProvider session.old reason retry_after_ns result session.new }
+{
+    let prov = session.order[session.prov_idx];
+    session.failures.push(Failure { provider: prov, reason, retry_after_ns });
+    session.prov_idx += 1;
+    session.attempt = 0;
+    session.sticky_active = false;
+    session.issue_failed = Vec::new();
+    if session.prov_idx < session.order.len() {
+        StepOutcome::Continue
+    } else {
+        session.phase = Phase::Exhausted;
+        StepOutcome::OutOfProviders(combine_failures(session.primary, &session.failures))
+    }
+}
+
+/// Handles `select_account` returning no candidate for the current provider.
+/// Reclassifies `NoScopedAccount` to `AllUnhealthy` when any account already failed issue.
+pub fn no_candidate(
+    session: &mut Session,
+    reason: Option<NoAccountReason>,
+    retry_after_ns: Option<u64>,
+) -> (Option<NoAccountReason>, StepOutcome)
+    ensures { specs.NoCandidateStep session.old reason retry_after_ns result.0 result.1 session.new }
+{
+    if session.phase != Phase::Active {
+        return (None, StepOutcome::Refused);
+    }
+    let effective = match reason {
+        Some(NoAccountReason::NoScopedAccount) => {
+            if !session.issue_failed.is_empty() {
+                Some(NoAccountReason::AllUnhealthy)
+            } else {
+                Some(NoAccountReason::NoScopedAccount)
+            }
+        }
+        other => other,
+    };
+    if effective.is_none() {
+        session.phase = Phase::Aborted;
+        session.sticky_active = false;
+        return (None, StepOutcome::Stop);
+    }
+    let out = fail_provider(session, effective, retry_after_ns);
+    (effective, out)
+}
+
+/// Handles a credential issue failure for `account`.
+pub fn issue_failed(session: &mut Session, account: String, marked: bool) -> StepOutcome
+    ensures { specs.IssueFailedStep session.old account marked result session.new }
+{
+    if session.phase != Phase::Active {
+        return StepOutcome::Refused;
+    }
+    if marked {
+        if matches_opt(&session.sticky, &account) {
+            session.sticky_active = false;
+        }
+        if !contains_str(&session.issue_failed, &account) {
+            session.issue_failed.push(account);
+        }
+    }
+    if session.attempt >= session.max_tries {
+        return fail_provider(session, Some(NoAccountReason::AllUnhealthy), None);
+    }
+    session.attempt += 1;
+    StepOutcome::Continue
+}
+
+/// Handles a retryable commit failure (`_commit_lease` returned `None`).
+pub fn commit_failed(session: &mut Session) -> StepOutcome
+    ensures { specs.CommitFailedStep session.old result session.new }
+{
+    if session.phase != Phase::Active {
+        return StepOutcome::Refused;
+    }
+    if session.attempt >= session.max_tries {
+        return fail_provider(session, Some(NoAccountReason::AllUnhealthy), None);
+    }
+    session.attempt += 1;
+    StepOutcome::Continue
+}
+
+/// Handles a non-ok commit outcome or mid-acquire client denial.
+pub fn commit_denied(
+    session: &mut Session,
+    reason: Option<NoAccountReason>,
+    retry_after_ns: Option<u64>,
+    has_error: bool,
+) -> StepOutcome
+    ensures { specs.CommitDeniedStep session.old reason retry_after_ns has_error result session.new }
+{
+    if session.phase != Phase::Active {
+        return StepOutcome::Refused;
+    }
+    if has_error || reason.is_none() {
+        session.phase = Phase::Aborted;
+        session.sticky_active = false;
+        return StepOutcome::Stop;
+    }
+    fail_provider(session, reason, retry_after_ns)
+}
+
+/// Marks the lease acquisition as succeeded and stops failover.
+pub fn committed(session: &mut Session) -> StepOutcome
+    ensures { specs.CommittedStep session.old result session.new }
+{
+    if session.phase != Phase::Active {
+        return StepOutcome::Refused;
+    }
+    session.phase = Phase::Succeeded;
+    session.sticky_active = false;
+    StepOutcome::Win
+}

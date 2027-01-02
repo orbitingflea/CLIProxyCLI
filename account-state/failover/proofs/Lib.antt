@@ -1,0 +1,433 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Steps
+pub mod Story
+
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Auto use with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end
+from Rattle.failover.crate.needs use
+    combine_failures-loop-i-preserved-goal, combine_failures-returns-goal,
+    dedup_alternates-loop-prov-preserved-goal, dedup_alternates-returns-goal,
+    fail_provider-invariant_of-session-goal,
+    issue_failed-invariant_of-session-2-goal, issue_failed-invariant_of-session-goal,
+    issue_failed-returns-goal,
+    plan_order-loop-prov-preserved-goal, plan_order-returns-goal,
+    plan_order-returns-then-is_empty-goal, plan_order-returns-then-not-prefer_alt-goal
+from Rattle.failover.crate.proofs.Steps use
+    distinct-nil, distinct-snoc, failures-aligned-snoc, fpr-snoc-none-skip,
+    fpr-snoc-none-take, fpr-snoc-some, minwait-snoc-none-none, minwait-snoc-none-some,
+    minwait-snoc-some-keep, minwait-snoc-some-lower, nil-of-len0, planned-alt-first,
+    planned-empty, planned-primary-first, take-all, take-snoc
+from Rattle.failover.specs use
+    DedupAlts, Distinct, FailuresAligned, FirstPrimaryReason, MinWait, PlannedOrder, StickyValid, Text
+from Rattle.failover.types use Active, Exhausted, Failure, NoAccountReason, Phase, Provider
+from Rattle.lists.specs use In, in-end, in-snoc, to-front
+from native.List use get_elem?, take
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (with_lists, at_bound, at_end)
+
+pub dedup_alternates-loop-prov-preserved {𝓁} : dedup_alternates-loop-prov-preserved-goal {𝓁}
+dedup_alternates-loop-prov-preserved known =
+  let primary = known.args.primary in
+  let (before, eq_whole, (dist, sub, cov)) = known.loop-prov.invariant in
+  let x = known.in-Some.field-0 in
+  let rest = known.borrow-next.new in
+  let alts = known.loop-prov.alts in
+  let eq_iter : known.loop-prov.prov-iterator ≡ x ∷ rest = grind in
+  let whole : (before ++ [ x ]) ++ rest ≡ known.args.alternates =
+    append_assoc before [ x ] rest ∙ subst (λ l. before ++ l ≡ known.args.alternates) eq_iter eq_whole in
+  elim known.after-if-not-eq.branch [
+    | inl way ↦
+      let neq_x : x ≢ primary = λ e. absurd (grind (way.if-not-eq.is, known.eq.ensures.value, e)) in
+      let not_in : In alts x → ⊥ = λ in_a. way.contains_provider.ensures.none way.if-not-contains_provider.is (grind (way.deref.ensures.value, in_a)) in
+      let alts_new : known.after-if-not-eq.alts ≡ alts ++ [ x ] = way.alts-is ∙ way.push.ensures.value in
+      let da_snoc : DedupAlts primary (before ++ [ x ]) (alts ++ [ x ]) =
+        ( distinct-snoc alts x dist not_in
+        , (λ p in_p. elim (in-snoc alts x p in_p) [
+            | inl in_old ↦ (to-front before [ x ] p (sub p in_old).0, (sub p in_old).1)
+            | inr eq_px ↦ (subst (λ v. In (before ++ [ x ]) v) (sym eq_px) (in-end before x), λ ep. neq_x (sym eq_px ∙ ep))
+          ])
+        , (λ p in_b neq_p. elim (in-snoc before x p in_b) [
+            | inl in_old ↦ to-front alts [ x ] p (cov p in_old neq_p)
+            | inr eq_px ↦ subst (λ v. In (alts ++ [ x ]) v) (sym eq_px) (in-end alts x)
+          ])
+        ) in
+      (before ++ [ x ], whole, subst (DedupAlts primary (before ++ [ x ])) (sym alts_new) da_snoc)
+    | inr way ↦
+      let da_keep : DedupAlts primary (before ++ [ x ]) alts =
+        ( dist
+        , (λ p in_a. (to-front before [ x ] p (sub p in_a).0, (sub p in_a).1))
+        , (λ p in_b neq_p. elim (in-snoc before x p in_b) [
+            | inl in_old ↦ cov p in_old neq_p
+            | inr eq_px ↦ elim way.not-then-not-eq.branch [
+                | inl eq_prim ↦ absurd (neq_p (eq_px ∙ grind (eq_prim.if-not-eq.is, known.eq.ensures.value)))
+                | inr has_x ↦
+                  let in_alts : In alts x = grind (has_x.deref.ensures.value, has_x.contains_provider.ensures.found has_x.if-not-contains_provider.is) in
+                  subst (In alts) (sym eq_px) in_alts
+              ]
+          ])
+        ) in
+      (before ++ [ x ], whole, subst (DedupAlts primary (before ++ [ x ])) (sym way.alts-is) da_keep)
+  ]
+
+pub dedup_alternates-returns {𝓁} : dedup_alternates-returns-goal {𝓁}
+dedup_alternates-returns known =
+  let (before, eq_whole, da) = known.loop-prov.invariant in
+  let empty_iter : known.loop-prov.prov-iterator ≡ [] = grind in
+  let eq_b : before ≡ known.args.alternates = grind (append-nil before, empty_iter, eq_whole) in
+  subst (λ l. DedupAlts known.args.primary l known.loop-prov.alts) eq_b da
+
+pub plan_order-loop-prov-preserved {𝓁} : plan_order-loop-prov-preserved-goal {𝓁}
+plan_order-loop-prov-preserved known =
+  let x = known.in-Some.field-0 in
+  let rest = known.borrow-next.new in
+  let eq_iter : known.loop-prov.prov-iterator ≡ x ∷ rest = grind in
+  grind (known.push-then-not-prefer_alt-2.ensures.value, append_assoc known.loop-prov.out [ x ] rest, eq_iter, known.loop-prov.invariant)
+
+pub plan_order-returns-then-is_empty {𝓁} : plan_order-returns-then-is_empty-goal {𝓁}
+plan_order-returns-then-is_empty known =
+  let dedup_nil : known.dedup_alternates-alts.result ≡ [] =
+    nil-of-len0 known.dedup_alternates-alts.result (grind (known.is_empty.ensures.value, known.if-is_empty.is)) in
+  let da_nil : DedupAlts known.args.primary known.args.alternates [] =
+    subst (DedupAlts known.args.primary known.args.alternates) dedup_nil known.dedup_alternates-alts.ensures.value in
+  let out_eq : known.borrow-push.new ≡ [ known.args.primary ] = grind (known.new-out.ensures.value, known.push.ensures.value) in
+  subst (PlannedOrder known.args.primary known.args.alternates known.args.has_sticky known.args.prefer_alt) (sym out_eq)
+    (planned-empty known.args.primary known.args.alternates known.args.has_sticky known.args.prefer_alt da_nil)
+
+pub plan_order-returns-then-not-prefer_alt {𝓁} : plan_order-returns-then-not-prefer_alt-goal {𝓁}
+plan_order-returns-then-not-prefer_alt known =
+  let dedup = known.dedup_alternates-alts.result in
+  let empty_iter : known.loop-prov.prov-iterator ≡ [] = grind in
+  let init_eq : known.into_iter.result ≡ dedup = grind known.into_iter.ensures.value in
+  let out_eq : known.loop-prov.out ≡ known.args.primary ∷ dedup =
+    grind (append-nil known.loop-prov.out, empty_iter, init_eq, known.loop-prov.invariant) in
+  let cond : (known.args.has_sticky ≡ true) ⊎ (known.args.prefer_alt ≡ false) =
+    elim known.after-if-has_sticky-2.branch [
+      | inl hs ↦ inl hs.if-has_sticky.is
+      | inr np ↦ inr np.if-not-prefer_alt.is
+    ] in
+  subst (PlannedOrder known.args.primary known.args.alternates known.args.has_sticky known.args.prefer_alt) (sym out_eq)
+    (planned-primary-first known.args.primary known.args.alternates dedup known.args.has_sticky known.args.prefer_alt
+      known.dedup_alternates-alts.ensures.value cond)
+
+pub plan_order-returns {𝓁} : plan_order-returns-goal {𝓁}
+plan_order-returns known =
+  let dedup = known.dedup_alternates-alts.result in
+  let pos : 0 < length dedup = grind (known.is_empty.ensures.value, known.if-is_empty.is) in
+  let po = planned-alt-first known.args.primary known.args.alternates dedup known.args.has_sticky known.args.prefer_alt
+    known.dedup_alternates-alts.ensures.value pos known.if-has_sticky.is known.if-not-prefer_alt.is in
+  subst (PlannedOrder known.args.primary known.args.alternates known.args.has_sticky known.args.prefer_alt) (sym known.push-2.ensures.value) po
+
+is-none-eq : (x : Option NoAccountReason) → elim x [ Some _ ↦ false | None ↦ true ] ≡ true → x ≡ None
+is-none-eq None _ = refl
+is-none-eq (Some _) bad = absurd (grind only bad)
+
+fpr-step-not-none
+  : (primary : Provider) (fs : List Failure) (f : Failure) (cur : Option NoAccountReason)
+    → FirstPrimaryReason primary fs cur
+    → (elim cur [ Some _ ↦ false | None ↦ true ] ≡ false)
+    → FirstPrimaryReason primary (fs ++ [ f ]) cur
+fpr-step-not-none _ _ _ None _ bad = absurd (grind only bad)
+fpr-step-not-none primary fs f (Some r) fpr _ = fpr-snoc-some primary fs f r fpr
+
+mw-step-none-retry
+  : (fs : List Failure) (f : Failure) (cur : Option ℕ)
+    → MinWait fs cur → f.retry_after_ns ≡ None
+    → MinWait (fs ++ [ f ]) cur
+mw-step-none-retry fs f None mw fn = minwait-snoc-none-none fs f mw fn
+mw-step-none-retry fs f (Some c) mw fn =
+  minwait-snoc-some-keep fs f c mw (λ _ eq. absurd (grind (eq, fn)))
+
+pub combine_failures-loop-i-preserved {𝓁} : combine_failures-loop-i-preserved-goal {𝓁}
+combine_failures-loop-i-preserved known =
+  let fs = known.args.failures.now in
+  let primary = known.args.primary in
+  let i = known.loop-i.i in
+  let f = known.element-failures.value in
+  let (_, fpr, mw) = known.loop-i.invariant in
+  let step_take : take (suc i) fs ≡ take i fs ++ [ f ] = take-snoc fs i f known.element-failures.is in
+  let take_step : (n : ℕ) → n ≡ suc i → take n fs ≡ take i fs ++ [ f ] =
+    λ n eq. ap (λ k. take k fs) eq ∙ step_take in
+  let next_fpr : FirstPrimaryReason primary (take i fs ++ [ f ]) known.after-if-is_none.reason =
+    elim known.after-if-is_none.branch [
+      | inl way ↦
+        let cur_none : known.loop-i.reason ≡ None =
+          is-none-eq known.loop-i.reason (grind (known.is_none.ensures.value, way.if-is_none.is)) in
+        let fpr0 : FirstPrimaryReason primary (take i fs) None = subst (FirstPrimaryReason primary (take i fs)) cur_none fpr in
+        let eq_p : f.provider ≡ primary = grind (way.eq.ensures.value, way.if-eq.is) in
+        elim way.after-match-reason.branch [
+          | inl hit ↦
+            let r_eq : known.after-if-is_none.reason ≡ Some hit.in-Some.field-0 = way.reason-is ∙ hit.reason-is in
+            subst (FirstPrimaryReason primary (take i fs ++ [ f ])) (sym r_eq)
+              (fpr-snoc-none-take primary (take i fs) f hit.in-Some.field-0 fpr0 eq_p hit.in-Some.is)
+          | inr miss ↦
+            let r_eq : known.after-if-is_none.reason ≡ None = way.reason-is ∙ miss.reason-is ∙ cur_none in
+            subst (FirstPrimaryReason primary (take i fs ++ [ f ])) (sym r_eq)
+              (fpr-snoc-none-skip primary (take i fs) f fpr0 (inr miss.in-None.is))
+        ]
+      | inr way ↦
+        let kept : FirstPrimaryReason primary (take i fs ++ [ f ]) known.loop-i.reason =
+          elim way.not-then-is_none.branch [
+            | inl already ↦
+              fpr-step-not-none primary (take i fs) f known.loop-i.reason fpr
+                (grind (known.is_none.ensures.value, already.if-is_none.is))
+            | inr other_p ↦
+              let cur_none : known.loop-i.reason ≡ None =
+                is-none-eq known.loop-i.reason (grind (known.is_none.ensures.value, other_p.if-is_none.is)) in
+              let fpr0 : FirstPrimaryReason primary (take i fs) None = subst (FirstPrimaryReason primary (take i fs)) cur_none fpr in
+              let neq_p : f.provider ≢ primary = λ e. absurd (grind (other_p.eq.ensures.value, other_p.if-eq.is, e)) in
+              subst (FirstPrimaryReason primary (take i fs ++ [ f ])) (sym cur_none)
+                (fpr-snoc-none-skip primary (take i fs) f fpr0 (inl neq_p))
+          ] in
+        subst (FirstPrimaryReason primary (take i fs ++ [ f ])) (sym way.reason-is) kept
+    ] in
+  let next_mw : MinWait (take i fs ++ [ f ]) known.after-match-retry_after_ns.min_wait =
+    elim known.after-match-retry_after_ns.branch [
+      | inl some_w ↦
+        let w = some_w.in-Some-retry_after_ns.field-0 in
+        let fw = some_w.in-Some-retry_after_ns.is in
+        elim some_w.match-min_wait.branch [
+          | inl was_none ↦
+            let mw0 : MinWait (take i fs) None = subst (MinWait (take i fs)) was_none.in-None-min_wait.is mw in
+            let w_eq : known.after-match-retry_after_ns.min_wait ≡ Some w = some_w.min_wait-is ∙ was_none.value-is in
+            subst (MinWait (take i fs ++ [ f ])) (sym w_eq) (minwait-snoc-none-some (take i fs) f w mw0 fw)
+          | inr was_some ↦
+            let cur = was_some.in-Some-min_wait.field-0 in
+            let mw0 : MinWait (take i fs) (Some cur) = subst (MinWait (take i fs)) was_some.in-Some-min_wait.is mw in
+            elim was_some.if-w-cur.branch [
+              | inl lt ↦
+                let w_eq : known.after-match-retry_after_ns.min_wait ≡ Some w = some_w.min_wait-is ∙ was_some.value-is ∙ lt.value-is in
+                subst (MinWait (take i fs ++ [ f ])) (sym w_eq) (minwait-snoc-some-lower (take i fs) f cur w mw0 fw lt.if-w-cur.is)
+              | inr ge ↦
+                let w_eq : known.after-match-retry_after_ns.min_wait ≡ Some cur = some_w.min_wait-is ∙ was_some.value-is ∙ ge.value-is in
+                subst (MinWait (take i fs ++ [ f ])) (sym w_eq)
+                  (minwait-snoc-some-keep (take i fs) f cur mw0 (λ u hu. grind (fw, hu, ge.if-w-cur.is)))
+            ]
+        ]
+      | inr none_w ↦
+        subst (MinWait (take i fs ++ [ f ])) (sym none_w.min_wait-is)
+          (mw-step-none-retry (take i fs) f known.loop-i.min_wait mw none_w.in-None-retry_after_ns.is)
+    ] in
+  ( grind
+  , subst (λ l. FirstPrimaryReason primary l known.after-if-is_none.reason) (sym (take_step _ grind)) next_fpr
+  , subst (λ l. MinWait l known.after-match-retry_after_ns.min_wait) (sym (take_step _ grind)) next_mw
+  )
+
+pub combine_failures-returns {𝓁} : combine_failures-returns-goal {𝓁}
+combine_failures-returns known =
+  let fs = known.args.failures.now in
+  let (_, fpr, mw) = known.loop-i.invariant in
+  let at_end_i : known.loop-i.i ≡ length fs = grind (known.loop-i.is-between, known.loop-i-test.is, known.len.ensures.value) in
+  let take_eq : take known.loop-i.i fs ≡ fs = ap (λ n. take n fs) at_end_i ∙ take-all fs in
+  ( subst (λ l. FirstPrimaryReason known.args.primary l known.loop-i.reason) take_eq fpr
+  , subst (λ l. MinWait l known.loop-i.min_wait) take_eq mw
+  )
+
+pub fail_provider-invariant_of-session {𝓁} : fail_provider-invariant_of-session-goal {𝓁}
+fail_provider-invariant_of-session known =
+  let old = known.args.session.old in
+  let inv = known.ranges.session-invariant in
+  let lt_len : old.prov_idx < length old.order = inv.active_valid known.requires.active in
+  let at_p : get_elem? old.order old.prov_idx ≡ Some known.element-value.value =
+    grind (known.deref-prov.ensures.value, known.element-value.is) in
+  record {
+    order_valid = inv.order_valid;
+    idx_bound = grind lt_len;
+    cap_bound = inv.cap_bound;
+    attempt_bound = grind;
+    active_valid = λ act. elim known.if-prov_idx-len.branch [
+      | inl cont ↦ grind (cont.if-prov_idx-len.is, known.len.ensures.value)
+      | inr done ↦ absurd (grind (act, done.session-phase-is))
+    ];
+    exhausted_valid = λ exh. elim known.if-prov_idx-len.branch [
+      | inl cont ↦ absurd (grind (exh, cont.session-phase-is, known.requires.active))
+      | inr done ↦ grind (lt_len, done.if-prov_idx-len.is, known.len.ensures.value)
+    ];
+    sticky_valid = λ st. absurd (grind only st);
+    failed_unique = subst Distinct (sym known.new-issue_failed.ensures.value) distinct-nil;
+    failures_aligned = subst (FailuresAligned old.order (old.prov_idx + 1)) (sym known.push.ensures.value)
+      (failures-aligned-snoc old.order old.prov_idx old.failures known.element-value.value known.args.reason known.args.retry_after_ns inv.failures_aligned at_p);
+  }
+
+pub issue_failed-invariant_of-session {𝓁} : issue_failed-invariant_of-session-goal {𝓁}
+issue_failed-invariant_of-session known =
+  let old = known.args.session.old in
+  let inv = known.ranges.session-invariant in
+  let acc = known.args.account in
+  let sticky_ok : StickyValid old.phase old.primary old.order old.prov_idx old.sticky known.if-marked.session-sticky_active known.if-marked.session-issue_failed =
+    elim known.if-marked.branch [
+      | inl mk ↦
+        λ sa.
+        let sa_old : old.sticky_active ≡ true = elim mk.if-matches_opt.branch [
+          | inl hit ↦ absurd (grind (sa, mk.session-sticky_active-is, hit.session-sticky_active-is))
+          | inr miss ↦ grind (sa, mk.session-sticky_active-is, miss.session-sticky_active-is)
+        ] in
+        let (ph, at_p, (sid, eq_st, not_in_old)) = inv.sticky_valid sa_old in
+        let not_eq_acc : sid ≢ acc = λ e. elim mk.if-matches_opt.branch [
+          | inl hit ↦ absurd (grind (sa, mk.session-sticky_active-is, hit.session-sticky_active-is))
+          | inr miss ↦ mk.matches_opt.ensures.none miss.if-matches_opt.is (eq_st ∙ ap Some e)
+        ] in
+        let not_in_new : In known.if-marked.session-issue_failed sid → ⊥ =
+          elim mk.if-not-contains_str.branch [
+            | inl pushed ↦
+              λ in_n.
+              let eq_l : known.if-marked.session-issue_failed ≡ old.issue_failed ++ [ acc ] =
+                mk.session-issue_failed-is ∙ pushed.session-issue_failed-is ∙ pushed.push.ensures.value in
+              elim (in-snoc old.issue_failed acc sid (subst (λ l. In l sid) eq_l in_n)) [
+                | inl in_o ↦ not_in_old in_o
+                | inr eq_s ↦ not_eq_acc eq_s
+              ]
+            | inr kept ↦
+              λ in_n. not_in_old (subst (λ l. In l sid) (mk.session-issue_failed-is ∙ kept.session-issue_failed-is) in_n)
+          ] in
+        (ph, at_p, (sid, eq_st, not_in_new))
+      | inr unmk ↦
+        λ sa.
+        let sa_old : old.sticky_active ≡ true = grind (sa, unmk.session-sticky_active-is) in
+        let (ph, at_p, (sid, eq_st, not_in_old)) = inv.sticky_valid sa_old in
+        (ph, at_p, (sid, eq_st, λ in_n. not_in_old (subst (λ l. In l sid) unmk.session-issue_failed-is in_n)))
+    ] in
+  let unique_ok : Distinct known.if-marked.session-issue_failed =
+    elim known.if-marked.branch [
+      | inl mk ↦ elim mk.if-not-contains_str.branch [
+          | inl pushed ↦
+            let not_in : In old.issue_failed acc → ⊥ =
+              λ in_o. mk.contains_str.ensures.none pushed.if-not-contains_str.is (grind (mk.deref.ensures.value, in_o)) in
+            let eq_l : known.if-marked.session-issue_failed ≡ old.issue_failed ++ [ acc ] =
+              mk.session-issue_failed-is ∙ pushed.session-issue_failed-is ∙ pushed.push.ensures.value in
+            subst Distinct (sym eq_l) (distinct-snoc old.issue_failed acc inv.failed_unique not_in)
+          | inr kept ↦
+            subst Distinct (sym (mk.session-issue_failed-is ∙ kept.session-issue_failed-is)) inv.failed_unique
+        ]
+      | inr unmk ↦ subst Distinct (sym unmk.session-issue_failed-is) inv.failed_unique
+    ] in
+  record {
+    order_valid = inv.order_valid;
+    idx_bound = inv.idx_bound;
+    cap_bound = inv.cap_bound;
+    attempt_bound = inv.attempt_bound;
+    active_valid = inv.active_valid;
+    exhausted_valid = inv.exhausted_valid;
+    sticky_valid = sticky_ok;
+    failed_unique = unique_ok;
+    failures_aligned = inv.failures_aligned;
+  }
+
+pub issue_failed-invariant_of-session-2 {𝓁} : issue_failed-invariant_of-session-2-goal {𝓁}
+issue_failed-invariant_of-session-2 known =
+  let old = known.args.session.old in
+  let inv = known.ranges.session-invariant in
+  let acc = known.args.account in
+  let sticky_ok : StickyValid old.phase old.primary old.order old.prov_idx old.sticky known.if-marked.session-sticky_active known.if-marked.session-issue_failed =
+    elim known.if-marked.branch [
+      | inl mk ↦
+        λ sa.
+        let sa_old : old.sticky_active ≡ true = elim mk.if-matches_opt.branch [
+          | inl hit ↦ absurd (grind (sa, mk.session-sticky_active-is, hit.session-sticky_active-is))
+          | inr miss ↦ grind (sa, mk.session-sticky_active-is, miss.session-sticky_active-is)
+        ] in
+        let (ph, at_p, (sid, eq_st, not_in_old)) = inv.sticky_valid sa_old in
+        let not_eq_acc : sid ≢ acc = λ e. elim mk.if-matches_opt.branch [
+          | inl hit ↦ absurd (grind (sa, mk.session-sticky_active-is, hit.session-sticky_active-is))
+          | inr miss ↦ mk.matches_opt.ensures.none miss.if-matches_opt.is (eq_st ∙ ap Some e)
+        ] in
+        let not_in_new : In known.if-marked.session-issue_failed sid → ⊥ =
+          elim mk.if-not-contains_str.branch [
+            | inl pushed ↦
+              λ in_n.
+              let eq_l : known.if-marked.session-issue_failed ≡ old.issue_failed ++ [ acc ] =
+                mk.session-issue_failed-is ∙ pushed.session-issue_failed-is ∙ pushed.push.ensures.value in
+              elim (in-snoc old.issue_failed acc sid (subst (λ l. In l sid) eq_l in_n)) [
+                | inl in_o ↦ not_in_old in_o
+                | inr eq_s ↦ not_eq_acc eq_s
+              ]
+            | inr kept ↦
+              λ in_n. not_in_old (subst (λ l. In l sid) (mk.session-issue_failed-is ∙ kept.session-issue_failed-is) in_n)
+          ] in
+        (ph, at_p, (sid, eq_st, not_in_new))
+      | inr unmk ↦
+        λ sa.
+        let sa_old : old.sticky_active ≡ true = grind (sa, unmk.session-sticky_active-is) in
+        let (ph, at_p, (sid, eq_st, not_in_old)) = inv.sticky_valid sa_old in
+        (ph, at_p, (sid, eq_st, λ in_n. not_in_old (subst (λ l. In l sid) unmk.session-issue_failed-is in_n)))
+    ] in
+  let unique_ok : Distinct known.if-marked.session-issue_failed =
+    elim known.if-marked.branch [
+      | inl mk ↦ elim mk.if-not-contains_str.branch [
+          | inl pushed ↦
+            let not_in : In old.issue_failed acc → ⊥ =
+              λ in_o. mk.contains_str.ensures.none pushed.if-not-contains_str.is (grind (mk.deref.ensures.value, in_o)) in
+            let eq_l : known.if-marked.session-issue_failed ≡ old.issue_failed ++ [ acc ] =
+              mk.session-issue_failed-is ∙ pushed.session-issue_failed-is ∙ pushed.push.ensures.value in
+            subst Distinct (sym eq_l) (distinct-snoc old.issue_failed acc inv.failed_unique not_in)
+          | inr kept ↦
+            subst Distinct (sym (mk.session-issue_failed-is ∙ kept.session-issue_failed-is)) inv.failed_unique
+        ]
+      | inr unmk ↦ subst Distinct (sym unmk.session-issue_failed-is) inv.failed_unique
+    ] in
+  record {
+    order_valid = inv.order_valid;
+    idx_bound = inv.idx_bound;
+    cap_bound = inv.cap_bound;
+    attempt_bound = grind known.if-attempt-max_tries.is;
+    active_valid = inv.active_valid;
+    exhausted_valid = inv.exhausted_valid;
+    sticky_valid = sticky_ok;
+    failed_unique = unique_ok;
+    failures_aligned = inv.failures_aligned;
+  }
+
+pub issue_failed-returns {𝓁} : issue_failed-returns-goal {𝓁}
+issue_failed-returns known =
+  let old = known.args.session.old in
+  let new = known.args.session.new in
+  let acc = known.args.account in
+  let eq_active : old.phase ≡ Active = grind (known.eq.ensures.value, known.if-not-eq.is) in
+  let eq_if : new.issue_failed ≡ known.if-marked.session-issue_failed = grind known.end-session in
+  let eq_sa : new.sticky_active ≡ known.if-marked.session-sticky_active = grind known.end-session in
+  let mono : (x : Text) → In old.issue_failed x → In new.issue_failed x =
+    λ x in_o. subst (λ l. In l x) (sym eq_if) (elim known.if-marked.branch [
+      | inl mk ↦ elim mk.if-not-contains_str.branch [
+          | inl pushed ↦
+            let eq_l : known.if-marked.session-issue_failed ≡ old.issue_failed ++ [ acc ] =
+              mk.session-issue_failed-is ∙ pushed.session-issue_failed-is ∙ pushed.push.ensures.value in
+            subst (λ l. In l x) (sym eq_l) (to-front old.issue_failed [ acc ] x in_o)
+          | inr kept ↦ subst (λ l. In l x) (sym (mk.session-issue_failed-is ∙ kept.session-issue_failed-is)) in_o
+        ]
+      | inr unmk ↦ subst (λ l. In l x) (sym unmk.session-issue_failed-is) in_o
+    ]) in
+  let has_acc : known.args.marked ≡ true → In new.issue_failed acc =
+    λ m. subst (λ l. In l acc) (sym eq_if) (elim known.if-marked.branch [
+      | inl mk ↦ elim mk.if-not-contains_str.branch [
+          | inl pushed ↦
+            let eq_l : known.if-marked.session-issue_failed ≡ old.issue_failed ++ [ acc ] =
+              mk.session-issue_failed-is ∙ pushed.session-issue_failed-is ∙ pushed.push.ensures.value in
+            subst (λ l. In l acc) (sym eq_l) (in-end old.issue_failed acc)
+          | inr kept ↦
+            let in_o : In old.issue_failed acc = grind (mk.deref.ensures.value, mk.contains_str.ensures.found kept.if-not-contains_str.is) in
+            subst (λ l. In l acc) (sym (mk.session-issue_failed-is ∙ kept.session-issue_failed-is)) in_o
+        ]
+      | inr unmk ↦ absurd (grind (m, unmk.if-marked.is))
+    ]) in
+  let cleared : known.args.marked ≡ true → old.sticky ≡ Some acc → new.sticky_active ≡ false =
+    λ m st. eq_sa ∙ elim known.if-marked.branch [
+      | inl mk ↦ mk.session-sticky_active-is ∙ elim mk.if-matches_opt.branch [
+          | inl hit ↦ hit.session-sticky_active-is
+          | inr miss ↦ absurd (mk.matches_opt.ensures.none miss.if-matches_opt.is st)
+        ]
+      | inr unmk ↦ absurd (grind (m, unmk.if-marked.is))
+    ] in
+  let unmk_keep : known.args.marked ≡ false → (new.issue_failed ≡ old.issue_failed) × (new.sticky_active ≡ old.sticky_active) =
+    λ mf. elim known.if-marked.branch [
+      | inl mk ↦ absurd (grind (mf, mk.if-marked.is))
+      | inr unmk ↦ (eq_if ∙ unmk.session-issue_failed-is, eq_sa ∙ unmk.session-sticky_active-is)
+    ] in
+  inr (eq_active, inr (known.if-attempt-max_tries.is,
+    (grind known.end-session, grind known.end-session, grind known.end-session, grind known.end-session),
+    grind known.end-session, grind known.end-session, grind known.end-session,
+    grind (known.end-session, eq_active), refl, mono, has_acc, cleared, unmk_keep))
