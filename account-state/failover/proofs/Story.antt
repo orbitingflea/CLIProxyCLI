@@ -1,0 +1,275 @@
+-- Multi-step safety theorems for the lease-acquisition failover state machine.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.failover.crate.proofs.Steps use distinct-nil, failures-aligned-snoc
+from Rattle.failover.specs use
+    AbortedFrom, Combined, CommitDeniedStep, CommitFailedStep, CommittedStep, Distinct,
+    FailedProvider, FailuresAligned, FirstPrimaryReason, IssueFailedStep, MinWait,
+    NoCandidateStep, OrderValid, PlannedOrder, Reclassified, SameStatic, Started,
+    StickyValid, Text
+from Rattle.failover.types use
+    Aborted, Active, AllUnhealthy, CombinedFailure, Continue, Exhausted, Failure,
+    NoAccountReason, NoScopedAccount, OutOfProviders, Phase, Provider, Refused, Session,
+    StepOutcome, Stop, Succeeded, Win
+from Rattle.lists.specs use In
+from native.List use get_elem?
+from std.Path use subst, sym, ◌∙◌
+
+pub data Event : Type 0 where
+  EvNoCandidate : Option NoAccountReason → Option ℕ → Event
+  EvIssueFailed : Text → Bool → Event
+  EvCommitFailed : Event
+  EvCommitDenied : Option NoAccountReason → Option ℕ → Bool → Event
+  EvCommitted : Event
+
+abbrev pub Valid : Session → Type 0
+Valid s =
+  OrderValid s.primary s.order
+    × (s.prov_idx ≤ length s.order)
+    × ((1 ≤ s.max_tries) × (s.max_tries ≤ 1000000))
+    × (s.attempt ≤ s.max_tries)
+    × (s.phase ≡ Active → s.prov_idx < length s.order)
+    × (s.phase ≡ Exhausted → s.prov_idx ≡ length s.order)
+    × StickyValid s.phase s.primary s.order s.prov_idx s.sticky s.sticky_active s.issue_failed
+    × Distinct s.issue_failed
+    × FailuresAligned s.order s.prov_idx s.failures
+
+abbrev pub Step : Event → Session → StepOutcome → Session → Type 0
+Step (EvNoCandidate reason retry) old out new =
+  (eff : Option NoAccountReason) × NoCandidateStep old reason retry eff out new
+Step (EvIssueFailed account marked) old out new =
+  IssueFailedStep old account marked out new
+Step EvCommitFailed old out new =
+  CommitFailedStep old out new
+Step (EvCommitDenied reason retry has_error) old out new =
+  CommitDeniedStep old reason retry has_error out new
+Step EvCommitted old out new =
+  CommittedStep old out new
+
+unfoldable pub Run : ℕ → Session → Session → Type 0
+Run zero old new = old ≡ new
+Run (suc more) old new =
+  (ev : Event) × (out : StepOutcome) × (mid : Session)
+    × Step ev old out mid × Run more mid new
+
+-- 1. Starting a session yields a valid active state with primary-first sticky affinity.
+
+pub started-is-valid
+  : (primary : Provider) (alts : List Provider) (sticky : Option Text)
+    (sticky_excluded prefer_alt : Bool) (max_tries : ℕ) (s : Session)
+    → Started primary alts sticky sticky_excluded prefer_alt max_tries s
+    → Valid s
+started-is-valid primary alts sticky sticky_excluded prefer_alt max_tries s
+  (eq_p, (ov, _, _, p_first, _), eq_idx, lo_cap, hi_cap, _, eq_att, eq_st, sa_impl, _, eq_if, eq_f, eq_ph) =
+  let (in_p, dist) = ov in
+  let (_, at_p) = in_p in
+  let pos_len : 0 < length s.order = grind at_p in
+  ( subst (λ p. OrderValid p s.order) (sym eq_p) ov
+  , grind (eq_idx, pos_len)
+  , (lo_cap, hi_cap)
+  , grind (eq_att, lo_cap)
+  , (λ _. grind (eq_idx, pos_len))
+  , (λ exh. absurd (grind (eq_ph, exh)))
+  , (λ sa.
+      let (sid, st_some, _) = sa_impl sa in
+      let (_, _, eq_ord) = p_first (inl (grind st_some)) in
+      let at0 : get_elem? s.order 0 ≡ Some primary = grind eq_ord in
+      ( eq_ph
+      , grind (eq_idx, eq_p, at0)
+      , (sid, eq_st ∙ st_some, λ (_, at). absurd (grind (eq_if, at)))
+      ))
+  , subst Distinct (sym eq_if) distinct-nil
+  , (grind (eq_f, eq_idx), λ i f at. absurd (grind (eq_f, at)))
+  )
+
+-- 2. Static configuration never mutates and provider index is monotonic across any run.
+
+pub step-preserves-static-and-progress
+  : (ev : Event) (old new : Session) (out : StepOutcome)
+    → Step ev old out new
+    → SameStatic old new × (old.prov_idx ≤ new.prov_idx)
+step-preserves-static-and-progress (EvNoCandidate _ _) old new _ (_, inl (_, _, _, eq)) =
+  (grind eq, grind eq)
+step-preserves-static-and-progress (EvNoCandidate _ _) old new _ (_, inr (_, _, inl (_, _, (st, eq_idx, _, _, _, _, _)))) =
+  (st, grind eq_idx)
+step-preserves-static-and-progress (EvNoCandidate _ _) old new _ (_, inr (_, _, inr (_, (st, eq_idx, _, _, _, _, _)))) =
+  (st, grind eq_idx)
+step-preserves-static-and-progress (EvIssueFailed _ _) old new _ (inl (_, _, eq)) =
+  (grind eq, grind eq)
+step-preserves-static-and-progress (EvIssueFailed _ _) old new _ (inr (_, inl (_, (st, eq_idx, _, _, _, _, _)))) =
+  (st, grind eq_idx)
+step-preserves-static-and-progress (EvIssueFailed _ _) old new _ (inr (_, inr (_, st, eq_idx, _, _, _, _, _, _, _, _))) =
+  (st, grind eq_idx)
+step-preserves-static-and-progress EvCommitFailed old new _ (inl (_, _, eq)) =
+  (grind eq, grind eq)
+step-preserves-static-and-progress EvCommitFailed old new _ (inr (_, inl (_, (st, eq_idx, _, _, _, _, _)))) =
+  (st, grind eq_idx)
+step-preserves-static-and-progress EvCommitFailed old new _ (inr (_, inr (_, st, eq_idx, _, _, _, _, _, _))) =
+  (st, grind eq_idx)
+step-preserves-static-and-progress (EvCommitDenied _ _ _) old new _ (inl (_, _, eq)) =
+  (grind eq, grind eq)
+step-preserves-static-and-progress (EvCommitDenied _ _ _) old new _ (inr (_, inl (_, _, (st, eq_idx, _, _, _, _, _)))) =
+  (st, grind eq_idx)
+step-preserves-static-and-progress (EvCommitDenied _ _ _) old new _ (inr (_, inr (_, _, (st, eq_idx, _, _, _, _, _)))) =
+  (st, grind eq_idx)
+step-preserves-static-and-progress EvCommitted old new _ (inl (_, _, eq)) =
+  (grind eq, grind eq)
+step-preserves-static-and-progress EvCommitted old new _ (inr (_, st, eq_idx, _, _, _, _, _, _)) =
+  (st, grind eq_idx)
+
+pub run-preserves-static-and-progress
+  : (steps : ℕ) (old new : Session)
+    → Run steps old new
+    → SameStatic old new × (old.prov_idx ≤ new.prov_idx)
+unfolding Run
+run-preserves-static-and-progress zero old new eq = (grind eq, grind eq)
+run-preserves-static-and-progress (suc more) old new (ev, out, mid, step, rest) =
+  let ((p1, o1, m1, s1), le1) = step-preserves-static-and-progress ev old mid out step in
+  let ((p2, o2, m2, s2), le2) = run-preserves-static-and-progress more mid new rest in
+  ((p2 ∙ p1, o2 ∙ o1, m2 ∙ m1, s2 ∙ s1), grind (le1, le2))
+
+-- 3. Terminal phases (Succeeded, Aborted, Exhausted) are absorbing across any run.
+
+pub non-active-step-refused
+  : (ev : Event) (old new : Session) (out : StepOutcome)
+    → old.phase ≢ Active
+    → Step ev old out new
+    → (out ≡ Refused) × (new ≡ old)
+non-active-step-refused (EvNoCandidate _ _) _ _ _ neq (_, inl (_, _, r, eq)) = (r, eq)
+non-active-step-refused (EvNoCandidate _ _) _ _ _ neq (_, inr (act, _, _)) = absurd (neq act)
+non-active-step-refused (EvIssueFailed _ _) _ _ _ neq (inl (_, r, eq)) = (r, eq)
+non-active-step-refused (EvIssueFailed _ _) _ _ _ neq (inr (act, _)) = absurd (neq act)
+non-active-step-refused EvCommitFailed _ _ _ neq (inl (_, r, eq)) = (r, eq)
+non-active-step-refused EvCommitFailed _ _ _ neq (inr (act, _)) = absurd (neq act)
+non-active-step-refused (EvCommitDenied _ _ _) _ _ _ neq (inl (_, r, eq)) = (r, eq)
+non-active-step-refused (EvCommitDenied _ _ _) _ _ _ neq (inr (act, _)) = absurd (neq act)
+non-active-step-refused EvCommitted _ _ _ neq (inl (_, r, eq)) = (r, eq)
+non-active-step-refused EvCommitted _ _ _ neq (inr (act, _, _, _, _, _, _, _, _)) = absurd (neq act)
+
+pub terminal-is-absorbing
+  : (steps : ℕ) (old new : Session)
+    → old.phase ≢ Active
+    → Run steps old new
+    → new ≡ old
+unfolding Run
+terminal-is-absorbing zero _ _ _ eq = sym eq
+terminal-is-absorbing (suc more) old new neq (ev, out, mid, step, rest) =
+  let (_, eq_mid) = non-active-step-refused ev old mid out neq step in
+  let eq_end = terminal-is-absorbing more mid new (λ act. neq (grind (eq_mid, act))) rest in
+  eq_end ∙ eq_mid
+
+-- 4. Commit wins permanently and abort never fails over to another provider.
+
+pub commit-wins-permanently
+  : (steps : ℕ) (old mid new : Session) (out : StepOutcome)
+    → old.phase ≡ Active
+    → CommittedStep old out mid
+    → Run steps mid new
+    → (out ≡ Win) × (new.phase ≡ Succeeded) × (new.prov_idx ≡ old.prov_idx) × (new.sticky_active ≡ false)
+commit-wins-permanently _ _ _ _ _ act (inl (neq, _, _)) _ = absurd (neq act)
+commit-wins-permanently steps old mid new out _ (inr (_, _, eq_idx, _, eq_sa, _, _, eq_ph, eq_win)) run =
+  let eq_end = terminal-is-absorbing steps mid new (λ a. grind (eq_ph, a)) run in
+  (eq_win, grind (eq_end, eq_ph), grind (eq_end, eq_idx), grind (eq_end, eq_sa))
+
+pub commit-denied-error-never-fails-over
+  : (steps : ℕ) (old mid new : Session) (reason : Option NoAccountReason) (retry : Option ℕ) (has_error : Bool) (out : StepOutcome)
+    → old.phase ≡ Active
+    → ((has_error ≡ true) ⊎ (reason ≡ None))
+    → CommitDeniedStep old reason retry has_error out mid
+    → Run steps mid new
+    → (out ≡ Stop) × (new.phase ≡ Aborted) × (new.prov_idx ≡ old.prov_idx)
+commit-denied-error-never-fails-over _ _ _ _ _ _ _ _ act _ (inl (neq, _, _)) _ = absurd (neq act)
+commit-denied-error-never-fails-over steps old mid new _ _ _ _ _ _ (inr (_, inl (_, eq_stop, (_, eq_idx, _, _, _, _, eq_ph)))) run =
+  let eq_end = terminal-is-absorbing steps mid new (λ a. grind (eq_ph, a)) run in
+  (eq_stop, grind (eq_end, eq_ph), grind (eq_end, eq_idx))
+commit-denied-error-never-fails-over _ _ _ _ _ _ _ _ _ bad (inr (_, inr (he_f, r_ne, _))) _ =
+  absurd (elim bad [ inl he_t ↦ grind (he_f, he_t) | inr r_eq ↦ r_ne r_eq ])
+
+-- 5. Sticky affinity is strictly confined to the primary provider and cleared on sticky issue failure.
+
+pub sticky-never-on-alternate
+  : (s : Session) → Valid s → s.sticky_active ≡ true
+    → (s.phase ≡ Active)
+      × (get_elem? s.order s.prov_idx ≡ Some s.primary)
+      × ((sid : Text) × (s.sticky ≡ Some sid) × (In s.issue_failed sid → ⊥))
+sticky-never-on-alternate s (_, _, _, _, _, _, sticky_ok, _, _) sa = sticky_ok sa
+
+pub sticky-cleared-on-issue-failure
+  : (old new : Session) (account : Text) (out : StepOutcome)
+    → old.phase ≡ Active
+    → old.sticky ≡ Some account
+    → IssueFailedStep old account true out new
+    → new.sticky_active ≡ false
+sticky-cleared-on-issue-failure _ _ _ _ act _ (inl (neq, _, _)) = absurd (neq act)
+sticky-cleared-on-issue-failure _ _ _ _ _ _ (inr (_, inl (_, (_, _, _, eq_sa, _, _, _)))) = eq_sa
+sticky-cleared-on-issue-failure _ _ _ _ _ st (inr (_, inr (_, _, _, _, _, _, _, _, _, cleared, _))) = cleared refl st
+
+-- 6. NoScopedAccount reclassifies to AllUnhealthy if and only if issue_failed is non-empty.
+
+pub no-scoped-reclassified-after-issue-failure
+  : (old new : Session) (retry : Option ℕ) (eff : Option NoAccountReason) (out : StepOutcome)
+    → old.phase ≡ Active
+    → 0 < length old.issue_failed
+    → NoCandidateStep old (Some NoScopedAccount) retry eff out new
+    → eff ≡ Some AllUnhealthy
+no-scoped-reclassified-after-issue-failure _ _ _ _ _ act _ (inl (neq, _, _, _)) = absurd (neq act)
+no-scoped-reclassified-after-issue-failure _ _ _ _ _ _ _ (inr (_, inl (_, _, eq_eff), _)) = eq_eff
+no-scoped-reclassified-after-issue-failure _ _ _ _ _ _ pos (inr (_, inr (cond, _), _)) =
+  absurd (elim cond [ inl nil_eq ↦ grind (pos, nil_eq) | inr neq ↦ neq refl ])
+
+pub no-scoped-kept-without-issue-failure
+  : (old new : Session) (retry : Option ℕ) (eff : Option NoAccountReason) (out : StepOutcome)
+    → old.phase ≡ Active
+    → old.issue_failed ≡ []
+    → NoCandidateStep old (Some NoScopedAccount) retry eff out new
+    → eff ≡ Some NoScopedAccount
+no-scoped-kept-without-issue-failure _ _ _ _ _ act _ (inl (neq, _, _, _)) = absurd (neq act)
+no-scoped-kept-without-issue-failure _ _ _ _ _ _ nil_eq (inr (_, inl (pos, _, _), _)) = absurd (grind (pos, nil_eq))
+no-scoped-kept-without-issue-failure _ _ _ _ _ _ _ (inr (_, inr (_, eq_eff), _)) = eq_eff
+
+-- 7. Exhaustion combines failures with primary-only reason authority and exact minimum wait.
+
+pub fail-provider-exhaustion-sound
+  : (old new : Session) (reason : Option NoAccountReason) (retry : Option ℕ) (c : CombinedFailure)
+    → FailedProvider old reason retry (OutOfProviders c) new
+    → (new.phase ≡ Exhausted) × (new.prov_idx ≡ length old.order) × Combined old.primary new.failures c
+fail-provider-exhaustion-sound _ _ _ _ _ (_, _, _, _, _, _, inl (_, _, eq_c)) = absurd (grind only eq_c)
+fail-provider-exhaustion-sound _ _ _ _ _ (_, _, _, _, _, _, inr (eq_len, eq_ph, (c', comb, eq_out))) =
+  (eq_ph, eq_len, subst (Combined _ _) (grind only eq_out) comb)
+
+-- 8. Within the same provider, issue_failed is monotonic across steps.
+
+pub issue-failed-monotonic-within-provider
+  : (ev : Event) (old new : Session) (out : StepOutcome)
+    → old.prov_idx ≡ new.prov_idx
+    → Step ev old out new
+    → (x : Text) → In old.issue_failed x → In new.issue_failed x
+issue-failed-monotonic-within-provider (EvNoCandidate _ _) _ _ _ _ (_, inl (_, _, _, eq)) _ in_o =
+  subst (λ s. In s.issue_failed _) (sym eq) in_o
+issue-failed-monotonic-within-provider (EvNoCandidate _ _) _ _ _ _ (_, inr (_, _, inl (_, _, (_, _, _, _, eq_if, _, _)))) _ in_o =
+  subst (λ l. In l _) (sym eq_if) in_o
+issue-failed-monotonic-within-provider (EvNoCandidate _ _) _ _ _ same (_, inr (_, _, inr (_, (_, inc, _, _, _, _, _)))) _ _ =
+  absurd (grind (same, inc))
+issue-failed-monotonic-within-provider (EvIssueFailed _ _) _ _ _ _ (inl (_, _, eq)) _ in_o =
+  subst (λ s. In s.issue_failed _) (sym eq) in_o
+issue-failed-monotonic-within-provider (EvIssueFailed _ _) _ _ _ same (inr (_, inl (_, (_, inc, _, _, _, _, _)))) _ _ =
+  absurd (grind (same, inc))
+issue-failed-monotonic-within-provider (EvIssueFailed _ _) _ _ _ _ (inr (_, inr (_, _, _, _, _, _, _, mono, _, _, _))) x in_o =
+  mono x in_o
+issue-failed-monotonic-within-provider EvCommitFailed _ _ _ _ (inl (_, _, eq)) _ in_o =
+  subst (λ s. In s.issue_failed _) (sym eq) in_o
+issue-failed-monotonic-within-provider EvCommitFailed _ _ _ same (inr (_, inl (_, (_, inc, _, _, _, _, _)))) _ _ =
+  absurd (grind (same, inc))
+issue-failed-monotonic-within-provider EvCommitFailed _ _ _ _ (inr (_, inr (_, _, _, _, _, eq_if, _, _, _))) _ in_o =
+  subst (λ l. In l _) (sym eq_if) in_o
+issue-failed-monotonic-within-provider (EvCommitDenied _ _ _) _ _ _ _ (inl (_, _, eq)) _ in_o =
+  subst (λ s. In s.issue_failed _) (sym eq) in_o
+issue-failed-monotonic-within-provider (EvCommitDenied _ _ _) _ _ _ _ (inr (_, inl (_, _, (_, _, _, _, eq_if, _, _)))) _ in_o =
+  subst (λ l. In l _) (sym eq_if) in_o
+issue-failed-monotonic-within-provider (EvCommitDenied _ _ _) _ _ _ same (inr (_, inr (_, _, (_, inc, _, _, _, _, _)))) _ _ =
+  absurd (grind (same, inc))
+issue-failed-monotonic-within-provider EvCommitted _ _ _ _ (inl (_, _, eq)) _ in_o =
+  subst (λ s. In s.issue_failed _) (sym eq) in_o
+issue-failed-monotonic-within-provider EvCommitted _ _ _ _ (inr (_, _, _, _, _, eq_if, _, _, _)) _ in_o =
+  subst (λ l. In l _) (sym eq_if) in_o

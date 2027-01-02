@@ -1,6 +1,7 @@
 //! Answers requests about accounts. Each request is one line whose parts are separated by tabs.
 
 use crate::eventlog_requests::{self, EventLogState};
+use crate::failover_requests::{self, FailoverState};
 use crate::lease_requests::{self, LeaseState};
 use crate::text;
 use accounts::{Account, Accounts, News};
@@ -10,6 +11,7 @@ pub struct State {
     pub accounts: Accounts,
     pub leases: LeaseState,
     pub eventlog: EventLogState,
+    pub failover: FailoverState,
 }
 
 impl State {
@@ -18,6 +20,7 @@ impl State {
             accounts: Accounts::new(),
             leases: LeaseState::default(),
             eventlog: EventLogState::default(),
+            failover: FailoverState::default(),
         }
     }
 }
@@ -35,6 +38,9 @@ pub fn reply(state: &mut State, line: &str) -> Result<String, String> {
     }
     if verb.starts_with("eventlog_") {
         return eventlog_requests::reply(&mut state.eventlog, verb, rest);
+    }
+    if verb.starts_with("failover_") {
+        return failover_requests::reply(&mut state.failover, verb, rest);
     }
     let accounts = &mut state.accounts;
     let when = When { now: now_ns, oldest: text::nanos(now - text::seconds(max_age)?) };

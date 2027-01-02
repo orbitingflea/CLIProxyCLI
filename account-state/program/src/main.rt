@@ -2,6 +2,7 @@
 #![dialect(Rust)]
 
 mod eventlog_requests;
+mod failover_requests;
 mod lease_requests;
 mod requests;
 mod text;

@@ -1,0 +1,297 @@
+//! Routes tab-separated `failover_*` IPC requests to the proven `failover` crate.
+
+use std::collections::HashMap;
+
+use crate::text;
+use failover::{Failure, NoAccountReason, Provider, Session, StepOutcome};
+
+#[derive(Default)]
+pub struct FailoverState {
+    next_sid: u64,
+    sessions: HashMap<u64, Session>,
+}
+
+fn provider(name: &str) -> Result<Provider, String> {
+    match name {
+        "claude" => Ok(Provider::Claude),
+        "codex" => Ok(Provider::Codex),
+        "agy" => Ok(Provider::Agy),
+        _ => Err(format!("no provider {name}")),
+    }
+}
+
+fn provider_name(prov: Provider) -> &'static str {
+    match prov {
+        Provider::Claude => "claude",
+        Provider::Codex => "codex",
+        Provider::Agy => "agy",
+    }
+}
+
+fn providers_csv(raw: &str) -> Result<Vec<Provider>, String> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    raw.split(',').map(provider).collect()
+}
+
+fn join_providers(provs: &[Provider]) -> String {
+    let mut out = String::new();
+    for (idx, prov) in provs.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(provider_name(*prov));
+    }
+    out
+}
+
+fn opt_reason(raw: &str) -> Result<Option<NoAccountReason>, String> {
+    match raw {
+        "" => Ok(None),
+        "no_accounts" => Ok(Some(NoAccountReason::NoAccounts)),
+        "all_disabled" => Ok(Some(NoAccountReason::AllDisabled)),
+        "no_scoped_account" => Ok(Some(NoAccountReason::NoScopedAccount)),
+        "all_unhealthy" => Ok(Some(NoAccountReason::AllUnhealthy)),
+        "all_rate_limited" => Ok(Some(NoAccountReason::AllRateLimited)),
+        "all_exhausted" => Ok(Some(NoAccountReason::AllExhausted)),
+        "concurrency_limited" => Ok(Some(NoAccountReason::ConcurrencyLimited)),
+        _ => Err(format!("no reason {raw}")),
+    }
+}
+
+fn opt_reason_name(reason: Option<NoAccountReason>) -> &'static str {
+    match reason {
+        None => "",
+        Some(NoAccountReason::NoAccounts) => "no_accounts",
+        Some(NoAccountReason::AllDisabled) => "all_disabled",
+        Some(NoAccountReason::NoScopedAccount) => "no_scoped_account",
+        Some(NoAccountReason::AllUnhealthy) => "all_unhealthy",
+        Some(NoAccountReason::AllRateLimited) => "all_rate_limited",
+        Some(NoAccountReason::AllExhausted) => "all_exhausted",
+        Some(NoAccountReason::ConcurrencyLimited) => "concurrency_limited",
+    }
+}
+
+fn opt_wait(raw: &str) -> Result<Option<u64>, String> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let secs = text::seconds(raw)?;
+    if !secs.is_finite() {
+        return Err(format!("no wait {raw}"));
+    }
+    let clamped = if secs <= 0.0 { 0.0 } else { secs };
+    let ns = (clamped * 1e9).round();
+    Ok(Some(if ns >= u64::MAX as f64 { u64::MAX } else { ns as u64 }))
+}
+
+fn opt_wait_text(ns: Option<u64>) -> String {
+    match ns {
+        None => String::new(),
+        Some(value) => text::written(value),
+    }
+}
+
+fn flag(raw: &str) -> Result<bool, String> {
+    match raw {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        _ => Err(format!("no flag {raw}")),
+    }
+}
+
+fn flag_str(value: bool) -> &'static str {
+    if value { "1" } else { "0" }
+}
+
+fn number(raw: &str) -> Result<u64, String> {
+    raw.parse().map_err(|_| format!("no number {raw}"))
+}
+
+fn size(raw: &str) -> Result<usize, String> {
+    raw.parse().map_err(|_| format!("no size {raw}"))
+}
+
+fn session_mut<'a>(state: &'a mut FailoverState, sid_text: &str) -> Result<&'a mut Session, String> {
+    let sid = number(sid_text)?;
+    state.sessions.get_mut(&sid).ok_or_else(|| format!("no failover {sid}"))
+}
+
+fn format_step(session: &Session, outcome: StepOutcome) -> String {
+    match outcome {
+        StepOutcome::Continue => {
+            let prov = failover::current_provider(session).expect("active session has provider");
+            format!(
+                "continue\t{}\t{}\t{}",
+                provider_name(prov),
+                flag_str(session.sticky_active),
+                session.issue_failed.join(","),
+            )
+        }
+        StepOutcome::Win => "win".to_string(),
+        StepOutcome::Stop => "stop".to_string(),
+        StepOutcome::OutOfProviders(combined) => format!(
+            "exhausted\t{}\t{}",
+            opt_reason_name(combined.reason),
+            opt_wait_text(combined.retry_after_ns),
+        ),
+        StepOutcome::Refused => "refused".to_string(),
+    }
+}
+
+pub fn reply(state: &mut FailoverState, verb: &str, rest: &[&str]) -> Result<String, String> {
+    match (verb, rest) {
+        ("failover_plan", [primary_raw, alts_raw, sticky_raw, prefer_raw]) => {
+            let order = failover::plan_order(
+                provider(primary_raw)?,
+                providers_csv(alts_raw)?,
+                flag(sticky_raw)?,
+                flag(prefer_raw)?,
+            );
+            Ok(join_providers(&order))
+        }
+        ("failover_combine", [primary_raw, items @ ..]) => {
+            if items.len() % 3 != 0 {
+                return Err("a request is not readable".to_string());
+            }
+            let primary = provider(primary_raw)?;
+            let mut failures = Vec::with_capacity(items.len() / 3);
+            for chunk in items.chunks_exact(3) {
+                failures.push(Failure {
+                    provider: provider(chunk[0])?,
+                    reason: opt_reason(chunk[1])?,
+                    retry_after_ns: opt_wait(chunk[2])?,
+                });
+            }
+            let combined = failover::combine_failures(primary, &failures);
+            Ok(format!(
+                "{}\t{}",
+                opt_reason_name(combined.reason),
+                opt_wait_text(combined.retry_after_ns),
+            ))
+        }
+        (
+            "failover_start",
+            [primary_raw, alts_raw, sticky_raw, excluded_raw, prefer_raw, max_tries_raw],
+        ) => {
+            if state.next_sid == u64::MAX {
+                return Err("no numbers are left".to_string());
+            }
+            let sticky = if sticky_raw.is_empty() { None } else { Some((*sticky_raw).to_string()) };
+            let session = failover::start(
+                provider(primary_raw)?,
+                providers_csv(alts_raw)?,
+                sticky,
+                flag(excluded_raw)?,
+                flag(prefer_raw)?,
+                size(max_tries_raw)?,
+            );
+            let prov = failover::current_provider(&session).expect("started session is active");
+            let sticky_active = flag_str(session.sticky_active);
+            state.next_sid += 1;
+            let sid = state.next_sid;
+            state.sessions.insert(sid, session);
+            Ok(format!("{sid}\t{}\t{sticky_active}", provider_name(prov)))
+        }
+        ("failover_no_candidate", [sid_raw, reason_raw, retry_raw]) => {
+            let reason = opt_reason(reason_raw)?;
+            let retry = opt_wait(retry_raw)?;
+            let session = session_mut(state, sid_raw)?;
+            let (effective, outcome) = failover::no_candidate(session, reason, retry);
+            Ok(format!("{}\t{}", opt_reason_name(effective), format_step(session, outcome)))
+        }
+        ("failover_issue_failed", [sid_raw, account_raw, marked_raw]) => {
+            let marked = flag(marked_raw)?;
+            let session = session_mut(state, sid_raw)?;
+            let outcome = failover::issue_failed(session, (*account_raw).to_string(), marked);
+            Ok(format_step(session, outcome))
+        }
+        ("failover_commit_failed", [sid_raw]) => {
+            let session = session_mut(state, sid_raw)?;
+            let outcome = failover::commit_failed(session);
+            Ok(format_step(session, outcome))
+        }
+        ("failover_commit_denied", [sid_raw, reason_raw, retry_raw, has_error_raw]) => {
+            let reason = opt_reason(reason_raw)?;
+            let retry = opt_wait(retry_raw)?;
+            let has_error = flag(has_error_raw)?;
+            let session = session_mut(state, sid_raw)?;
+            let outcome = failover::commit_denied(session, reason, retry, has_error);
+            Ok(format_step(session, outcome))
+        }
+        ("failover_committed", [sid_raw]) => {
+            let session = session_mut(state, sid_raw)?;
+            let outcome = failover::committed(session);
+            Ok(format_step(session, outcome))
+        }
+        ("failover_close", [sid_raw]) => {
+            let sid = number(sid_raw)?;
+            if state.sessions.remove(&sid).is_some() {
+                Ok(String::new())
+            } else {
+                Err(format!("no failover {sid}"))
+            }
+        }
+        _ => Err("a request is not readable".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(state: &mut FailoverState, request: &str) -> Result<String, String> {
+        let parts: Vec<&str> = request.split('|').collect();
+        reply(state, parts[0], &parts[1..]).map(|out| out.replace('\t', "|"))
+    }
+
+    #[test]
+    fn plan_combine_and_multi_provider_reclassification_protocol() {
+        let mut state = FailoverState::default();
+        assert_eq!(ask(&mut state, "failover_plan|claude|agy,claude,agy,codex|0|1").unwrap(), "agy,codex,claude");
+        assert_eq!(ask(&mut state, "failover_plan|claude|agy,codex|1|1").unwrap(), "claude,agy,codex");
+        assert_eq!(
+            ask(&mut state, "failover_combine|claude|agy|all_unhealthy|30|claude|all_exhausted|120").unwrap(),
+            "all_exhausted|30",
+        );
+
+        assert_eq!(ask(&mut state, "failover_start|claude|agy|\"cl-1\"|0|1|2").unwrap(), "1|claude|1");
+        assert_eq!(
+            ask(&mut state, "failover_issue_failed|1|\"cl-1\"|1").unwrap(),
+            "continue|claude|0|\"cl-1\"",
+        );
+        assert_eq!(
+            ask(&mut state, "failover_no_candidate|1|no_scoped_account|120").unwrap(),
+            "all_unhealthy|continue|agy|0|",
+        );
+        assert_eq!(
+            ask(&mut state, "failover_no_candidate|1|all_rate_limited|30").unwrap(),
+            "all_rate_limited|exhausted|all_unhealthy|30",
+        );
+        assert_eq!(ask(&mut state, "failover_committed|1").unwrap(), "refused");
+        assert_eq!(ask(&mut state, "failover_close|1").unwrap(), "");
+        assert!(ask(&mut state, "failover_close|1").is_err());
+    }
+
+    #[test]
+    fn abort_win_retry_cap_and_malformed_requests() {
+        let mut state = FailoverState::default();
+        assert_eq!(ask(&mut state, "failover_start|claude|agy||0|1|1").unwrap(), "1|agy|0");
+        assert_eq!(ask(&mut state, "failover_commit_denied|1|no_scoped_account||1").unwrap(), "stop");
+        assert_eq!(ask(&mut state, "failover_commit_failed|1").unwrap(), "refused");
+        assert_eq!(ask(&mut state, "failover_close|1").unwrap(), "");
+
+        assert_eq!(ask(&mut state, "failover_start|claude|agy||0|1|1").unwrap(), "2|agy|0");
+        assert_eq!(ask(&mut state, "failover_commit_failed|2").unwrap(), "continue|agy|0|");
+        assert_eq!(ask(&mut state, "failover_commit_failed|2").unwrap(), "continue|claude|0|");
+        assert_eq!(ask(&mut state, "failover_committed|2").unwrap(), "win");
+        assert_eq!(ask(&mut state, "failover_close|2").unwrap(), "");
+
+        assert!(ask(&mut state, "failover_plan|bogus||0|0").is_err());
+        assert!(ask(&mut state, "failover_combine|claude|agy|all_unhealthy").is_err());
+        assert!(ask(&mut state, "failover_start|claude|agy||0|2|1").is_err());
+        assert!(ask(&mut state, "failover_commit_failed|999").is_err());
+        assert!(ask(&mut state, "failover_unknown|1").is_err());
+    }
+}

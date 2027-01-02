@@ -5,6 +5,7 @@ rattle_binary(
     deps = [
         "//accounts",
         "//eventlog",
+        "//failover",
         "//keeper",
         "//leases",
         "//notes",

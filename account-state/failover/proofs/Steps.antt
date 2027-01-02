@@ -1,0 +1,333 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_end, at_front
+from Rattle.failover.specs use
+    DedupAlts, Distinct, FailuresAligned, FirstAt, FirstPrimaryReason, MinWait, OrderPreserved,
+    OrderValid, PlannedOrder
+from Rattle.failover.types use Agy, Claude, Codex, Failure, NoAccountReason, Provider
+from Rattle.lists.specs use In, in-cons, in-either, in-end, in-snoc, to-back, to-front
+from native.List use get_elem?, take
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ {A : Type 0} where
+  pub at-kept : (xs : List A) (i : ℕ) (v : A) {x : A}
+      → get_elem? xs i ≡ Some x → get_elem? (xs ++ [ v ]) i ≡ Some x
+  at-kept [] _ _ found = absurd (grind only found)
+  at-kept (_ ∷ _) zero _ found = found
+  at-kept (_ ∷ rest) (suc i) v found = at-kept rest i v found
+
+  pub at-pushed : (xs : List A) (i : ℕ) (v : A) {x : A}
+      → get_elem? (xs ++ [ v ]) i ≡ Some x
+      → ((i ≡ length xs) × (x ≡ v)) ⊎ ((i ≢ length xs) × (get_elem? xs i ≡ Some x))
+  at-pushed [] zero _ found = inl (refl, grind only found)
+  at-pushed [] (suc _) _ found = absurd (grind only found)
+  at-pushed (_ ∷ _) zero _ found = inr ((λ e. omega only e), found)
+  at-pushed (_ ∷ rest) (suc i) v found = elim (at-pushed rest i v found) [
+      inl (here, same) ↦ inl (omega only here, same)
+    | inr (away, there) ↦ inr ((λ e. away (omega only e)), there)
+    ]
+
+  pub take-snoc : (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → take (suc i) xs ≡ take i xs ++ [ x ]
+  take-snoc [] zero x at = absurd (grind only at)
+  take-snoc [] (suc i) x at = absurd (grind only at)
+  take-snoc (y ∷ ys) zero x at = grind only at
+  take-snoc (y ∷ ys) (suc i) x at = ap (λ l. y ∷ l) (take-snoc ys i x at)
+
+  pub take-all : (xs : List A) → take (length xs) xs ≡ xs
+  take-all [] = refl
+  take-all (y ∷ ys) = ap (λ l. y ∷ l) (take-all ys)
+
+  pub length-append : (xs ys : List A) → length (xs ++ ys) ≡ length xs + length ys
+  length-append [] ys = omega
+  length-append (_ ∷ xs) ys = omega (length-append xs ys)
+
+  pub nil-of-len0 : (xs : List A) → length xs ≡ 0 → xs ≡ []
+  nil-of-len0 [] _ = refl
+  nil-of-len0 (_ ∷ _) h = absurd (grind only h)
+
+  pub distinct-nil : Distinct {A = A} []
+  distinct-nil i j a b at _ _ = absurd (grind only at)
+
+  pub distinct-single : (x : A) → Distinct [ x ]
+  distinct-single x zero zero a b _ _ _ = refl
+  distinct-single x zero (suc j) a b _ atj _ = absurd (grind only atj)
+  distinct-single x (suc i) j a b ati _ _ = absurd (grind only ati)
+
+  pub distinct-snoc : (xs : List A) (x : A) → Distinct xs → (In xs x → ⊥) → Distinct (xs ++ [ x ])
+  distinct-snoc xs x dist not_in i j a b ati atj eq =
+    elim (at-pushed xs i x ati) [
+      | inl (ieq, same_a) ↦ elim (at-pushed xs j x atj) [
+          | inl (jeq, _) ↦ ieq ∙ sym jeq
+          | inr (_, there_j) ↦ absurd (not_in (j, subst (λ v. get_elem? xs j ≡ Some v) (sym eq ∙ same_a) there_j))
+        ]
+      | inr (_, there_i) ↦ elim (at-pushed xs j x atj) [
+          | inl (_, same_b) ↦ absurd (not_in (i, subst (λ v. get_elem? xs i ≡ Some v) (eq ∙ same_b) there_i))
+          | inr (_, there_j) ↦ dist i j a b there_i there_j eq
+        ]
+    ]
+
+  pub distinct-cons : (x : A) (xs : List A) → Distinct xs → (In xs x → ⊥) → Distinct (x ∷ xs)
+  distinct-cons x xs dist not_in zero zero a b _ _ _ = refl
+  distinct-cons x xs dist not_in zero (suc j) a b ati atj eq =
+    absurd (not_in (j, subst (λ v. get_elem? xs j ≡ Some v) (sym eq ∙ grind only ati) atj))
+  distinct-cons x xs dist not_in (suc i) zero a b ati atj eq =
+    absurd (not_in (i, subst (λ v. get_elem? xs i ≡ Some v) (eq ∙ grind only atj) ati))
+  distinct-cons x xs dist not_in (suc i) (suc j) a b ati atj eq =
+    ap suc (dist i j a b ati atj eq)
+
+pub failures-aligned-snoc
+  : (order : List Provider) (idx : ℕ) (fs : List Failure) (p : Provider)
+    (reason : Option NoAccountReason) (retry : Option ℕ)
+    → FailuresAligned order idx fs
+    → get_elem? order idx ≡ Some p
+    → FailuresAligned order (idx + 1) (fs ++ [ record { provider = p; reason = reason; retry_after_ns = retry; } ])
+failures-aligned-snoc order idx fs p reason retry (len_eq, align) at_p =
+  let f : Failure = record { provider = p; reason = reason; retry_after_ns = retry; } in
+  ( length-append fs [ f ] ∙ ap (λ n. n + 1) len_eq
+  , λ i g at_g. elim (at-pushed fs i f at_g) [
+      | inl (ieq, same_g) ↦
+        subst (λ k. get_elem? order k ≡ Some g.provider) (sym (ieq ∙ len_eq))
+          (subst (λ v. get_elem? order idx ≡ Some v.provider) (sym same_g) at_p)
+      | inr (_, there) ↦ align i g there
+    ]
+  )
+
+pub fpr-snoc-none-skip
+  : (primary : Provider) (fs : List Failure) (f : Failure)
+    → FirstPrimaryReason primary fs None
+    → ((f.provider ≢ primary) ⊎ (f.reason ≡ None))
+    → FirstPrimaryReason primary (fs ++ [ f ]) None
+fpr-snoc-none-skip primary fs f prev skip i g at_g eq_p =
+  elim (at-pushed fs i f at_g) [
+    | inl (_, same_g) ↦ elim skip [
+        | inl neq ↦ absurd (neq (grind (same_g, eq_p)))
+        | inr r_none ↦ grind (same_g, r_none)
+      ]
+    | inr (_, there) ↦ prev i g there eq_p
+  ]
+
+pub fpr-snoc-none-take
+  : (primary : Provider) (fs : List Failure) (f : Failure) (r : NoAccountReason)
+    → FirstPrimaryReason primary fs None
+    → f.provider ≡ primary → f.reason ≡ Some r
+    → FirstPrimaryReason primary (fs ++ [ f ]) (Some r)
+fpr-snoc-none-take primary fs f r prev eq_p eq_r =
+  ( length fs
+  , f
+  , at_end fs f
+  , eq_p
+  , eq_r
+  , λ j g lt at_g gp. elim (at-pushed fs j f at_g) [
+      | inl (jeq, _) ↦ absurd (omega (lt, jeq))
+      | inr (_, there) ↦ prev j g there gp
+    ]
+  )
+
+pub fpr-snoc-some
+  : (primary : Provider) (fs : List Failure) (f : Failure) (r : NoAccountReason)
+    → FirstPrimaryReason primary fs (Some r)
+    → FirstPrimaryReason primary (fs ++ [ f ]) (Some r)
+fpr-snoc-some primary fs f r (i, g, ati, gp, gr, earlier) =
+  ( i
+  , g
+  , at-kept fs i f ati
+  , gp
+  , gr
+  , λ j h lt at_h hp. elim (at-pushed fs j f at_h) [
+      | inl (jeq, _) ↦ absurd (omega (lt, jeq, at_bound fs i ati))
+      | inr (_, there) ↦ earlier j h lt there hp
+    ]
+  )
+
+pub minwait-snoc-none-none
+  : (fs : List Failure) (f : Failure)
+    → MinWait fs None → f.retry_after_ns ≡ None
+    → MinWait (fs ++ [ f ]) None
+minwait-snoc-none-none fs f prev fn i g at_g =
+  elim (at-pushed fs i f at_g) [
+    | inl (_, same_g) ↦ grind (same_g, fn)
+    | inr (_, there) ↦ prev i g there
+  ]
+
+pub minwait-snoc-none-some
+  : (fs : List Failure) (f : Failure) (w : ℕ)
+    → MinWait fs None → f.retry_after_ns ≡ Some w
+    → MinWait (fs ++ [ f ]) (Some w)
+minwait-snoc-none-some fs f w prev fw =
+  ( (λ i g u at_g gu. elim (at-pushed fs i f at_g) [
+      | inl (_, same_g) ↦ grind (same_g, fw, gu)
+      | inr (_, there) ↦ absurd (grind (prev i g there, gu))
+    ])
+  , (length fs, f, at_end fs f, fw)
+  )
+
+pub minwait-snoc-some-keep
+  : (fs : List Failure) (f : Failure) (cur : ℕ)
+    → MinWait fs (Some cur)
+    → ((w : ℕ) → f.retry_after_ns ≡ Some w → cur ≤ w)
+    → MinWait (fs ++ [ f ]) (Some cur)
+minwait-snoc-some-keep fs f cur (all_le, (k, g, atk, gk)) ok =
+  ( (λ i h u at_h hu. elim (at-pushed fs i f at_h) [
+      | inl (_, same_h) ↦ ok u (grind (same_h, hu))
+      | inr (_, there) ↦ all_le i h u there hu
+    ])
+  , (k, g, at-kept fs k f atk, gk)
+  )
+
+pub minwait-snoc-some-lower
+  : (fs : List Failure) (f : Failure) (cur w : ℕ)
+    → MinWait fs (Some cur)
+    → f.retry_after_ns ≡ Some w → w < cur
+    → MinWait (fs ++ [ f ]) (Some w)
+minwait-snoc-some-lower fs f cur w (all_le, _) fw lt =
+  ( (λ i h u at_h hu. elim (at-pushed fs i f at_h) [
+      | inl (_, same_h) ↦ grind (same_h, fw, hu)
+      | inr (_, there) ↦ grind (lt, all_le i h u there hu)
+    ])
+  , (length fs, f, at_end fs f, fw)
+  )
+
+pub provider-eq-dec : (a b : Provider) → (a ≡ b) ⊎ (a ≢ b)
+provider-eq-dec Claude Claude = inl refl
+provider-eq-dec Claude Codex = inr (λ e. grind only e)
+provider-eq-dec Claude Agy = inr (λ e. grind only e)
+provider-eq-dec Codex Claude = inr (λ e. grind only e)
+provider-eq-dec Codex Codex = inl refl
+provider-eq-dec Codex Agy = inr (λ e. grind only e)
+provider-eq-dec Agy Claude = inr (λ e. grind only e)
+provider-eq-dec Agy Codex = inr (λ e. grind only e)
+provider-eq-dec Agy Agy = inl refl
+
+pub first-at-prefix
+  : (xs : List Provider) (v a : Provider) (k : ℕ)
+    → In xs a
+    → FirstAt (xs ++ [ v ]) a k
+    → (k < length xs) × FirstAt xs a k
+first-at-prefix xs v a k (idx, at_idx) (at_k, none_before) =
+  let lt_len : k < length xs = elim (at-pushed xs k v at_k) [
+    | inl (keq, _) ↦ absurd (none_before idx (grind (keq, at_bound xs idx at_idx)) (at-kept xs idx v at_idx))
+    | inr (_, there) ↦ at_bound xs k there
+  ] in
+  let at_xs : get_elem? xs k ≡ Some a = elim (at-pushed xs k v at_k) [
+    | inl (keq, _) ↦ absurd (grind (lt_len, keq))
+    | inr (_, there) ↦ there
+  ] in
+  ( lt_len
+  , (at_xs, λ m lt eq_m. none_before m lt (at-kept xs m v eq_m))
+  )
+
+pub first-at-new
+  : (xs : List Provider) (v : Provider) (k : ℕ)
+    → (In xs v → ⊥)
+    → FirstAt (xs ++ [ v ]) v k
+    → k ≡ length xs
+first-at-new xs v k not_in (at_k, _) =
+  elim (at-pushed xs k v at_k) [
+    | inl (keq, _) ↦ keq
+    | inr (_, there) ↦ absurd (not_in (k, there))
+  ]
+
+pub order-preserved-nil : (alts : List Provider) → OrderPreserved alts []
+order-preserved-nil _ _ _ _ _ _ _ ati _ _ _ _ = absurd (grind only ati)
+
+pub order-preserved-keep
+  : (before alts : List Provider) (x : Provider)
+    → ((p : Provider) → In alts p → In before p)
+    → OrderPreserved before alts
+    → OrderPreserved (before ++ [ x ]) alts
+order-preserved-keep before alts x sub ord i j a b ka kb ati atj fa fb lt =
+  let (_, fa_b) = first-at-prefix before x a ka (sub a (i, ati)) fa in
+  let (_, fb_b) = first-at-prefix before x b kb (sub b (j, atj)) fb in
+  ord i j a b ka kb ati atj fa_b fb_b lt
+
+pub order-preserved-snoc
+  : (before alts : List Provider) (x : Provider)
+    → ((p : Provider) → In alts p → In before p)
+    → (In before x → ⊥)
+    → OrderPreserved before alts
+    → OrderPreserved (before ++ [ x ]) (alts ++ [ x ])
+order-preserved-snoc before alts x sub not_in_before ord i j a b ka kb ati atj fa fb lt =
+  elim (at-pushed alts i x ati) [
+    | inl (ieq, _) ↦ absurd (elim (at-pushed alts j x atj) [
+        | inl (jeq, _) ↦ grind (lt, ieq, jeq)
+        | inr (_, there_j) ↦ grind (lt, ieq, at_bound alts j there_j)
+      ])
+    | inr (_, there_i) ↦
+      let (ka_lt, fa_b) = first-at-prefix before x a ka (sub a (i, there_i)) fa in
+      elim (at-pushed alts j x atj) [
+        | inl (_, same_b) ↦
+          let kb_eq : kb ≡ length before =
+            first-at-new before x kb not_in_before (subst (λ v. FirstAt (before ++ [ x ]) v kb) same_b fb) in
+          grind (ka_lt, kb_eq)
+        | inr (_, there_j) ↦
+          let (_, fb_b) = first-at-prefix before x b kb (sub b (j, there_j)) fb in
+          ord i j a b ka kb there_i there_j fa_b fb_b lt
+      ]
+  ]
+
+pub planned-empty
+  : (primary : Provider) (alts : List Provider) (has_sticky prefer_alt : Bool)
+    → DedupAlts primary alts []
+    → PlannedOrder primary alts has_sticky prefer_alt [ primary ]
+planned-empty primary alts has_sticky prefer_alt da =
+  let (_, _, cov, _) = da in
+  ( ((0, refl), distinct-single primary)
+  , (λ p in_p. elim (in-cons primary [] p in_p) [
+      | inl eq ↦ inl eq
+      | inr (_, at) ↦ absurd (grind only at)
+    ])
+  , (λ p in_a. elim (provider-eq-dec p primary) [
+      | inl eq ↦ (0, grind eq)
+      | inr neq ↦ absurd (let (_, at) = cov p in_a neq in grind only at)
+    ])
+  , (λ _. ([], da, refl))
+  , (λ _ _ (p, in_a, neq). absurd (let (_, at) = cov p in_a neq in grind only at))
+  )
+
+pub planned-primary-first
+  : (primary : Provider) (alts dedup : List Provider) (has_sticky prefer_alt : Bool)
+    → DedupAlts primary alts dedup
+    → ((has_sticky ≡ true) ⊎ (prefer_alt ≡ false))
+    → PlannedOrder primary alts has_sticky prefer_alt (primary ∷ dedup)
+planned-primary-first primary alts dedup has_sticky prefer_alt da cond =
+  let (dist, sub, cov, _) = da in
+  ( ((0, refl), distinct-cons primary dedup dist (λ in_d. (sub primary in_d).1 refl))
+  , (λ p in_pd. elim (in-cons primary dedup p in_pd) [
+      | inl eq ↦ inl eq
+      | inr in_d ↦ inr (sub p in_d).0
+    ])
+  , (λ p in_a. elim (provider-eq-dec p primary) [
+      | inl eq ↦ (0, grind eq)
+      | inr neq ↦ let (i, at) = cov p in_a neq in (suc i, at)
+    ])
+  , (λ _. (dedup, da, refl))
+  , (λ hs pa _. absurd (elim cond [
+      | inl t ↦ grind (t, hs)
+      | inr f ↦ grind (f, pa)
+    ]))
+  )
+
+pub planned-alt-first
+  : (primary : Provider) (alts dedup : List Provider) (has_sticky prefer_alt : Bool)
+    → DedupAlts primary alts dedup
+    → 0 < length dedup
+    → has_sticky ≡ false → prefer_alt ≡ true
+    → PlannedOrder primary alts has_sticky prefer_alt (dedup ++ [ primary ])
+planned-alt-first primary alts dedup has_sticky prefer_alt da pos hs pa =
+  let (dist, sub, cov, _) = da in
+  ( (in-end dedup primary, distinct-snoc dedup primary dist (λ in_d. (sub primary in_d).1 refl))
+  , (λ p in_dp. elim (in-snoc dedup primary p in_dp) [
+      | inl in_d ↦ inr (sub p in_d).0
+      | inr eq ↦ inl eq
+    ])
+  , (λ p in_a. elim (provider-eq-dec p primary) [
+      | inl eq ↦ subst (λ v. In (dedup ++ [ primary ]) v) (sym eq) (in-end dedup primary)
+      | inr neq ↦ to-front dedup [ primary ] p (cov p in_a neq)
+    ])
+  , (λ cond. absurd (elim cond [
+      | inl t ↦ grind (t, hs)
+      | inr f ↦ grind (f, pa)
+    ]))
+  , (λ _ _ _. (dedup, da, refl, pos))
+  )

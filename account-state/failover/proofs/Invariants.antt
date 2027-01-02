@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, None, Option, Some, [], length, ℕ, ◌++◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.failover.crate.given use
+    combine_failures-given, contains_provider-given, contains_str-given,
+    dedup_alternates-given, plan_order-given
+from Rattle.failover.specs use Combined, DedupAlts, Distinct, FirstPrimaryReason, MinWait
+from Rattle.failover.types use Failure, Provider
+from Rattle.lists.specs use In
+from native.List use get_elem?, take
+
+abbrev pub contains_provider {𝓁} : contains_provider-given {𝓁, _}
+contains_provider = record {
+  loop-i = λ now. (j : ℕ) → j < now.i → get_elem? now.args.xs.now j ≡ Some now.args.target → ⊥;
+}
+
+abbrev pub contains_str {𝓁} : contains_str-given {𝓁, _}
+contains_str = record {
+  loop-i = λ now. (j : ℕ) → j < now.i → get_elem? now.args.xs.now j ≡ Some now.args.target.now → ⊥;
+}
+
+abbrev pub dedup_alternates {𝓁} : dedup_alternates-given {𝓁, _}
+dedup_alternates = record {
+  loop-prov = λ now.
+    (before : List Provider)
+      × (before ++ now.prov-iterator ≡ now.args.alternates)
+      × DedupAlts now.args.primary before now.alts;
+}
+
+abbrev pub plan_order {𝓁} : plan_order-given {𝓁, _}
+plan_order = record {
+  loop-prov = λ now.
+    now.out ++ now.prov-iterator ≡ [ now.args.primary ] ++ now.prov-iterator-initial;
+}
+
+abbrev pub combine_failures {𝓁} : combine_failures-given {𝓁, _}
+combine_failures = record {
+  loop-i = λ now.
+    (now.i ≤ length now.args.failures.now)
+      × FirstPrimaryReason now.args.primary (take now.i now.args.failures.now) now.reason
+      × MinWait (take now.i now.args.failures.now) now.min_wait;
+}
