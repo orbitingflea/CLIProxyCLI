@@ -158,12 +158,18 @@ def _spawn_hook_exec(
     home.mkdir(exist_ok=True)
     croot = tmp_path / "containers"
     env = {
-        **os.environ,
-        "HOME": str(home),
-        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
-        "CLIPROXYCLI_KEY": "test-runner-key",
-        "PYTHONPATH": _SRC_DIR,
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("CLIPROXYCLI_") and k != "XDG_CONFIG_HOME"
     }
+    env.update(
+        {
+            "HOME": str(home),
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "CLIPROXYCLI_KEY": "test-runner-key",
+            "PYTHONPATH": _SRC_DIR,
+        }
+    )
     action = "signal.SIG_IGN" if ignore_sighup else "signal.SIG_DFL"
     boot = (
         "import signal, sys; "
@@ -200,6 +206,18 @@ def _cleanup_proc_group(proc: subprocess.Popen[bytes]) -> None:
         proc.wait()
 
 
+def _sighup_caught(pid: int) -> bool:
+    try:
+        status = Path(f"/proc/{pid:d}/status").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    for line in status.splitlines():
+        if line.startswith("SigCgt:"):
+            mask = int(line.split(":", 1)[1].strip(), 16)
+            return bool(mask & (1 << (int(signal.SIGHUP) - 1)))
+    return False
+
+
 def test_exec_sighup_forwards_to_child_and_releases_lease(tmp_path: Path) -> None:
     stub = _ExecDaemonStub()
     try:
@@ -217,7 +235,10 @@ def test_exec_sighup_forwards_to_child_and_releases_lease(tmp_path: Path) -> Non
             tmp_path, stub.base_url, fake_bin, [], ignore_sighup=False
         )
         try:
-            assert wait_until(started.exists, timeout_s=10.0)
+            assert wait_until(
+                lambda: started.exists() and _sighup_caught(proc.pid),
+                timeout_s=10.0,
+            )
             child_pid = int(started.read_text(encoding="utf-8"))
             os.kill(proc.pid, signal.SIGHUP)
             rc = proc.wait(timeout=10.0)
@@ -258,7 +279,10 @@ def test_exec_sighup_process_group_releases_persistent_session_lease(
             ignore_sighup=False,
         )
         try:
-            assert wait_until(started.exists, timeout_s=10.0)
+            assert wait_until(
+                lambda: started.exists() and _sighup_caught(proc.pid),
+                timeout_s=10.0,
+            )
             assert (croot / "term-s1" / "codex" / "auth.json").is_file()
             os.killpg(proc.pid, signal.SIGHUP)
             rc = proc.wait(timeout=10.0)
