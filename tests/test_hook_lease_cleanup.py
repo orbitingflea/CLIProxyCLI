@@ -31,13 +31,13 @@ from cliproxycli.hook.container import (
 from cliproxycli.hook.container_gc import gc_containers
 from cliproxycli.hook.container_links import EPHEMERAL_MARKER, LEASES_DIR
 from cliproxycli.hook.http_client import HttpClient
-from cliproxycli.hook.state import (
-    EXIT_DAEMON_ERROR,
+from cliproxycli.hook.lease_store import (
     LeaseOwner,
     cleanup_local_release,
     load_lease_record,
     save_lease_record,
 )
+from cliproxycli.hook.state import EXIT_DAEMON_ERROR
 
 
 @pytest.mark.parametrize("operation", ["release", "gc"])

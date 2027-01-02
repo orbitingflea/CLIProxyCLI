@@ -20,13 +20,15 @@ from cliproxycli.files import (
 )
 from cliproxycli.hook.claude_locks import DEFAULT_LOCK_TIMEOUT_S, ClaudeCredLocks
 from cliproxycli.hook.lease_record import LeaseRecord
-from cliproxycli.hook.state import (
-    EXIT_DAEMON_ERROR,
-    HookError,
+from cliproxycli.hook.lease_store import (
     LeaseOwner,
     container_lock,
     leases_lock,
     try_leases_lock,
+)
+from cliproxycli.hook.state import (
+    EXIT_DAEMON_ERROR,
+    HookError,
 )
 
 _USER_EMAIL_RE = re.compile(

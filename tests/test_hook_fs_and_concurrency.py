@@ -22,19 +22,19 @@ from cliproxycli.hook.container_links import (
     LinkOptions,
     link_templates_and_collect_mounts,
 )
-from cliproxycli.hook.resume import (
-    import_single_session,
-    register_native_link,
-    resolve_native_container,
-)
-from cliproxycli.hook.state import (
-    EXIT_USAGE,
+from cliproxycli.hook.lease_store import (
     LAST_ACCOUNT_FILE,
     LeaseOwner,
     leases_lock,
     load_lease_record,
     save_lease_record,
 )
+from cliproxycli.hook.resume import (
+    import_single_session,
+    register_native_link,
+    resolve_native_container,
+)
+from cliproxycli.hook.state import EXIT_USAGE
 
 
 def test_persistent_reuse_of_abandoned_ephemeral_clears_marker(tmp_path: Path) -> None:

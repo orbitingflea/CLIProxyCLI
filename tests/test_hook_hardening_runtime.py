@@ -43,20 +43,22 @@ from cliproxycli.hook import (
 from cliproxycli.hook import claude_creds as hook_claude_write
 from cliproxycli.hook import main as hook_cli_main
 from cliproxycli.hook import protocol as hook_protocol
-from cliproxycli.hook import state as hook_state
 from cliproxycli.hook import watch as hook_watch
 from cliproxycli.hook.claude_locks import claude_lock_dirs
 from cliproxycli.hook.container_links import EPHEMERAL_MARKER
 from cliproxycli.hook.exec_cmd import run_exec
 from cliproxycli.hook.http_client import HttpClient, HttpError
+from cliproxycli.hook.lease_store import (
+    LeaseOwner,
+    lease_record_path,
+    load_lease_record,
+    save_lease_record,
+)
 from cliproxycli.hook.state import (
     EXIT_DAEMON_ERROR,
     EXIT_NO_ACCOUNT,
     EXIT_UNSUPPORTED_PLATFORM,
     EXIT_USAGE,
-    lease_record_path,
-    load_lease_record,
-    save_lease_record,
 )
 
 _SSE_HEADERS = (
@@ -924,9 +926,7 @@ def test_claude_write_retries_contention_independently_of_wait_duration(
         p1 = prepare(cfg, {"v": 1, "session_id": "retry-cap", "provider": "claude"})
         rec = load_lease_record(cfg.containers_root, p1["lease_id"])
         assert rec is not None
-        owner = hook_state.LeaseOwner(
-            p1["lease_id"], p1["lease_epoch"], rec["lease_token"]
-        )
+        owner = LeaseOwner(p1["lease_id"], p1["lease_epoch"], rec["lease_token"])
         ids: dict[str, str] = {
             "claude_user_id": "a" * 64,
             "claude_machine_id": "b" * 64,

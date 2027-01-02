@@ -31,15 +31,15 @@ from cliproxycli.hook.container_links import (
     LEASES_DIR,
     PROVIDER_SUBDIR,
 )
-from cliproxycli.hook.resume import register_native_link
-from cliproxycli.hook.state import (
+from cliproxycli.hook.lease_store import (
     LeaseOwner,
     leases_lock,
     load_lease_record,
     next_request_seq,
-    parse_credential,
     save_lease_record,
 )
+from cliproxycli.hook.resume import register_native_link
+from cliproxycli.hook.state import parse_credential
 from cliproxycli.providers.normalize import (
     build_codex_placeholder_payload,
 )

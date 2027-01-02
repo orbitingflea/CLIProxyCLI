@@ -58,7 +58,7 @@ from cliproxycli.hook.container_links import (
 )
 from cliproxycli.hook.http_client import HttpClient, HttpError
 from cliproxycli.hook.lease_record import LeaseRecord
-from cliproxycli.hook.state import (
+from cliproxycli.hook.lease_store import (
     leases_lock,
     load_lease_record,
     save_lease_record,

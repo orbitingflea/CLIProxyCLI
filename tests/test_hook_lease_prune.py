@@ -10,18 +10,18 @@ from unittest.mock import patch
 
 from _hook_helpers import HookDaemonSpec, hook_cfg, live_hook_daemon
 
-from cliproxycli.hook import state as hook_state
+from cliproxycli.hook import lease_store as hook_lease_store
 from cliproxycli.hook.claude_locks import ClaudeCredLocks
 from cliproxycli.hook.container_gc import gc_containers
 from cliproxycli.hook.container_links import DEFAULT_GC_MAX_AGE_S, LEASES_DIR
-from cliproxycli.hook.protocol import prepare, release
-from cliproxycli.hook.state import (
+from cliproxycli.hook.lease_store import (
     LeaseOwner,
     cleanup_local_release,
     lease_record_path,
     load_lease_record,
     save_lease_record,
 )
+from cliproxycli.hook.protocol import prepare, release
 
 
 def _write_aged_lease(
@@ -362,7 +362,7 @@ def test_prune_keeps_lease_on_fs_error_and_deduplicates_cred_clears(
         },
     )
 
-    real_clear = hook_state.clear_staged_creds
+    real_clear = hook_lease_store.clear_staged_creds
     blocked_real = os.path.realpath(blocked / "codex")
     calls: list[str] = []
 
@@ -373,7 +373,9 @@ def test_prune_keeps_lease_on_fs_error_and_deduplicates_cred_clears(
         calls.append(real)
         return real_clear(containers_root, provider, path)
 
-    with patch.object(hook_state, "clear_staged_creds", side_effect=_counting_clear):
+    with patch.object(
+        hook_lease_store, "clear_staged_creds", side_effect=_counting_clear
+    ):
         cleanup_local_release(root, LeaseOwner("own", 1, None))
 
     assert load_lease_record(root, "old-blocked") is not None

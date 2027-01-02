@@ -30,14 +30,14 @@ from cliproxycli.hook.container_links import (
     LinkOptions,
     link_templates_and_collect_mounts,
 )
-from cliproxycli.hook.link_check import is_under
-from cliproxycli.hook.resume import import_single_session
-from cliproxycli.hook.state import (
+from cliproxycli.hook.lease_store import (
     lease_record_path,
     leases_lock,
     load_lease_record,
     save_lease_record,
 )
+from cliproxycli.hook.link_check import is_under
+from cliproxycli.hook.resume import import_single_session
 
 
 def test_claude_lock_reclaims_stale_and_times_out_on_fresh(tmp_path: Path) -> None:

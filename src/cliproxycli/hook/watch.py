@@ -19,12 +19,11 @@ from cliproxycli.hook.lease_record import (
     opt_nonneg_int,
     opt_str,
 )
+from cliproxycli.hook.lease_store import LeaseOwner, load_lease_record
 from cliproxycli.hook.state import (
     HookConfig,
     HookError,
-    LeaseOwner,
     ensure_linux,
-    load_lease_record,
     write_json_line,
 )
 

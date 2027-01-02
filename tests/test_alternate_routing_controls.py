@@ -30,12 +30,8 @@ from cliproxycli.config import parse_config
 from cliproxycli.daemon import CLIProxyDaemon, DaemonOptions, PoolEngine, PoolOptions
 from cliproxycli.hook import HookConfig, HookError, prepare
 from cliproxycli.hook import protocol as proto
-from cliproxycli.hook.state import (
-    EXIT_DAEMON_ERROR,
-    EXIT_USAGE,
-    load_lease_record,
-    save_lease_record,
-)
+from cliproxycli.hook.lease_store import load_lease_record, save_lease_record
+from cliproxycli.hook.state import EXIT_DAEMON_ERROR, EXIT_USAGE
 from cliproxycli.model import AcquireRequest
 from cliproxycli.proxy.ca import CertificateAuthority
 from cliproxycli.proxy.server import ProxyServerOptions
