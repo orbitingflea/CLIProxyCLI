@@ -1,7 +1,7 @@
 -- Multi-step safety theorems for the lease-acquisition failover state machine.
 
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from Rattle.failover.crate.proofs.Steps use distinct-nil, failures-aligned-snoc
 from Rattle.failover.specs use
     AbortedFrom, Combined, CommitDeniedStep, CommitFailedStep, CommittedStep, Distinct,
@@ -272,3 +272,130 @@ issue-failed-monotonic-within-provider EvCommitted _ _ _ _ (inl (_, _, eq)) _ in
   subst (λ s. In s.issue_failed _) (sym eq) in_o
 issue-failed-monotonic-within-provider EvCommitted _ _ _ _ (inr (_, _, _, _, _, eq_if, _, _, _)) _ in_o =
   subst (λ l. In l _) (sym eq_if) in_o
+
+-- 9. Strict progress and bounded termination: every active session reaches a
+--    terminal phase (Succeeded, Aborted, or Exhausted) within its finite budget.
+
+abbrev pub ActiveBounds : Session → Type 0
+ActiveBounds s = s.phase ≡ Active → (s.prov_idx < length s.order) × (s.attempt ≤ s.max_tries)
+
+abbrev pub budget : Session → ℕ
+budget s = elim s.phase [
+  | Active ↦ (length s.order - s.prov_idx - 1) * (s.max_tries + 1) + (s.max_tries - s.attempt) + 1
+  | Succeeded ↦ 0
+  | Aborted ↦ 0
+  | Exhausted ↦ 0
+]
+
+mul-succ-left : (k m : ℕ) → (k + 1) * m ≡ k * m + m
+mul-succ-left zero m = omega
+mul-succ-left (suc k) m = omega (mul-succ-left k m)
+
+budget-active-eq : (s : Session) → s.phase ≡ Active
+    → budget s ≡ (length s.order - s.prov_idx - 1) * (s.max_tries + 1) + (s.max_tries - s.attempt) + 1
+budget-active-eq s act = grind act
+
+budget-non-active-aux : (p : Phase) (n : ℕ) → p ≢ Active
+    → elim p [ Active ↦ n | Succeeded ↦ 0 | Aborted ↦ 0 | Exhausted ↦ 0 ] ≡ 0
+budget-non-active-aux Active _ neq = absurd (neq refl)
+budget-non-active-aux Succeeded _ _ = refl
+budget-non-active-aux Aborted _ _ = refl
+budget-non-active-aux Exhausted _ _ = refl
+
+budget-non-active-zero : (s : Session) → s.phase ≢ Active → budget s ≡ 0
+budget-non-active-zero s neq =
+  budget-non-active-aux s.phase ((length s.order - s.prov_idx - 1) * (s.max_tries + 1) + (s.max_tries - s.attempt) + 1) neq
+
+failed-provider-drops-budget
+  : (old new : Session) (reason : Option NoAccountReason) (retry : Option ℕ) (out : StepOutcome)
+    → ActiveBounds old → old.phase ≡ Active
+    → FailedProvider old reason retry out new
+    → ActiveBounds new × (budget new < budget old)
+failed-provider-drops-budget old new _ _ _ bounds act ((_, eq_ord, eq_max, _), eq_idx, eq_att, _, _, _, branch) =
+  let (lt_old, le_old) = bounds act in
+  let b_old = budget-active-eq old act in
+  elim branch [
+    | inl (lt_new, act_new, _) ↦
+      let b_new = budget-active-eq new act_new in
+      let k = length old.order - (old.prov_idx + 1) - 1 in
+      let gap : length old.order - old.prov_idx - 1 ≡ k + 1 = grind (lt_new, eq_idx) in
+      let step_mul : (k + 1) * (old.max_tries + 1) ≡ k * (old.max_tries + 1) + (old.max_tries + 1) =
+        mul-succ-left k (old.max_tries + 1) in
+      ( (λ _. (grind (lt_new, eq_ord), grind eq_att))
+      , grind (b_old, b_new, eq_ord, eq_max, eq_idx, eq_att, le_old, gap, step_mul)
+      )
+    | inr (_, exh_new, _) ↦
+      let b_new : budget new ≡ 0 = budget-non-active-zero new (λ a. grind (exh_new, a)) in
+      ( (λ a. absurd (grind (exh_new, a)))
+      , grind (b_old, b_new)
+      )
+  ]
+
+pub step-progress
+  : (ev : Event) (old new : Session) (out : StepOutcome)
+    → ActiveBounds old → old.phase ≡ Active
+    → Step ev old out new
+    → ActiveBounds new × (budget new < budget old)
+step-progress (EvNoCandidate _ _) _ _ _ _ act (_, inl (neq, _, _, _)) = absurd (neq act)
+step-progress (EvNoCandidate _ _) old new _ _ act (_, inr (_, _, inl (_, _, (_, _, _, _, _, _, eq_ph)))) =
+  ( (λ a. absurd (grind (eq_ph, a)))
+  , grind (budget-active-eq old act, budget-non-active-zero new (λ a. grind (eq_ph, a)))
+  )
+step-progress (EvNoCandidate _ _) old new out bounds act (_, inr (_, _, inr (_, fp))) =
+  failed-provider-drops-budget old new _ _ out bounds act fp
+step-progress (EvIssueFailed _ _) _ _ _ _ act (inl (neq, _, _)) = absurd (neq act)
+step-progress (EvIssueFailed _ _) old new out bounds act (inr (_, inl (_, fp))) =
+  failed-provider-drops-budget old new _ _ out bounds act fp
+step-progress (EvIssueFailed _ _) old new _ bounds act (inr (_, inr (lt_att, (_, eq_ord, eq_max, _), eq_idx, eq_att, _, act_new, _, _, _, _, _))) =
+  let (lt_old, _) = bounds act in
+  ( (λ _. (grind (lt_old, eq_ord, eq_idx), grind (lt_att, eq_att, eq_max)))
+  , grind (budget-active-eq old act, budget-active-eq new act_new, eq_ord, eq_max, eq_idx, eq_att, lt_att)
+  )
+step-progress EvCommitFailed _ _ _ _ act (inl (neq, _, _)) = absurd (neq act)
+step-progress EvCommitFailed old new out bounds act (inr (_, inl (_, fp))) =
+  failed-provider-drops-budget old new _ _ out bounds act fp
+step-progress EvCommitFailed old new _ bounds act (inr (_, inr (lt_att, (_, eq_ord, eq_max, _), eq_idx, eq_att, _, _, _, act_new, _))) =
+  let (lt_old, _) = bounds act in
+  ( (λ _. (grind (lt_old, eq_ord, eq_idx), grind (lt_att, eq_att, eq_max)))
+  , grind (budget-active-eq old act, budget-active-eq new act_new, eq_ord, eq_max, eq_idx, eq_att, lt_att)
+  )
+step-progress (EvCommitDenied _ _ _) _ _ _ _ act (inl (neq, _, _)) = absurd (neq act)
+step-progress (EvCommitDenied _ _ _) old new _ _ act (inr (_, inl (_, _, (_, _, _, _, _, _, eq_ph)))) =
+  ( (λ a. absurd (grind (eq_ph, a)))
+  , grind (budget-active-eq old act, budget-non-active-zero new (λ a. grind (eq_ph, a)))
+  )
+step-progress (EvCommitDenied _ _ _) old new out bounds act (inr (_, inr (_, _, fp))) =
+  failed-provider-drops-budget old new _ _ out bounds act fp
+step-progress EvCommitted _ _ _ _ act (inl (neq, _, _)) = absurd (neq act)
+step-progress EvCommitted old new _ _ act (inr (_, _, _, _, _, _, _, eq_ph, _)) =
+  ( (λ a. absurd (grind (eq_ph, a)))
+  , grind (budget-active-eq old act, budget-non-active-zero new (λ a. grind (eq_ph, a)))
+  )
+
+phase-active-dec : (p : Phase) → (p ≡ Active) ⊎ (p ≢ Active)
+phase-active-dec Active = inl refl
+phase-active-dec Succeeded = inr (λ e. grind only e)
+phase-active-dec Aborted = inr (λ e. grind only e)
+phase-active-dec Exhausted = inr (λ e. grind only e)
+
+pub run-terminates-within-budget
+  : (steps : ℕ) (old new : Session)
+    → ActiveBounds old
+    → Run steps old new
+    → budget old ≤ steps
+    → new.phase ≢ Active
+unfolding Run
+run-terminates-within-budget zero old new _ eq le =
+  elim (phase-active-dec old.phase) [
+    | inl act ↦ absurd (grind (budget-active-eq old act, le))
+    | inr neq ↦ λ a. neq (grind (eq, a))
+  ]
+run-terminates-within-budget (suc more) old new bounds (ev, out, mid, step, rest) le =
+  elim (phase-active-dec old.phase) [
+    | inl act ↦
+      let (mid_bounds, drop) = step-progress ev old mid out bounds act step in
+      run-terminates-within-budget more mid new mid_bounds rest (grind (drop, le))
+    | inr neq ↦
+      let eq_end = terminal-is-absorbing (suc more) old new neq (ev, out, mid, step, rest) in
+      λ a. neq (grind (eq_end, a))
+  ]

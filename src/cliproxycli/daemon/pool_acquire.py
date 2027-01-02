@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
 import logging
+import os
 import random
+import threading
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from cliproxycli.config import ClientConfig
+from cliproxycli.daemon.account_state import PROGRAM
 from cliproxycli.daemon.events import (
     SelectContext,
     build_select_event,
@@ -31,10 +36,8 @@ from cliproxycli.model import (
     SelectionReason,
     resolve_quota_family,
 )
-from cliproxycli.policy import (
-    evaluate_account,
-    select_account,
-)
+from cliproxycli.policy import evaluate_account, select_account
+from cliproxycli.programs import ProgramError, Resident
 from cliproxycli.providers.base import IssuedCredential, LeaseContext
 from cliproxycli.tokens import (
     ProxyCredential,
@@ -49,6 +52,42 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger("cliproxycli.daemon.pool")
 _DEFAULT_RNG = random.Random()
+_STANDALONE_LOCK = threading.Lock()
+_STANDALONE: dict[tuple[str | None, str | None], Resident] = {}
+_STOP = AcquireOutcome(False)
+
+
+def _standalone() -> Resident:
+    key = (os.environ.get(PROGRAM.env), os.environ.get("PATH"))
+    with _STANDALONE_LOCK:
+        if (proc := _STANDALONE.get(key)) is not None:
+            with contextlib.suppress(ProgramError):
+                proc.check()
+                return proc
+        _STANDALONE.clear()
+        _STANDALONE[key] = proc = PROGRAM.start()
+        return proc
+
+
+def _ask(program: Resident, verb: str, *words: str) -> str:
+    return program.ask("\t".join((verb, "0.0", "0.0", *words)))
+
+
+def _wait(wait_s: float | None) -> str:
+    return "" if wait_s is None else repr(wait_s)
+
+
+def _prefer_alt(
+    req: AcquireRequest,
+    cur_aid: str | None,
+    prob: float,
+    rng: random.Random | None,
+) -> bool:
+    if cur_aid is not None or not (prob > 0.0):
+        return False
+    if not any(p != req.provider for p in req.alternate_providers):
+        return False
+    return prob >= 1.0 or (rng or _DEFAULT_RNG).random() < prob
 
 
 def provider_order(
@@ -58,40 +97,32 @@ def provider_order(
     alternate_route_prob: float = 1.0,
     rng: random.Random | None = None,
 ) -> tuple[Provider, ...]:
-    """Return ordered providers to try for `request`.
-
-    New/stateless requests (`cur_aid is None`) try `alternate_providers` first
-    with probability `alternate_route_prob` and `request.provider` first
-    otherwise, falling back to the remaining providers. Sticky sessions
-    (`cur_aid is not None`) always try `request.provider` first to preserve
-    prompt cache, then fall back to alternates.
-    """
-    alts: list[Provider] = []
-    for prov in request.alternate_providers:
-        if prov != request.provider and prov not in alts:
-            alts.append(prov)
-    if not alts:
-        return (request.provider,)
-    if cur_aid is not None or not (alternate_route_prob > 0.0):
-        return (request.provider, *alts)
-    if (
-        alternate_route_prob >= 1.0
-        or (rng or _DEFAULT_RNG).random() < alternate_route_prob
-    ):
-        return (*alts, request.provider)
-    return (request.provider, *alts)
+    """Return ordered providers to try for `request` via the proven failover core."""
+    prefer = _prefer_alt(request, cur_aid, alternate_route_prob, rng)
+    reply = _ask(
+        _standalone(),
+        "failover_plan",
+        request.provider,
+        ",".join(request.alternate_providers),
+        "1" if cur_aid is not None else "0",
+        "1" if prefer else "0",
+    )
+    return cast(tuple[Provider, ...], tuple(reply.split(",")))
 
 
 def combine_failures(
     primary: Provider,
     failures: Sequence[tuple[Provider, NoAccountReason | None, float | None]],
 ) -> tuple[NoAccountReason | None, float | None]:
-    """Combine per-provider no-account outcomes into one summary outcome."""
-    waits = [r for _, _, r in failures if r is not None]
-    reason = next(
-        (r for prov, r, _ in failures if prov == primary and r is not None), None
+    """Combine per-provider no-account outcomes via the proven failover core."""
+    words = [w for p, r, s in failures for w in (p, r or "", _wait(s))]
+    reason, _, wait = _ask(
+        _standalone(), "failover_combine", primary, *words
+    ).partition("\t")
+    return (
+        cast(NoAccountReason, reason) if reason else None,
+        float(wait) if wait else None,
     )
-    return reason, min(waits) if waits else None
 
 
 class _AcquireCtx(NamedTuple):
@@ -101,6 +132,12 @@ class _AcquireCtx(NamedTuple):
     client_key: str | None
     max_tries: int
     epoch: int
+
+
+class _Step(NamedTuple):
+    provider: Provider
+    sticky_active: bool
+    issue_failed: frozenset[str] = frozenset()
 
 
 class _Admission(NamedTuple):
@@ -113,6 +150,29 @@ class _InstalledLease(NamedTuple):
     lease: Lease
     lease_token: str
     proxy_cred: ProxyCredential
+
+
+def _decode(reply: str, stop: AcquireOutcome) -> _Step | AcquireOutcome:
+    parts = reply.split("\t")
+    if parts[0] == "continue" and len(parts) == 4:
+        failed = frozenset(json.loads(f"[{parts[3]}]")) if parts[3] else frozenset()
+        return _Step(cast(Provider, parts[1]), parts[2] == "1", failed)
+    if parts[0] == "exhausted" and len(parts) == 3:
+        reason = cast(NoAccountReason, parts[1]) if parts[1] else None
+        wait_s = float(parts[2]) if parts[2] else None
+        return AcquireOutcome(False, no_account_reason=reason, retry_after_s=wait_s)
+    if parts[0] == "stop" and len(parts) == 1:
+        return stop
+    raise ProgramError(f"unexpected failover reply: {reply}")
+
+
+def _denied(program: Resident, sid: str, out: AcquireOutcome) -> _Step | AcquireOutcome:
+    args = (
+        out.no_account_reason or "",
+        _wait(out.retry_after_s),
+        "1" if out.error is not None else "0",
+    )
+    return _decode(_ask(program, "failover_commit_denied", sid, *args), out)
 
 
 def _admit_client_locked(acq: _AcquireCtx) -> ClientConfig | AcquireOutcome:
@@ -148,10 +208,8 @@ def acquire_lease(
         denied = admitted if isinstance(admitted, AcquireOutcome) else None
         if denied is None:
             epoch = engine.lease_core.begin(key, request.request_seq)
-            if epoch is None:
-                denied = AcquireOutcome(False)
-            else:
-                acq = acq._replace(epoch=epoch)
+            denied = AcquireOutcome(False) if epoch is None else None
+            acq = acq if epoch is None else acq._replace(epoch=epoch)
         cur = engine.held.get(key)
         if (
             cur is not None
@@ -159,19 +217,15 @@ def acquire_lease(
             and cur.lease.expires_at > engine.now()
         ):
             request = replace(request, current_account_id=cur.lease.account_id)
-        order = (
-            ()
-            if denied
-            else provider_order(
-                request,
-                request.current_account_id,
-                alternate_route_prob=engine.cfg.policy.alternate_route_prob,
-                rng=engine.rng,
-            )
+        prefer = not denied and _prefer_alt(
+            request,
+            request.current_account_id,
+            engine.cfg.policy.alternate_route_prob,
+            engine.rng,
         )
     outcome: AcquireOutcome | None = None
     try:
-        outcome = denied or _acquire_routed(acq, request, order, attempts)
+        outcome = denied or _acquire_routed(acq, request, prefer, attempts)
     finally:
         if client is not None and (outcome is None or outcome.error != "unauthorized"):
             recorded = outcome or AcquireOutcome(False, error="internal_error")
@@ -189,96 +243,128 @@ def acquire_lease(
     return outcome
 
 
-def _acquire_routed(
+def _step_once(
     acq: _AcquireCtx,
-    request: AcquireRequest,
-    order: tuple[Provider, ...],
+    sid: str,
+    step: _Step,
+    req: AcquireRequest,
     attempts: list[dict[str, Any]],
-) -> AcquireOutcome:
-    failures: list[tuple[Provider, NoAccountReason | None, float | None]] = []
-    for prov in order:
-        prov_req = replace(
-            request,
-            client_name=acq.client_name,
-            provider=prov,
-            alternate_providers=(),
-            current_account_id=(
-                request.current_account_id if prov == request.provider else None
-            ),
-        )
-        outcome = _acquire_for_provider(acq, prov_req, attempts)
-        if outcome.no_account_reason is None or outcome.error is not None:
-            return outcome
-        failures.append((prov, outcome.no_account_reason, outcome.retry_after_s))
-    no_reason, retry_s = combine_failures(request.provider, failures)
-    return AcquireOutcome(False, no_account_reason=no_reason, retry_after_s=retry_s)
-
-
-def _acquire_for_provider(
-    acq: _AcquireCtx,
-    request: AcquireRequest,
-    attempts: list[dict[str, Any]],
-) -> AcquireOutcome:
-    engine = acq.engine
-    key = (acq.client_name, acq.lease_id)
-    issue_failed: set[str] = set()
-    for _ in range(acq.max_tries + 1):
-        excluded = request.exclude_account_ids | issue_failed
-        current = request.current_account_id
-        req = replace(
-            request,
-            current_account_id=None if current in excluded else current,
-            exclude_account_ids=excluded,
-        )
-        with engine.lock:
-            client = _admit_client_locked(acq)
-            if isinstance(client, AcquireOutcome):
-                return client
+) -> _Step | AcquireOutcome:
+    engine, program = acq.engine, acq.engine.snapshots.program
+    with engine.lock:
+        client = _admit_client_locked(acq)
+        if isinstance(client, AcquireOutcome):
+            picked = None
+        else:
             params = engine.cfg.policy
             pool = snapshot_locked(
                 engine,
                 engine.now(),
-                exclude_lease=key,
+                exclude_lease=(acq.client_name, acq.lease_id),
                 include_cooldowns=True,
                 provider=req.provider,
             )
             sel = select_account(req, pool, params=params, rng=engine.rng)
-            if sel.account_id is None:
-                if issue_failed and sel.no_account_reason == "no_scoped_account":
-                    sel = replace(sel, no_account_reason="all_unhealthy")
-                outcome = AcquireOutcome(
-                    False,
-                    no_account_reason=sel.no_account_reason,
-                    retry_after_s=sel.retry_after_s,
-                )
-                break
-            read = engine.account_read_locked(sel.account_id)
-        read, cred = read.issue(engine, LeaseContext())
-        if isinstance(cred, str):
-            if read.mark_failure(engine, cred):
-                issue_failed.add(sel.account_id)
-            failure = "issue_failed"
-        else:
-            outcome = _commit_lease(acq, req, (read, sel.reason), cred)
-            if outcome is not None:
-                break
-            failure = "commit_failed"
+            read = (
+                None
+                if sel.account_id is None
+                else engine.account_read_locked(sel.account_id)
+            )
+            picked = (params, pool, sel, read)
+    if isinstance(client, AcquireOutcome):
+        return _denied(program, sid, client)
+    assert picked is not None
+    params, pool, sel, read = picked
+    if sel.account_id is None or read is None:
+        raw = _ask(
+            program,
+            "failover_no_candidate",
+            sid,
+            sel.no_account_reason or "",
+            _wait(sel.retry_after_s),
+        )
+        raw_eff, sep, rest = raw.partition("\t")
+        if not sep:
+            raise ProgramError(f"unexpected failover_no_candidate reply: {raw}")
+        eff = cast(NoAccountReason, raw_eff) if raw_eff else None
+        sel_eff = replace(sel, no_account_reason=eff)
         attempts.append(
-            {
-                "provider": req.provider,
-                "account_id": sel.account_id,
-                "reason": sel.reason,
-                failure: True,
-            }
+            build_selection_attempt(
+                req, pool, sel_eff, params=params, issue_failed_ids=step.issue_failed
+            )
+        )
+        stop = AcquireOutcome(
+            False, no_account_reason=eff, retry_after_s=sel.retry_after_s
+        )
+        return _decode(rest, stop)
+    read, cred = read.issue(engine, LeaseContext())
+    if isinstance(cred, str):
+        marked = "1" if read.mark_failure(engine, cred) else "0"
+        fail_key = "issue_failed"
+        reply = _ask(
+            program, "failover_issue_failed", sid, json.dumps(sel.account_id), marked
         )
     else:
-        return AcquireOutcome(False, no_account_reason="all_unhealthy")
+        outcome = _commit_lease(acq, req, (read, sel.reason), cred)
+        if outcome is not None:
+            attempts.append(
+                build_selection_attempt(
+                    req, pool, sel, params=params, issue_failed_ids=step.issue_failed
+                )
+            )
+            if not outcome.ok:
+                return _denied(program, sid, outcome)
+            if _ask(program, "failover_committed", sid) != "win":
+                raise ProgramError("unexpected failover_committed reply")
+            return outcome
+        fail_key = "commit_failed"
+        reply = _ask(program, "failover_commit_failed", sid)
     attempts.append(
-        build_selection_attempt(
-            req, pool, sel, params=params, issue_failed_ids=issue_failed
-        )
+        {
+            "provider": req.provider,
+            "account_id": sel.account_id,
+            "reason": sel.reason,
+            fail_key: True,
+        }
     )
-    return outcome
+    return _decode(reply, _STOP)
+
+
+def _acquire_routed(
+    acq: _AcquireCtx,
+    request: AcquireRequest,
+    prefer_alt: bool,
+    attempts: list[dict[str, Any]],
+) -> AcquireOutcome:
+    program, sticky = acq.engine.snapshots.program, request.current_account_id
+    sid, prov, sticky_flag = _ask(
+        program,
+        "failover_start",
+        request.provider,
+        ",".join(request.alternate_providers),
+        json.dumps(sticky) if sticky is not None else "",
+        "1" if sticky is not None and sticky in request.exclude_account_ids else "0",
+        "1" if prefer_alt else "0",
+        str(acq.max_tries),
+    ).split("\t")
+    step = _Step(cast(Provider, prov), sticky_flag == "1")
+    try:
+        while True:
+            req = replace(
+                request,
+                client_name=acq.client_name,
+                provider=step.provider,
+                alternate_providers=(),
+                current_account_id=sticky if step.sticky_active else None,
+                exclude_account_ids=request.exclude_account_ids | step.issue_failed,
+            )
+            res = _step_once(acq, sid, step, req, attempts)
+            if isinstance(res, AcquireOutcome):
+                return res
+            step = res
+    finally:
+        with contextlib.suppress(ProgramError):
+            _ask(program, "failover_close", sid)
 
 
 def _admission_locked(
