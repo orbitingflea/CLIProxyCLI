@@ -376,7 +376,7 @@ def test_claude_login_popen_failure_cleans_browser_fifo_and_fd(
     open_targets: list[str] = []
     for fd_entry in Path("/proc/self/fd").iterdir():
         try:
-            open_targets.append(os.readlink(fd_entry))
+            open_targets.append(os.readlink(fd_entry).removesuffix(" (deleted)"))
         except OSError:
             continue
     assert str(pipe) not in open_targets

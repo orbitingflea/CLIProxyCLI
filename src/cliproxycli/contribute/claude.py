@@ -91,9 +91,8 @@ class ClaudeLogin(CodeLogin):
         return argv, env
 
     def _cleanup_command(self) -> None:
-        browser, self.browser = self.browser, None
-        if browser is not None:
-            browser.close()
+        if self.browser is not None:
+            self.browser.close()
         for name in ("browser", "browser.pipe"):
             (self.home / name).unlink(missing_ok=True)
 
