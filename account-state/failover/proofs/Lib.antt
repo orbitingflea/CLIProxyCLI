@@ -1,15 +1,19 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Combine
+pub mod Progress
 pub mod Steps
 pub mod Story
+
+pub from Rattle.failover.crate.proofs.Combine use
+    combine_failures-loop-i-preserved, combine_failures-returns
 
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from Rattle.core.specs.Lemmas.Auto use with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end
 from Rattle.failover.crate.needs use
-    combine_failures-loop-i-preserved-goal, combine_failures-returns-goal,
     dedup_alternates-loop-prov-preserved-goal, dedup_alternates-returns-goal,
     fail_provider-invariant_of-session-goal,
     issue_failed-invariant_of-session-2-goal, issue_failed-invariant_of-session-goal,
@@ -17,15 +21,13 @@ from Rattle.failover.crate.needs use
     plan_order-loop-prov-preserved-goal, plan_order-returns-goal,
     plan_order-returns-then-is_empty-goal, plan_order-returns-then-not-prefer_alt-goal
 from Rattle.failover.crate.proofs.Steps use
-    distinct-nil, distinct-snoc, failures-aligned-snoc, fpr-snoc-none-skip,
-    fpr-snoc-none-take, fpr-snoc-some, minwait-snoc-none-none, minwait-snoc-none-some,
-    minwait-snoc-some-keep, minwait-snoc-some-lower, nil-of-len0, planned-alt-first,
-    planned-empty, planned-primary-first, take-all, take-snoc
+    distinct-nil, distinct-snoc, failures-aligned-snoc, nil-of-len0, planned-alt-first,
+    planned-empty, planned-primary-first
 from Rattle.failover.specs use
-    DedupAlts, Distinct, FailuresAligned, FirstPrimaryReason, MinWait, PlannedOrder, StickyValid, Text
+    DedupAlts, Distinct, FailuresAligned, PlannedOrder, StickyValid, Text
 from Rattle.failover.types use Active, Exhausted, Failure, NoAccountReason, Phase, Provider
 from Rattle.lists.specs use In, in-end, in-snoc, to-front
-from native.List use get_elem?, take
+from native.List use get_elem?
 from std.List use append-nil, append_assoc
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -122,111 +124,6 @@ plan_order-returns known =
   let po = planned-alt-first known.args.primary known.args.alternates dedup known.args.has_sticky known.args.prefer_alt
     known.dedup_alternates-alts.ensures.value pos known.if-has_sticky.is known.if-not-prefer_alt.is in
   subst (PlannedOrder known.args.primary known.args.alternates known.args.has_sticky known.args.prefer_alt) (sym known.push-2.ensures.value) po
-
-is-none-eq : (x : Option NoAccountReason) → elim x [ Some _ ↦ false | None ↦ true ] ≡ true → x ≡ None
-is-none-eq None _ = refl
-is-none-eq (Some _) bad = absurd (grind only bad)
-
-fpr-step-not-none
-  : (primary : Provider) (fs : List Failure) (f : Failure) (cur : Option NoAccountReason)
-    → FirstPrimaryReason primary fs cur
-    → (elim cur [ Some _ ↦ false | None ↦ true ] ≡ false)
-    → FirstPrimaryReason primary (fs ++ [ f ]) cur
-fpr-step-not-none _ _ _ None _ bad = absurd (grind only bad)
-fpr-step-not-none primary fs f (Some r) fpr _ = fpr-snoc-some primary fs f r fpr
-
-mw-step-none-retry
-  : (fs : List Failure) (f : Failure) (cur : Option ℕ)
-    → MinWait fs cur → f.retry_after_ns ≡ None
-    → MinWait (fs ++ [ f ]) cur
-mw-step-none-retry fs f None mw fn = minwait-snoc-none-none fs f mw fn
-mw-step-none-retry fs f (Some c) mw fn =
-  minwait-snoc-some-keep fs f c mw (λ _ eq. absurd (grind (eq, fn)))
-
-pub combine_failures-loop-i-preserved {𝓁} : combine_failures-loop-i-preserved-goal {𝓁}
-combine_failures-loop-i-preserved known =
-  let fs = known.args.failures.now in
-  let primary = known.args.primary in
-  let i = known.loop-i.i in
-  let f = known.element-failures.value in
-  let (_, fpr, mw) = known.loop-i.invariant in
-  let step_take : take (suc i) fs ≡ take i fs ++ [ f ] = take-snoc fs i f known.element-failures.is in
-  let take_step : (n : ℕ) → n ≡ suc i → take n fs ≡ take i fs ++ [ f ] =
-    λ n eq. ap (λ k. take k fs) eq ∙ step_take in
-  let next_fpr : FirstPrimaryReason primary (take i fs ++ [ f ]) known.after-if-is_none.reason =
-    elim known.after-if-is_none.branch [
-      | inl way ↦
-        let cur_none : known.loop-i.reason ≡ None =
-          is-none-eq known.loop-i.reason (grind (known.is_none.ensures.value, way.if-is_none.is)) in
-        let fpr0 : FirstPrimaryReason primary (take i fs) None = subst (FirstPrimaryReason primary (take i fs)) cur_none fpr in
-        let eq_p : f.provider ≡ primary = grind (way.eq.ensures.value, way.if-eq.is) in
-        elim way.after-match-reason.branch [
-          | inl hit ↦
-            let r_eq : known.after-if-is_none.reason ≡ Some hit.in-Some.field-0 = way.reason-is ∙ hit.reason-is in
-            subst (FirstPrimaryReason primary (take i fs ++ [ f ])) (sym r_eq)
-              (fpr-snoc-none-take primary (take i fs) f hit.in-Some.field-0 fpr0 eq_p hit.in-Some.is)
-          | inr miss ↦
-            let r_eq : known.after-if-is_none.reason ≡ None = way.reason-is ∙ miss.reason-is ∙ cur_none in
-            subst (FirstPrimaryReason primary (take i fs ++ [ f ])) (sym r_eq)
-              (fpr-snoc-none-skip primary (take i fs) f fpr0 (inr miss.in-None.is))
-        ]
-      | inr way ↦
-        let kept : FirstPrimaryReason primary (take i fs ++ [ f ]) known.loop-i.reason =
-          elim way.not-then-is_none.branch [
-            | inl already ↦
-              fpr-step-not-none primary (take i fs) f known.loop-i.reason fpr
-                (grind (known.is_none.ensures.value, already.if-is_none.is))
-            | inr other_p ↦
-              let cur_none : known.loop-i.reason ≡ None =
-                is-none-eq known.loop-i.reason (grind (known.is_none.ensures.value, other_p.if-is_none.is)) in
-              let fpr0 : FirstPrimaryReason primary (take i fs) None = subst (FirstPrimaryReason primary (take i fs)) cur_none fpr in
-              let neq_p : f.provider ≢ primary = λ e. absurd (grind (other_p.eq.ensures.value, other_p.if-eq.is, e)) in
-              subst (FirstPrimaryReason primary (take i fs ++ [ f ])) (sym cur_none)
-                (fpr-snoc-none-skip primary (take i fs) f fpr0 (inl neq_p))
-          ] in
-        subst (FirstPrimaryReason primary (take i fs ++ [ f ])) (sym way.reason-is) kept
-    ] in
-  let next_mw : MinWait (take i fs ++ [ f ]) known.after-match-retry_after_ns.min_wait =
-    elim known.after-match-retry_after_ns.branch [
-      | inl some_w ↦
-        let w = some_w.in-Some-retry_after_ns.field-0 in
-        let fw = some_w.in-Some-retry_after_ns.is in
-        elim some_w.match-min_wait.branch [
-          | inl was_none ↦
-            let mw0 : MinWait (take i fs) None = subst (MinWait (take i fs)) was_none.in-None-min_wait.is mw in
-            let w_eq : known.after-match-retry_after_ns.min_wait ≡ Some w = some_w.min_wait-is ∙ was_none.value-is in
-            subst (MinWait (take i fs ++ [ f ])) (sym w_eq) (minwait-snoc-none-some (take i fs) f w mw0 fw)
-          | inr was_some ↦
-            let cur = was_some.in-Some-min_wait.field-0 in
-            let mw0 : MinWait (take i fs) (Some cur) = subst (MinWait (take i fs)) was_some.in-Some-min_wait.is mw in
-            elim was_some.if-w-cur.branch [
-              | inl lt ↦
-                let w_eq : known.after-match-retry_after_ns.min_wait ≡ Some w = some_w.min_wait-is ∙ was_some.value-is ∙ lt.value-is in
-                subst (MinWait (take i fs ++ [ f ])) (sym w_eq) (minwait-snoc-some-lower (take i fs) f cur w mw0 fw lt.if-w-cur.is)
-              | inr ge ↦
-                let w_eq : known.after-match-retry_after_ns.min_wait ≡ Some cur = some_w.min_wait-is ∙ was_some.value-is ∙ ge.value-is in
-                subst (MinWait (take i fs ++ [ f ])) (sym w_eq)
-                  (minwait-snoc-some-keep (take i fs) f cur mw0 (λ u hu. grind (fw, hu, ge.if-w-cur.is)))
-            ]
-        ]
-      | inr none_w ↦
-        subst (MinWait (take i fs ++ [ f ])) (sym none_w.min_wait-is)
-          (mw-step-none-retry (take i fs) f known.loop-i.min_wait mw none_w.in-None-retry_after_ns.is)
-    ] in
-  ( grind
-  , subst (λ l. FirstPrimaryReason primary l known.after-if-is_none.reason) (sym (take_step _ grind)) next_fpr
-  , subst (λ l. MinWait l known.after-match-retry_after_ns.min_wait) (sym (take_step _ grind)) next_mw
-  )
-
-pub combine_failures-returns {𝓁} : combine_failures-returns-goal {𝓁}
-combine_failures-returns known =
-  let fs = known.args.failures.now in
-  let (_, fpr, mw) = known.loop-i.invariant in
-  let at_end_i : known.loop-i.i ≡ length fs = grind (known.loop-i.is-between, known.loop-i-test.is, known.len.ensures.value) in
-  let take_eq : take known.loop-i.i fs ≡ fs = ap (λ n. take n fs) at_end_i ∙ take-all fs in
-  ( subst (λ l. FirstPrimaryReason known.args.primary l known.loop-i.reason) take_eq fpr
-  , subst (λ l. MinWait l known.loop-i.min_wait) take_eq mw
-  )
 
 pub fail_provider-invariant_of-session {𝓁} : fail_provider-invariant_of-session-goal {𝓁}
 fail_provider-invariant_of-session known =
