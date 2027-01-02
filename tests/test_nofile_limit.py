@@ -10,6 +10,8 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,7 @@ _SRC_DIR = str((Path(__file__).resolve().parents[1] / "src").resolve())
 _LOW_SOFT_NOFILE = 1024
 _TARGET_SOFT_NOFILE = DEFAULT_SOFT_NOFILE
 _OVER_LIMIT_CONNECTIONS = 1100
+_CLIENT_FD_HEADROOM = 512
 _EXEC_WITH_LOW_NOFILE = (
     "import os, resource, sys\n"
     "limit = int(sys.argv[1])\n"
@@ -41,29 +44,37 @@ def _subproc_env() -> dict[str, str]:
     return env
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+def _free_ports(count: int) -> tuple[int, ...]:
+    with ExitStack() as stack:
+        ports: list[int] = []
+        for _ in range(count):
+            sock = stack.enter_context(
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            )
+            sock.bind(("127.0.0.1", 0))
+            ports.append(int(sock.getsockname()[1]))
+        return tuple(ports)
 
 
-def _free_port_triple() -> int:
+def _free_forwarder_ports() -> tuple[int, int]:
     for _ in range(100):
-        base = _free_port()
+        (base,) = _free_ports(1)
         if base > 65533:
             continue
-        socks: list[socket.socket] = []
-        try:
-            for offset in range(3):
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.bind(("127.0.0.1", base + offset))
-                socks.append(sock)
-            return base
-        except OSError:
-            continue
-        finally:
-            for sock in socks:
-                sock.close()
+        with ExitStack() as stack:
+            try:
+                for offset in range(3):
+                    sock = stack.enter_context(
+                        socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    )
+                    sock.bind(("127.0.0.1", base + offset))
+                upstream_sock = stack.enter_context(
+                    socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                )
+                upstream_sock.bind(("127.0.0.1", 0))
+                return int(upstream_sock.getsockname()[1]), base
+            except OSError:
+                continue
     raise AssertionError("could not find three consecutive free TCP ports")
 
 
@@ -102,10 +113,28 @@ def _start_with_soft_nofile(soft_limit: int, args: list[str]) -> subprocess.Pope
 
 def _expected_soft_limit() -> int:
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    min_hard = _OVER_LIMIT_CONNECTIONS + _CLIENT_FD_HEADROOM
     if hard == resource.RLIM_INFINITY:
         return _TARGET_SOFT_NOFILE
-    assert hard > _OVER_LIMIT_CONNECTIONS, f"RLIMIT_NOFILE hard limit too low: {hard}"
+    assert hard >= min_hard, f"RLIMIT_NOFILE hard limit too low: {hard}"
     return min(_TARGET_SOFT_NOFILE, hard)
+
+
+@contextmanager
+def _ensure_test_soft_nofile(min_soft: int) -> Generator[None]:
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY or soft >= min_soft:
+        yield
+        return
+    raised = min_soft if hard == resource.RLIM_INFINITY else min(min_soft, hard)
+    if raised <= soft:
+        yield
+        return
+    resource.setrlimit(resource.RLIMIT_NOFILE, (raised, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 def _open_many_connections(port: int, count: int) -> list[socket.socket]:
@@ -121,8 +150,7 @@ def test_daemon_raises_soft_nofile_limit_and_handles_over_1024_connections(
     tmp_path: Path,
 ) -> None:
     expected_soft = _expected_soft_limit()
-    control_port = _free_port()
-    proxy_port = _free_port()
+    control_port, proxy_port = _free_ports(2)
     cfg_file = tmp_path / "cli.toml"
     cfg_file.write_text(
         f'state_dir = "{tmp_path / "state"}"\n'
@@ -150,14 +178,20 @@ def test_daemon_raises_soft_nofile_limit_and_handles_over_1024_connections(
         _wait_for_port(proc, control_port)
         soft, _ = _proc_nofile_limits(proc.pid)
         assert soft == expected_soft
-        conns = _open_many_connections(proxy_port, _OVER_LIMIT_CONNECTIONS)
-        deadline = time.monotonic() + 5.0
-        while (
-            len(os.listdir(f"/proc/{proc.pid}/fd")) <= _LOW_SOFT_NOFILE
-            and time.monotonic() < deadline
-        ):
-            time.sleep(0.02)
-        assert len(os.listdir(f"/proc/{proc.pid}/fd")) > _LOW_SOFT_NOFILE
+        with _ensure_test_soft_nofile(_OVER_LIMIT_CONNECTIONS + _CLIENT_FD_HEADROOM):
+            try:
+                conns = _open_many_connections(proxy_port, _OVER_LIMIT_CONNECTIONS)
+                deadline = time.monotonic() + 5.0
+                while (
+                    len(os.listdir(f"/proc/{proc.pid}/fd")) <= _LOW_SOFT_NOFILE
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.02)
+                assert len(os.listdir(f"/proc/{proc.pid}/fd")) > _LOW_SOFT_NOFILE
+            finally:
+                for sock in conns:
+                    sock.close()
+                conns.clear()
     finally:
         for sock in conns:
             sock.close()
@@ -171,8 +205,7 @@ def test_daemon_raises_soft_nofile_limit_and_handles_over_1024_connections(
 
 def test_forwarder_raises_soft_nofile_limit_and_handles_over_1024_connections() -> None:
     expected_soft = _expected_soft_limit()
-    upstream_port = _free_port()
-    base_port = _free_port_triple()
+    upstream_port, base_port = _free_forwarder_ports()
     proc = _start_with_soft_nofile(
         _LOW_SOFT_NOFILE,
         [
@@ -189,14 +222,20 @@ def test_forwarder_raises_soft_nofile_limit_and_handles_over_1024_connections() 
         _wait_for_port(proc, base_port)
         soft, _ = _proc_nofile_limits(proc.pid)
         assert soft == expected_soft
-        conns = _open_many_connections(base_port, _OVER_LIMIT_CONNECTIONS)
-        deadline = time.monotonic() + 5.0
-        while (
-            len(os.listdir(f"/proc/{proc.pid}/fd")) <= _LOW_SOFT_NOFILE
-            and time.monotonic() < deadline
-        ):
-            time.sleep(0.02)
-        assert len(os.listdir(f"/proc/{proc.pid}/fd")) > _LOW_SOFT_NOFILE
+        with _ensure_test_soft_nofile(_OVER_LIMIT_CONNECTIONS + _CLIENT_FD_HEADROOM):
+            try:
+                conns = _open_many_connections(base_port, _OVER_LIMIT_CONNECTIONS)
+                deadline = time.monotonic() + 5.0
+                while (
+                    len(os.listdir(f"/proc/{proc.pid}/fd")) <= _LOW_SOFT_NOFILE
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.02)
+                assert len(os.listdir(f"/proc/{proc.pid}/fd")) > _LOW_SOFT_NOFILE
+            finally:
+                for sock in conns:
+                    sock.close()
+                conns.clear()
     finally:
         for sock in conns:
             sock.close()
@@ -271,8 +310,7 @@ def test_raise_soft_nofile_limit_is_non_fatal_when_disallowed(
 
 
 def test_daemon_startup_is_non_fatal_when_setrlimit_is_denied(tmp_path: Path) -> None:
-    control_port = _free_port()
-    proxy_port = _free_port()
+    control_port, proxy_port = _free_ports(2)
     cfg_file = tmp_path / "cli.toml"
     cfg_file.write_text(
         f'state_dir = "{tmp_path / "state"}"\n'
@@ -302,6 +340,8 @@ def test_daemon_startup_is_non_fatal_when_setrlimit_is_denied(tmp_path: Path) ->
             "127.0.0.1",
             "--port",
             str(control_port),
+            "--log-level",
+            "WARNING",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
