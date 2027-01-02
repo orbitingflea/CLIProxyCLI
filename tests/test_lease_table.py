@@ -453,7 +453,62 @@ def test_failed_startup_load_closes_lease_table_handle(
     assert closed == [True]
 
 
-def test_legacy_grace_reason_migrates_and_continues_after_cause_clears(
+def _columns(path: Path) -> set[str]:
+    with closing(sqlite3.connect(path / "leases.sqlite")) as db:
+        return {row[1] for row in db.execute("pragma table_info(sessions)")}
+
+
+def _rewrite_legacy_sessions_table(
+    path: Path, row: sqlite3.Row, *, leave_by_ns: str, reason: str
+) -> None:
+    legacy_facts = json.loads(row["lease"])
+    legacy_facts["reason"] = reason
+    with closing(sqlite3.connect(path / "leases.sqlite")) as db, db:
+        db.execute("drop table sessions")
+        db.execute(
+            "create table sessions ("
+            "client text not null, lease_id text not null, epoch text not null, "
+            "seq text not null, expires_ns text not null, leave_by_ns text not null, "
+            "ended_at real, lease text not null, primary key (client, lease_id)"
+            ") without rowid"
+        )
+        db.execute(
+            "insert into sessions values (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                row["client"],
+                row["lease_id"],
+                row["epoch"],
+                row["seq"],
+                row["expires_ns"],
+                leave_by_ns,
+                row["ended_at"],
+                json.dumps(legacy_facts, separators=(",", ":")),
+            ),
+        )
+
+
+def test_legacy_non_routine_grace_reason_is_rejected_without_altering_schema(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock()
+    engine = _start(tmp_path, clock)
+    _acquire(engine, "s")
+    old_row = _rows(tmp_path)["s"]
+    engine.close()
+    _rewrite_legacy_sessions_table(
+        tmp_path,
+        old_row,
+        leave_by_ns=str(int((clock() + GRACE_S) * 1e9)),
+        reason="needs_login",
+    )
+    assert "leave_reason" not in _columns(tmp_path)
+    with pytest.raises(OSError, match=re.escape(str(tmp_path / "leases.sqlite"))):
+        _start(tmp_path, clock)
+    assert "leave_reason" not in _columns(tmp_path)
+    assert json.loads(_rows(tmp_path)["s"]["lease"])["reason"] == "needs_login"
+
+
+def test_legacy_grace_reason_migrates_and_persists_without_mutating_lease(
     tmp_path: Path,
 ) -> None:
     clock = FakeClock()
@@ -464,42 +519,51 @@ def test_legacy_grace_reason_migrates_and_continues_after_cause_clears(
     old_row = _rows(tmp_path)["s"]
     engine.close()
 
-    with closing(sqlite3.connect(tmp_path / "leases.sqlite")) as db, db:
-        db.execute("drop table sessions")
-        db.execute(
-            "create table sessions ("
-            "client text not null, lease_id text not null, epoch text not null, "
-            "seq text not null, expires_ns text not null, leave_by_ns text not null, "
-            "ended_at real, lease text not null, primary key (client, lease_id)"
-            ") without rowid"
-        )
-        legacy_facts = json.loads(old_row["lease"])
-        legacy_facts["reason"] = "account_disabled"
-        db.execute(
-            "insert into sessions values (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                old_row["client"],
-                old_row["lease_id"],
-                old_row["epoch"],
-                old_row["seq"],
-                old_row["expires_ns"],
-                old_row["leave_by_ns"],
-                old_row["ended_at"],
-                json.dumps(legacy_facts, separators=(",", ":")),
-            ),
-        )
+    _rewrite_legacy_sessions_table(
+        tmp_path,
+        old_row,
+        leave_by_ns=old_row["leave_by_ns"],
+        reason="account_disabled",
+    )
 
     clock.advance(50)
     engine = _start(tmp_path, clock)
-    switch = engine.sync("box", [SyncItem(token)])[0].forced_switch
-    assert switch is not None
-    assert (switch.reason, switch.deadline_at) == ("account_disabled", deadline)
-    clock.advance(10)
+    assert "leave_reason" in _columns(tmp_path)
+    migrated = _rows(tmp_path)["s"]
+    assert migrated["leave_reason"] == "account_disabled"
+    assert "reason" not in json.loads(migrated["lease"])
     engine.close()
+
+    clock.advance(10)
     engine = _start(tmp_path, clock)
     switch = engine.sync("box", [SyncItem(token)])[0].forced_switch
     assert switch is not None
     assert (switch.reason, switch.deadline_at) == ("account_disabled", deadline)
     clock.advance(GRACE_S - 60)
     assert engine.resolve_proxy_lease("box", "s", lease.lease_epoch) is None
+    engine.close()
+
+
+def test_legacy_grace_reason_in_existing_schema_persists_on_load(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock()
+    engine = _start(tmp_path, clock)
+    _acquire(engine, "s")
+    engine.reload(_config(tmp_path, disabled=True))
+    old_row = _rows(tmp_path)["s"]
+    engine.close()
+
+    legacy_facts = json.loads(old_row["lease"])
+    legacy_facts["reason"] = "account_disabled"
+    with closing(sqlite3.connect(tmp_path / "leases.sqlite")) as db, db:
+        db.execute(
+            "update sessions set leave_reason = '', lease = ?",
+            (json.dumps(legacy_facts, separators=(",", ":")),),
+        )
+
+    engine = _start(tmp_path, clock)
+    migrated = _rows(tmp_path)["s"]
+    assert migrated["leave_reason"] == "account_disabled"
+    assert "reason" not in json.loads(migrated["lease"])
     engine.close()

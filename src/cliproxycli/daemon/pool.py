@@ -158,6 +158,7 @@ class PoolEngine:
                 {key: s.ended_at for key, s in saved.items() if s.ended_at is not None},
                 max(last, floor),
             )
+            table.commit_load()
         except (sqlite3.Error, LookupError, TypeError, ValueError, ProgramError) as err:
             if table is not None:
                 table.close()
