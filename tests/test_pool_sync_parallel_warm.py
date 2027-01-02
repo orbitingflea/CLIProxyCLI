@@ -227,7 +227,7 @@ def test_sync_parallel_warm_propagates_program_error_and_cancels_queued(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = FakeClock()
-    total = pool_sync._WARMS_AT_ONCE + 2
+    total = pool_sync._WARMS_AT_ONCE + 3
     cfg = _multi_account_config(tmp_path, total)
     with closing(PoolEngine(cfg, options=PoolOptions(SIGN_KEY, clock=clock))) as engine:
         adapters, leases = _acquire_distinct_cold_leases(engine, clock, total)
@@ -267,7 +267,7 @@ def test_sync_parallel_warm_propagates_program_error_and_cancels_queued(
 
         with pytest.raises(ProgramError, match="account-state has ended"):
             engine.sync("runner", [SyncItem(tok) for _, _, _, tok in leases])
-        assert started < total
+        assert started < total - 1
         assert not [
             thr
             for thr in threading.enumerate()
