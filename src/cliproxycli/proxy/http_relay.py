@@ -49,7 +49,9 @@ async def send_client_response_head(
                 )
             )
         except h11.LocalProtocolError as err:
-            raise WireError(502, "bad_gateway", str(err)) from err
+            raise WireError(
+                502, "bad_gateway", "invalid upstream HTTP response"
+            ) from err
         has_framing = resp.bodyless or any(
             k.lower() in (b"content-length", b"transfer-encoding")
             for k, _ in raw_headers

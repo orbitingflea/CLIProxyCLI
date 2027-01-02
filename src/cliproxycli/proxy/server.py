@@ -44,6 +44,7 @@ from cliproxycli.tokens import (
 
 _logger = logging.getLogger(__name__)
 _ALLOWED_CONNECT_PORT = 443
+_GATEWAY_ERROR_STATUSES = frozenset({500, 502, 503, 504})
 _PROXY_AUTH_HEADER = (b"Proxy-Authenticate", b'Basic realm="CLIProxyCLI"')
 _RECOVERY_WAIT_S = 10.0
 _RECOVERY_POLL_S = 0.05
@@ -415,13 +416,16 @@ def _log_proxy_error(
     if runtime is not None and runtime.revoked:
         return
     mid_stream = runtime is not None and runtime.response_started
-    is_server_err = err.status_code >= 500 or err.code == "non_public_upstream_ip"
-    level = logging.WARNING if (is_server_err or mid_stream) else logging.DEBUG
+    is_gateway_err = (
+        err.status_code in _GATEWAY_ERROR_STATUSES
+        or err.code == "non_public_upstream_ip"
+    )
+    level = logging.WARNING if (is_gateway_err or mid_stream) else logging.DEBUG
     label = "mid-stream error" if mid_stream else "error"
     client = conn.client_name if conn is not None else "-"
     account = conn.account_id if conn is not None else "-"
     target_host = runtime.host if runtime is not None else (host or "-")
-    if is_server_err:
+    if is_gateway_err:
         _logger.log(
             level,
             "proxy %s client=%s account=%s host=%s status=%d code=%s: %s",
@@ -431,7 +435,7 @@ def _log_proxy_error(
             target_host,
             err.status_code,
             err.code,
-            err.message,
+            format_transport_error(err),
         )
         return
     _logger.log(
@@ -456,7 +460,7 @@ def _log_transport_error(
     if isinstance(err, ssl.SSLError):
         kind, detail = "client TLS error", format_transport_error(err)
     elif isinstance(err, TimeoutError):
-        if runtime.response_started:
+        if not runtime.tls_established:
             kind, detail = "client TLS error", "handshake timed out"
         else:
             kind, detail = "timeout", "connection timed out"

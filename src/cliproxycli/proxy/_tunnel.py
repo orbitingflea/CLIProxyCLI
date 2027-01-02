@@ -65,6 +65,7 @@ class TunnelRuntime:
     upstream_w: asyncio.StreamWriter | None = None
     upstream_h11: wire.UpstreamConnection | None = None
     revoked: bool = False
+    tls_established: bool = False
     response_started: bool = False
     upgraded: bool = False
     dial_task: (
@@ -148,6 +149,7 @@ async def run_tls_tunnel(
         runtime.client_w.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         await runtime.client_w.drain()
         await _complete_tls_handshake(runtime, ssl_ctx, handshake_timeout_s)
+        runtime.tls_established = True
         if runtime.revoked:
             raise asyncio.CancelledError
         client_watcher = asyncio.create_task(_watch_client_close(runtime))
