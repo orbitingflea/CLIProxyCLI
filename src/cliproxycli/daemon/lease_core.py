@@ -17,9 +17,6 @@ type LeaseKey = tuple[str, str]
 
 LEASE_TABLE_FILENAME = "leases.sqlite"
 _LEASE_FIELDS = frozenset(field.name for field in fields(Lease))
-_ROUTINE_SWITCH_REASONS: frozenset[ForcedSwitchReason] = frozenset(
-    {"cutoff_reached", "account_disabled", "scope_changed"}
-)
 
 _SCHEMA = """
 create table if not exists sessions (
@@ -368,7 +365,7 @@ class LeaseTable:
         """Return every saved session, and the last epoch that was given out.
 
         This ends the leases of the removed direct mode at `now`, because their
-        clients never got proxy credentials, and migrates legacy grace reasons.
+        clients never got proxy credentials.
         """
         with closing(self._db.cursor()) as cur:
             rows = cur.execute(
@@ -381,9 +378,9 @@ class LeaseTable:
         changed: dict[LeaseKey, SavedSession] = {}
         for row in rows:
             key = (row[0], row[1])
-            session, migrated = _session(row[2:], now)
+            session = _session(row[2:], now)
             sessions[key] = session
-            if migrated or (row[7] is None and not session.held):
+            if row[7] is None and not session.held:
                 changed[key] = session
         if changed:
             self.save(changed, last)
@@ -435,7 +432,7 @@ def _row(session: SavedSession) -> tuple[str | float | None, ...]:
 
 def _session(
     row: tuple[str, str, str, str, str, float | None, str], now: float
-) -> tuple[SavedSession, bool]:
+) -> SavedSession:
     epoch, seq, expires, leave_by, leave_reason_raw, ended_at, facts = row
     exp = _number(expires)
     by = _number(leave_by)
@@ -444,35 +441,27 @@ def _session(
     )
     if ended_at is not None:
         rec = Record(int(epoch), int(seq), exp, by, leave_reason)
-        return SavedSession(rec, ended_at, None), False
+        return SavedSession(rec, ended_at, None)
     held = json.loads(facts)
     raw_lease = held["lease"]
     if not isinstance(raw_lease, dict):
         raise TypeError("saved lease must be a JSON object")
     if raw_lease.get("proxy_mode") is False:
-        return SavedSession(Record(int(epoch), int(seq)), now, None), True
-    migrated = False
-    legacy_reason = held.get("reason")
+        return SavedSession(Record(int(epoch), int(seq)), now, None)
     if by is not None and leave_reason is None:
-        leave_reason = (
-            legacy_reason
-            if legacy_reason in _ROUTINE_SWITCH_REASONS
-            else "scope_changed"
-        )
-        migrated = True
+        legacy_reason = held.get("reason")
+        if isinstance(legacy_reason, str) and legacy_reason:
+            leave_reason = cast(ForcedSwitchReason, legacy_reason)
     record = Record(int(epoch), int(seq), exp, by, leave_reason)
     lease = Lease(**{k: v for k, v in raw_lease.items() if k in _LEASE_FIELDS})
-    return (
-        SavedSession(
-            record,
-            None,
-            HeldLease(
-                lease=lease,
-                home=held["home"],
-                client_mark=held.get("client_mark"),
-            ),
+    return SavedSession(
+        record,
+        None,
+        HeldLease(
+            lease=lease,
+            home=held["home"],
+            client_mark=held.get("client_mark"),
         ),
-        migrated,
     )
 
 

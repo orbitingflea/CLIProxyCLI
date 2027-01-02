@@ -386,6 +386,7 @@ def test_epochs_start_above_those_of_an_older_version(tmp_path: Path) -> None:
         "update sessions set epoch = '99'",
         "update sessions set leave_by_ns = '9999999999999999999', "
         "leave_reason = 'needs_login'",
+        "update sessions set leave_by_ns = '9999999999999999999', leave_reason = ''",
     ],
 )
 def test_a_damaged_table_stops_the_start(tmp_path: Path, damage: str) -> None:
@@ -396,6 +397,29 @@ def test_a_damaged_table_stops_the_start(tmp_path: Path, damage: str) -> None:
         db.execute(damage)
     with pytest.raises(OSError, match=re.escape(str(tmp_path / "leases.sqlite"))):
         _start(tmp_path, FakeClock())
+
+
+def test_legacy_non_routine_grace_reason_is_rejected_without_rewriting_db(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock()
+    engine = _start(tmp_path, clock)
+    _acquire(engine, "s")
+    old_row = _rows(tmp_path)["s"]
+    engine.close()
+    legacy_facts = json.loads(old_row["lease"])
+    legacy_facts["reason"] = "needs_login"
+    with closing(sqlite3.connect(tmp_path / "leases.sqlite")) as db, db:
+        db.execute(
+            "update sessions set leave_by_ns = ?, leave_reason = '', lease = ?",
+            (
+                str(int((clock() + GRACE_S) * 1e9)),
+                json.dumps(legacy_facts, separators=(",", ":")),
+            ),
+        )
+    with pytest.raises(OSError, match=re.escape(str(tmp_path / "leases.sqlite"))):
+        _start(tmp_path, clock)
+    assert _rows(tmp_path)["s"]["leave_reason"] == ""
 
 
 @pytest.mark.parametrize("damage", [b"x\n", b"\xff\n"])
@@ -467,13 +491,15 @@ def test_legacy_grace_reason_migrates_and_continues_after_cause_clears(
 
     clock.advance(50)
     engine = _start(tmp_path, clock)
-    migrated = _rows(tmp_path)["s"]
-    assert migrated["leave_reason"] == "account_disabled"
-    assert "reason" not in json.loads(migrated["lease"])
-
     switch = engine.sync("box", [SyncItem(token)])[0].forced_switch
     assert switch is not None
     assert (switch.reason, switch.deadline_at) == ("account_disabled", deadline)
-    clock.advance(GRACE_S - 50)
+    clock.advance(10)
+    engine.close()
+    engine = _start(tmp_path, clock)
+    switch = engine.sync("box", [SyncItem(token)])[0].forced_switch
+    assert switch is not None
+    assert (switch.reason, switch.deadline_at) == ("account_disabled", deadline)
+    clock.advance(GRACE_S - 60)
     assert engine.resolve_proxy_lease("box", "s", lease.lease_epoch) is None
     engine.close()
