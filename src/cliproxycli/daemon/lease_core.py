@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Collection, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import NamedTuple, cast
@@ -348,67 +348,57 @@ class LeaseTable:
             self._db.execute("pragma journal_mode=wal")
             self._db.execute("pragma synchronous=full")
             self._db.executescript(_SCHEMA)
-            cols = {
-                row[1]
-                for row in self._db.execute("pragma table_info(sessions)").fetchall()
-            }
-            self._has_leave_reason = "leave_reason" in cols
-            self._pending_migration: tuple[dict[LeaseKey, SavedSession], int] | None = (
-                None
-            )
         except BaseException:
             self._db.close()
             raise
 
-    def load(self, now: float) -> tuple[dict[LeaseKey, SavedSession], int]:
-        """Return every saved session, and the last epoch that was given out.
+    @contextmanager
+    def loading(
+        self, now: float
+    ) -> Generator[tuple[dict[LeaseKey, SavedSession], int]]:
+        """Yield saved sessions and last epoch inside one write transaction.
 
-        This ends the leases of the removed direct mode at `now`, because their
-        clients never got proxy credentials. Deferred schema and row migrations
-        are committed by `commit_load` after startup validation succeeds.
+        Ends removed direct-mode leases at `now` and commits schema and legacy
+        grace-reason migrations only if the caller completes validation cleanly.
         """
-        leave_reason_col = (
-            "leave_reason" if self._has_leave_reason else "'' as leave_reason"
-        )
-        with closing(self._db.cursor()) as cur:
+        with self._db as db, closing(db.cursor()) as cur:
+            cur.execute("begin immediate")
+            cols = {
+                row[1] for row in cur.execute("pragma table_info(sessions)").fetchall()
+            }
+            has_leave_reason = "leave_reason" in cols
+            leave_reason_col = (
+                "leave_reason" if has_leave_reason else "'' as leave_reason"
+            )
             rows = cur.execute(
                 "select client, lease_id, epoch, seq, expires_ns, leave_by_ns, "
                 f"{leave_reason_col}, ended_at, lease from sessions"
             ).fetchall()
             saved_last = cur.execute("select last from epochs").fetchone()
-        last = int(saved_last[0]) if saved_last else 0
-        sessions: dict[LeaseKey, SavedSession] = {}
-        changed: dict[LeaseKey, SavedSession] = {}
-        for row in rows:
-            key = (row[0], row[1])
-            session = _session(row[2:], now)
-            sessions[key] = session
-            ended_direct = row[7] is None and not session.held
-            migrated_reason = not row[6] and session.record.leave_reason is not None
-            if ended_direct or migrated_reason:
-                changed[key] = session
-        self._pending_migration = (
-            (changed, last) if (not self._has_leave_reason or changed) else None
-        )
-        return sessions, last
-
-    def commit_load(self) -> None:
-        """Apply deferred schema upgrade and row migrations after validation."""
-        pending = self._pending_migration
-        if pending is None:
-            return
-        changed, last = pending
-        with self._db as db, closing(db.cursor()) as cur:
-            cur.execute("begin immediate")
-            if not self._has_leave_reason:
+            last = int(saved_last[0]) if saved_last else 0
+            sessions: dict[LeaseKey, SavedSession] = {}
+            changed: dict[LeaseKey, SavedSession] = {}
+            for row in rows:
+                key = (row[0], row[1])
+                session = _session(row[2:], now)
+                sessions[key] = session
+                ended_direct = row[7] is None and not session.held
+                migrated_reason = not row[6] and session.record.leave_reason is not None
+                if ended_direct or migrated_reason:
+                    changed[key] = session
+            yield sessions, last
+            if not has_leave_reason:
                 cur.execute(
                     "alter table sessions add column "
                     "leave_reason text not null default ''"
                 )
             if changed:
                 self._write_rows(cur, changed, last)
-        self._has_leave_reason = True
-        self._pending_migration = None
+
+    def load(self, now: float) -> tuple[dict[LeaseKey, SavedSession], int]:
+        """Return every saved session and the last epoch, committing migrations."""
+        with self.loading(now) as loaded:
+            return loaded
 
     def save(self, sessions: Mapping[LeaseKey, SavedSession | None], last: int) -> None:
         """Write the given sessions, and drop those that are None, all or nothing."""
