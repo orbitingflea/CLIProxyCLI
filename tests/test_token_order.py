@@ -37,11 +37,17 @@ def _overlap(
     """Run `other` just before or just after the next request has its turn."""
     issue = AccountRead.issue
 
-    def overlapped(read: AccountRead, engine: PoolEngine, ctx: LeaseContext) -> Issued:
+    def overlapped(
+        read: AccountRead,
+        engine: PoolEngine,
+        ctx: LeaseContext,
+        *,
+        catch_resource_error: bool = False,
+    ) -> Issued:
         monkeypatch.setattr(AccountRead, "issue", issue)
         if when == "before":
             other()
-        issued = issue(read, engine, ctx)
+        issued = issue(read, engine, ctx, catch_resource_error=catch_resource_error)
         if when == "after":
             other()
         return issued
